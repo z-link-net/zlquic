@@ -6,7 +6,6 @@ pub fn build(b: *std.Build) void {
 
     // 提供引擎选项：hybrid (ngtcp2) 或 native (自研)
     const engine_type = b.option([]const u8, "engine", "QUIC engine implementation (hybrid or native)") orelse "hybrid";
-    const backend = b.option([]const u8, "backend", "backend type (tap|af_xdp|dpdk)") orelse "tap";
 
     // QUIC 基于 UDP，UDP 仅在 zlstack 后端可用，因此 zlquic 默认走 zlstack 后端
     const backend_type = b.option(enum { posix, zlstack }, "backend-type", "Network backend type for zlcore (QUIC requires zlstack)") orelse .zlstack;
@@ -16,7 +15,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .backend = backend_type,
-        .@"zlstack-backend" = backend,
     });
 
     // 创建核心模块
