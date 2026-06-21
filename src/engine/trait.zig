@@ -1,6 +1,36 @@
 const std = @import("std");
 const zlcore = @import("zlcore");
 
+pub const ConnectionId = struct {
+    data: [20]u8,
+    len: u8,
+
+    pub fn init(bytes: []const u8) ConnectionId {
+        var cid: ConnectionId = .{ .data = undefined, .len = @min(bytes.len, 20) };
+        @memset(&cid.data, 0);
+        @memcpy(cid.data[0..cid.len], bytes[0..cid.len]);
+        return cid;
+    }
+
+    pub fn hash(self: ConnectionId) u64 {
+        return std.mem.hash(u8, self.data[0..self.len]);
+    }
+
+    pub fn eql(l: ConnectionId, r: ConnectionId) bool {
+        return l.len == r.len and std.mem.eql(u8, l.data[0..l.len], r.data[0..r.len]);
+    }
+
+    pub fn copy(self: *ConnectionId, bytes: []const u8) void {
+        @memset(&self.data, 0);
+        self.len = @min(bytes.len, 20);
+        @memcpy(self.data[0..self.len], bytes[0..self.len]);
+    }
+
+    pub fn slice(self: ConnectionId) []const u8 {
+        return self.data[0..self.len];
+    }
+};
+
 pub const QuicEngine = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -38,11 +68,6 @@ pub const QuicEngine = struct {
     pub fn getConnectionStats(self: QuicEngine, conn_id: ConnectionId) ?Stats {
         return self.vtable.getConnectionStats(self.ptr, conn_id);
     }
-};
-
-pub const ConnectionId = struct {
-    data: [20]u8,
-    len: u8,
 };
 
 pub const RemoteAddr = struct {

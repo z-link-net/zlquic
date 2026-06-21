@@ -20,7 +20,10 @@ pub const UdpTransport = struct {
     }
 
     pub fn deinit(self: *UdpTransport) void {
-        _ = udp_api.close(self.udp_handle) catch {};
+        udp_api.close(self.udp_handle) catch |err| {
+            // 记录关闭错误，但不 panic
+            std.debug.print("UdpTransport deinit: close failed: {any}\n", .{err});
+        };
     }
 
     pub fn sendTo(self: *UdpTransport, dst_ip: u32, dst_port: u16, data: []const u8) !usize {
@@ -47,13 +50,23 @@ pub const UdpTransport = struct {
         const PacketBuf = udp_api.PacketBuf;
         const pkt: *PacketBuf = @ptrCast(@alignCast(zc.handle));
 
+        // Safety check: ensure buffer address and length are valid
+        if (pkt.buf_len == 0 or pkt.data_off >= pkt.buf_len) {
+            zlcore.protocols.udp.releaseZcBuffer(zc.handle);
+            return error.InvalidPacket;
+        }
+
         // Find the IP header start
         var ip_hdr_len: usize = 20; // Default fallback
+        const max_ip_hdr_len = @min(60, pkt.buf_len); // IPv4 header max = 15 * 4 = 60
         var x: usize = 5;
         while (x <= 15) : (x += 1) {
             const len = x * 4;
+            if (len > max_ip_hdr_len) continue;
             if (pkt.data_off < 8 + len) continue;
             const first_byte_offset = pkt.data_off - 8 - len;
+            // Boundary check before reading
+            if (first_byte_offset < 0 or first_byte_offset + 10 >= pkt.buf_len) continue;
             if (pkt.buf_addr[first_byte_offset] == (0x40 + x) and pkt.buf_addr[first_byte_offset + 9] == 17) {
                 ip_hdr_len = len;
                 break;
@@ -61,6 +74,16 @@ pub const UdpTransport = struct {
         }
 
         const first_byte_offset = pkt.data_off - 8 - ip_hdr_len;
+        // Final boundary validation before extracting IP/port
+        if (first_byte_offset < 0 or first_byte_offset + 16 > pkt.buf_len) {
+            zlcore.protocols.udp.releaseZcBuffer(zc.handle);
+            return error.InvalidPacket;
+        }
+        if (pkt.data_off < 8 or pkt.data_off - 8 + 2 > pkt.buf_len) {
+            zlcore.protocols.udp.releaseZcBuffer(zc.handle);
+            return error.InvalidPacket;
+        }
+
         const src_ip = std.mem.readInt(u32, pkt.buf_addr[first_byte_offset + 12 .. first_byte_offset + 16][0..4], .big);
         const src_port = std.mem.readInt(u16, pkt.buf_addr[pkt.data_off - 8 .. pkt.data_off - 6][0..2], .big);
 

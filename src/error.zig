@@ -5,4 +5,11 @@ pub const QuicError = error{
     InvalidPacket,
     ProtocolViolation,
     InternalError,
+    Ngtcp2InitFailed,
+    CryptoInitFailed,
+    WouldBlock,
+    OutOfMemory,
+    BadFd,
+    ConnectionResetByPeer,
+    NotSupported,
 };

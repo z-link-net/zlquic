@@ -30,14 +30,17 @@ pub fn build(b: *std.Build) void {
     // 编译选项
     const options = b.addOptions();
     options.addOption([]const u8, "engine_type", engine_type);
+    options.addOption(enum { posix, zlstack }, "backend_type", backend_type);
     lib_mod.addOptions("build_options", options);
 
-    // 如果是混合模式，链接 ngtcp2
+    // 引擎条件编译：hybrid 链接 ngtcp2，native 留空（自研引擎占位）
     if (std.mem.eql(u8, engine_type, "hybrid")) {
         lib_mod.link_libc = true;
         lib_mod.linkSystemLibrary("ngtcp2", .{});
         lib_mod.linkSystemLibrary("ssl", .{});
         lib_mod.linkSystemLibrary("crypto", .{});
+    } else if (!std.mem.eql(u8, engine_type, "native")) {
+        @panic("engine must be 'hybrid' or 'native', got: " ++ engine_type);
     }
 
     const lib = b.addLibrary(.{
