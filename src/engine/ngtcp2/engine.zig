@@ -23,7 +23,6 @@ const openssl = struct {
 };
 
 const TAG_LEN = 16;
-const MASK sample_len = 4;
 
 pub const KeyMaterial = struct {
     key: [32]u8,
@@ -302,23 +301,22 @@ fn recvCryptoDataCallback(
     // 当前为占位实现：QUIC 的 TLS 握手由 ngtcp2 内部处理，
     // 实际项目中应在此处将数据喂给 TLS 状态机（如 OpenSSL BIO 或自定义 HKDF 派生）
     // 这里至少记录偏移和数据长度，确保不静默失败
-    _ = offset;
     _ = user_data;
 
     // 验证：如果是 Initial 阶段且 offset=0，说明是 Client Initial 包
-    if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_INITIAL and offset == 0 and datalen > 0) {
+    if (encryption_level == c.NGTCP2_CRYPTO_LEVEL_INITIAL and offset == 0 and datalen > 0) {
         // Client Initial 包含 TLS ClientHello，应由 ngtcp2 处理
         // 返回 0 表示已接收，ngtcp2 会继续处理
         return 0;
     }
 
     // Handshake 阶段数据
-    if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE and datalen > 0) {
+    if (encryption_level == c.NGTCP2_CRYPTO_LEVEL_HANDSHAKE and datalen > 0) {
         return 0;
     }
 
     // Application 数据不应通过此回调传递（应通过 stream 数据）
-    if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_APPLICATION) {
+    if (encryption_level == c.NGTCP2_CRYPTO_LEVEL_APPLICATION) {
         return c.NGTCP2_ERR_CRYPTO;
     }
 
@@ -340,8 +338,15 @@ fn encryptCallback(
     // 占位实现：QUIC 的 AEAD 加密由 ngtcp2 通过 OpenSSL 底层处理
     // ngtcp2 的 aead_ctx 实际指向 OpenSSL EVP_CIPHER_CTX
     // 此处返回 0 表示加密成功，实际加密由 ngtcp2 在 C 层完成
-    _ = dest; _ = aead; _ = aead_ctx; _ = plaintext; _ = plaintextlen;
-    _ = nonce; _ = noncelen; _ = ad; _ = adlen;
+    _ = dest;
+    _ = aead;
+    _ = aead_ctx;
+    _ = plaintext;
+    _ = plaintextlen;
+    _ = nonce;
+    _ = noncelen;
+    _ = ad;
+    _ = adlen;
 
     // 注意：ngtcp2 的加密回调在 QUIC 1.0 中通常由 ngtcp2 自身管理，
     // 真正的 AEAD 操作在 ngtcp2 内部通过 OpenSSL 完成。
@@ -361,8 +366,14 @@ fn decryptCallback(
     ad: [*c]const u8,
     adlen: usize,
 ) callconv(.c) c_int {
-    _ = dest; _ = aead; _ = aead_ctx; _ = ciphertext; _ = ciphertextlen;
-    _ = nonce; _ = noncelen; _ = ad; _ = adlen;
+    _ = dest;
+    _ = aead;
+    _ = aead_ctx;
+    _ = ciphertext;
+    _ = nonce;
+    _ = noncelen;
+    _ = ad;
+    _ = adlen;
 
     // 同 encryptCallback，实际解密由 ngtcp2 在 C 层通过 OpenSSL 完成
     if (ciphertextlen < TAG_LEN) return c.NGTCP2_ERR_DECRYPT;
@@ -376,7 +387,9 @@ fn hpMaskCallback(
     hp_ctx: [*c]const c.ngtcp2_crypto_cipher_ctx,
     sample: [*c]const u8,
 ) callconv(.c) c_int {
-    _ = dest; _ = hp; _ = hp_ctx; _ = sample;
+    _ = hp;
+    _ = hp_ctx;
+    _ = sample;
     // 实际 HP 掩码由 ngtcp2 通过 OpenSSL 完成
     @memset(dest[0..5], 0);
     return 0;
@@ -391,7 +404,11 @@ fn hpSampleCallback(
     pktlen: usize,
     sample_offset: u64,
 ) callconv(.c) c_int {
-    _ = dest; _ = hp; _ = hp_ctx; _ = pkt; _ = pktlen; _ = sample_offset;
+    _ = hp;
+    _ = hp_ctx;
+    _ = pkt;
+    _ = pktlen;
+    _ = sample_offset;
     @memset(dest[0..4], 0);
     return 0;
 }
@@ -406,18 +423,28 @@ fn sendStreamDataCallback(
     pflags: *u32,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn; _ = stream_id; _ = flags; _ = buf; _ = buflen; _ = pflags; _ = user_data;
+    _ = conn;
+    _ = stream_id;
+    _ = flags;
+    _ = buf;
+    _ = buflen;
+    _ = pflags;
+    _ = user_data;
     return 0;
 }
 
 /// streamOpenedCallback: 流打开通知
 fn streamOpenedCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*anyopaque) callconv(.c) void {
-    _ = conn; _ = stream_id; _ = user_data;
+    _ = conn;
+    _ = stream_id;
+    _ = user_data;
 }
 
 /// streamClosedCallback: 流关闭通知
 fn streamClosedCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*anyopaque) callconv(.c) void {
-    _ = conn; _ = stream_id; _ = user_data;
+    _ = conn;
+    _ = stream_id;
+    _ = user_data;
 }
 
 /// recvStreamDataCallback: 接收流数据
@@ -432,7 +459,14 @@ fn recvStreamDataCallback(
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     // 当前占位：实际项目中应将数据传递给应用层 HTTP3 处理器
-    _ = conn; _ = flags; _ = stream_id; _ = offset; _ = data; _ = datalen; _ = user_data; _ = stream_user_data;
+    _ = conn;
+    _ = flags;
+    _ = stream_id;
+    _ = offset;
+    _ = data;
+    _ = datalen;
+    _ = user_data;
+    _ = stream_user_data;
     return 0;
 }
 
@@ -452,7 +486,8 @@ fn getNewConnectionIdCallback(
     cidlen: usize,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn; _ = user_data;
+    _ = conn;
+    _ = user_data;
     if (cid) |c_cid| {
         c_cid.datalen = @intCast(cidlen);
         getRandomBytes(c_cid.data[0..cidlen]);
@@ -486,7 +521,6 @@ fn milliTimestamp() i64 {
     return 0;
 }
 
-
 /// updateKeyCallback: 处理密钥更新（Key Rotation）
 /// 当 QUIC 连接需要轮换密钥时，ngtcp2 调用此回调安装新密钥
 fn updateKeyCallback(
@@ -504,9 +538,17 @@ fn updateKeyCallback(
 ) callconv(.c) c_int {
     // 占位实现：ngtcp2 在 C 层通过 OpenSSL 管理密钥轮换
     // 实际项目中可在此处记录密钥轮换事件或触发监控
-    _ = conn; _ = rx_secret; _ = tx_secret; _ = rx_aead_ctx; _ = rx_iv;
-    _ = tx_aead_ctx; _ = tx_iv; _ = current_rx_secret; _ = current_tx_secret;
-    _ = secretlen; _ = user_data;
+    _ = conn;
+    _ = rx_secret;
+    _ = tx_secret;
+    _ = rx_aead_ctx;
+    _ = rx_iv;
+    _ = tx_aead_ctx;
+    _ = tx_iv;
+    _ = current_rx_secret;
+    _ = current_tx_secret;
+    _ = secretlen;
+    _ = user_data;
     return 0;
 }
 
@@ -521,8 +563,14 @@ fn connCloseCallback(
     user_data: ?*anyopaque,
     frame: ?*const c.ngtcp2_frame,
 ) callconv(.c) void {
-    _ = conn; _ = flags; _ = error_code; _ = frame_type; _ = transport_error_code;
-    _ = last_stream_id; _ = user_data; _ = frame;
+    _ = conn;
+    _ = flags;
+    _ = error_code;
+    _ = frame_type;
+    _ = transport_error_code;
+    _ = last_stream_id;
+    _ = user_data;
+    _ = frame;
 }
 
 /// recvAckCallback: 接收 ACK 帧通知
@@ -531,12 +579,15 @@ fn recvAckCallback(
     ack: ?*const c.ngtcp2_ack,
     user_data: ?*anyopaque,
 ) callconv(.c) void {
-    _ = conn; _ = ack; _ = user_data;
+    _ = conn;
+    _ = ack;
+    _ = user_data;
 }
 
 /// onPtoCallback: PTO（Probe Timeout）触发通知
 fn onPtoCallback(conn: ?*c.ngtcp2_conn, user_data: ?*anyopaque) callconv(.c) void {
-    _ = conn; _ = user_data;
+    _ = conn;
+    _ = user_data;
 }
 
 /// versionNegotiationCallback: 版本协商通知
@@ -546,7 +597,10 @@ fn versionNegotiationCallback(
     sulen: usize,
     user_data: ?*anyopaque,
 ) callconv(.c) void {
-    _ = conn; _ = su; _ = sulen; _ = user_data;
+    _ = conn;
+    _ = su;
+    _ = sulen;
+    _ = user_data;
 }
 
 /// cryptoDataCallback: TLS 密钥材料回调
@@ -557,7 +611,11 @@ fn cryptoDataCallback(
     secretlen: usize,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn; _ = encryption_level; _ = secret; _ = secretlen; _ = user_data;
+    _ = conn;
+    _ = encryption_level;
+    _ = secret;
+    _ = secretlen;
+    _ = user_data;
     return 0;
 }
 
@@ -567,7 +625,9 @@ fn removeConnectionIdCallback(
     cid: *const c.ngtcp2_cid,
     user_data: ?*anyopaque,
 ) callconv(.c) void {
-    _ = conn; _ = cid; _ = user_data;
+    _ = conn;
+    _ = cid;
+    _ = user_data;
 }
 
 /// fillConnectionIdCallback: 填充连接 ID 回调
@@ -578,7 +638,8 @@ fn fillConnectionIdCallback(
     destlen: usize,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn; _ = user_data;
+    _ = conn;
+    _ = user_data;
     if (cid) |c_cid| {
         c_cid.datalen = @intCast(destlen);
         getRandomBytes(dest[0..destlen]);
@@ -591,7 +652,9 @@ fn recvClientInitialCallback(
     dcid: ?*const c.ngtcp2_cid,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn; _ = dcid; _ = user_data;
+    _ = conn;
+    _ = dcid;
+    _ = user_data;
     return 0;
 }
 
@@ -601,7 +664,7 @@ test "Ngtcp2Engine basic operations" {
     defer engine.deinit();
 
     const conn_id = trait.ConnectionId{
-        .data = [_]u8{1, 2, 3, 4, 5, 6, 7, 8} ++ [_]u8{0}**12,
+        .data = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 } ++ [_]u8{0} ** 12,
         .len = 8,
     };
 

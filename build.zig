@@ -7,8 +7,8 @@ pub fn build(b: *std.Build) void {
     // 提供引擎选项：hybrid (ngtcp2) 或 native (自研)
     const engine_type = b.option([]const u8, "engine", "QUIC engine implementation (hybrid or native)") orelse "hybrid";
 
-    // QUIC 基于 UDP，UDP 仅在 zlstack 后端可用，因此 zlquic 默认走 zlstack 后端
-    const backend_type = b.option(enum { posix, zlstack }, "backend-type", "Network backend type for zlcore (QUIC requires zlstack)") orelse .zlstack;
+    const BackendType = enum { posix, zlstack };
+    const backend_type = b.option(BackendType, "backend-type", "Network backend type for zlcore (QUIC requires zlstack)") orelse .zlstack;
 
     // P2 收敛：zlquic 只依赖 zlcore，所有 zlstack/zlink 类型通过 zlcore 间接访问
     const zlcore_dep = b.dependency("zlcore", .{
@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
     // 编译选项
     const options = b.addOptions();
     options.addOption([]const u8, "engine_type", engine_type);
-    options.addOption(enum { posix, zlstack }, "backend_type", backend_type);
+    options.addOption(BackendType, "backend_type", backend_type);
     lib_mod.addOptions("build_options", options);
 
     // 引擎条件编译：hybrid 链接 ngtcp2，native 留空（自研引擎占位）
@@ -39,8 +39,11 @@ pub fn build(b: *std.Build) void {
         lib_mod.linkSystemLibrary("ngtcp2", .{});
         lib_mod.linkSystemLibrary("ssl", .{});
         lib_mod.linkSystemLibrary("crypto", .{});
-    } else if (!std.mem.eql(u8, engine_type, "native")) {
-        @panic("engine must be 'hybrid' or 'native', got: " ++ engine_type);
+    } else if (std.mem.eql(u8, engine_type, "native")) {
+        // native implementation
+    } else {
+        std.debug.print("engine must be 'hybrid' or 'native', got: {s}\n", .{engine_type});
+        @panic("invalid engine option");
     }
 
     const lib = b.addLibrary(.{
