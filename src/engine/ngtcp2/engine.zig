@@ -6,17 +6,17 @@ const zlcore = @import("zlcore");
 
 const openssl = struct {
     pub const EVP_CIPHER_CTX = opaque {};
-    pub extern "crypto" fn EVP_CIPHER_CTX_new() callconv(.C) ?*EVP_CIPHER_CTX;
-    pub extern "crypto" fn EVP_CIPHER_CTX_free(ctx: ?*EVP_CIPHER_CTX) callconv(.C) void;
-    pub extern "crypto" fn EVP_aes_256_gcm() callconv(.C) *const anyopaque;
-    pub extern "crypto" fn EVP_aes_128_gcm() callconv(.C) *const anyopaque;
-    pub extern "crypto" fn EVP_EncryptInit_ex(ctx: ?*EVP_CIPHER_CTX, cipher: *const anyopaque, impl: ?*anyopaque, key: [*c]const u8, iv: [*c]const u8) callconv(.C) c_int;
-    pub extern "crypto" fn EVP_DecryptInit_ex(ctx: ?*EVP_CIPHER_CTX, cipher: *const anyopaque, impl: ?*anyopaque, key: [*c]const u8, iv: [*c]const u8) callconv(.C) c_int;
-    pub extern "crypto" fn EVP_EncryptUpdate(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int, in_: [*c]const u8, in_: usize) callconv(.C) c_int;
-    pub extern "crypto" fn EVP_DecryptUpdate(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int, in_: [*c]const u8, in_: usize) callconv(.C) c_int;
-    pub extern "crypto" fn EVP_EncryptFinal_ex(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int) callconv(.C) c_int;
-    pub extern "crypto" fn EVP_DecryptFinal_ex(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int) callconv(.C) c_int;
-    pub extern "crypto" fn EVP_CIPHER_CTX_ctrl(ctx: ?*EVP_CIPHER_CTX, type_: c_int, arg: c_int, ptr: ?*anyopaque) callconv(.C) c_int;
+    pub extern "crypto" fn EVP_CIPHER_CTX_new() callconv(.c) ?*EVP_CIPHER_CTX;
+    pub extern "crypto" fn EVP_CIPHER_CTX_free(ctx: ?*EVP_CIPHER_CTX) callconv(.c) void;
+    pub extern "crypto" fn EVP_aes_256_gcm() callconv(.c) *const anyopaque;
+    pub extern "crypto" fn EVP_aes_128_gcm() callconv(.c) *const anyopaque;
+    pub extern "crypto" fn EVP_EncryptInit_ex(ctx: ?*EVP_CIPHER_CTX, cipher: *const anyopaque, impl: ?*anyopaque, key: [*c]const u8, iv: [*c]const u8) callconv(.c) c_int;
+    pub extern "crypto" fn EVP_DecryptInit_ex(ctx: ?*EVP_CIPHER_CTX, cipher: *const anyopaque, impl: ?*anyopaque, key: [*c]const u8, iv: [*c]const u8) callconv(.c) c_int;
+    pub extern "crypto" fn EVP_EncryptUpdate(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int, in_: [*c]const u8, in_: usize) callconv(.c) c_int;
+    pub extern "crypto" fn EVP_DecryptUpdate(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int, in_: [*c]const u8, in_: usize) callconv(.c) c_int;
+    pub extern "crypto" fn EVP_EncryptFinal_ex(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int) callconv(.c) c_int;
+    pub extern "crypto" fn EVP_DecryptFinal_ex(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int) callconv(.c) c_int;
+    pub extern "crypto" fn EVP_CIPHER_CTX_ctrl(ctx: ?*EVP_CIPHER_CTX, type_: c_int, arg: c_int, ptr: ?*anyopaque) callconv(.c) c_int;
     pub const EVP_CTRL_GCM_GET_TAG: c_int = 16;
     pub const EVP_CTRL_GCM_SET_TAG: c_int = 17;
     pub const EVP_CTRL_GCM_SET_IVLEN: c_int = 9;
@@ -78,19 +78,16 @@ pub const Ngtcp2Engine = struct {
         self.callbacks.encrypt = encryptCallback;
         self.callbacks.decrypt = decryptCallback;
         self.callbacks.hp_mask = hpMaskCallback;
-        self.callbacks.hp_sample = hpSampleCallback;
 
         // Stream callbacks
         self.callbacks.recv_stream_data = recvStreamDataCallback;
-        self.callbacks.send_stream_data = sendStreamDataCallback;
-        self.callbacks.stream_opened = streamOpenedCallback;
-        self.callbacks.stream_closed = streamClosedCallback;
+        self.callbacks.stream_open = streamOpenCallback;
+        self.callbacks.stream_close = streamCloseCallback;
 
         // Connection ID management
         self.callbacks.rand = randCallback;
         self.callbacks.get_new_connection_id = getNewConnectionIdCallback;
         self.callbacks.remove_connection_id = removeConnectionIdCallback;
-        self.callbacks.fill_connection_id = fillConnectionIdCallback;
 
         // Key update
         self.callbacks.update_key = updateKeyCallback;
@@ -98,20 +95,13 @@ pub const Ngtcp2Engine = struct {
         // Handshake
         self.callbacks.recv_client_initial = recvClientInitialCallback;
 
-        // Connection close
-        self.callbacks.conn_close = connCloseCallback;
-
-        // ACK
-        self.callbacks.recv_ack = recvAckCallback;
-
-        // PTO
-        self.callbacks.on_pto = onPtoCallback;
-
         // Version negotiation
         self.callbacks.version_negotiation = versionNegotiationCallback;
 
-        // Key exchange (TLS)
-        self.callbacks.crypto_data = cryptoDataCallback;
+        // Required by ngtcp2 for ownership cleanup / path challenge.
+        self.callbacks.delete_crypto_aead_ctx = deleteCryptoAeadCtxCallback;
+        self.callbacks.delete_crypto_cipher_ctx = deleteCryptoCipherCtxCallback;
+        self.callbacks.get_path_challenge_data = getPathChallengeDataCallback;
 
         return self;
     }
@@ -413,38 +403,30 @@ fn hpSampleCallback(
     return 0;
 }
 
-/// sendStreamDataCallback: 发送流数据（占位）
-fn sendStreamDataCallback(
-    conn: ?*c.ngtcp2_conn,
-    stream_id: i64,
-    flags: u32,
-    buf: [*c]u8,
-    buflen: usize,
-    pflags: *u32,
-    user_data: ?*anyopaque,
-) callconv(.c) c_int {
+/// streamOpenCallback: 流打开通知
+fn streamOpenCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*anyopaque) callconv(.c) c_int {
     _ = conn;
     _ = stream_id;
-    _ = flags;
-    _ = buf;
-    _ = buflen;
-    _ = pflags;
     _ = user_data;
     return 0;
 }
 
-/// streamOpenedCallback: 流打开通知
-fn streamOpenedCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*anyopaque) callconv(.c) void {
+/// streamCloseCallback: 流关闭通知
+fn streamCloseCallback(
+    conn: ?*c.ngtcp2_conn,
+    flags: u32,
+    stream_id: i64,
+    app_error_code: u64,
+    user_data: ?*anyopaque,
+    stream_user_data: ?*anyopaque,
+) callconv(.c) c_int {
     _ = conn;
+    _ = flags;
     _ = stream_id;
+    _ = app_error_code;
     _ = user_data;
-}
-
-/// streamClosedCallback: 流关闭通知
-fn streamClosedCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*anyopaque) callconv(.c) void {
-    _ = conn;
-    _ = stream_id;
-    _ = user_data;
+    _ = stream_user_data;
+    return 0;
 }
 
 /// recvStreamDataCallback: 接收流数据
@@ -493,6 +475,41 @@ fn getNewConnectionIdCallback(
         getRandomBytes(c_cid.data[0..cidlen]);
     }
     getRandomBytes(token[0..16]);
+    return 0;
+}
+
+fn deleteCryptoAeadCtxCallback(
+    conn: ?*c.ngtcp2_conn,
+    aead_ctx: [*c]c.ngtcp2_crypto_aead_ctx,
+    user_data: ?*anyopaque,
+) callconv(.c) void {
+    _ = conn;
+    _ = user_data;
+    if (aead_ctx.native_handle) |native| {
+        openssl.EVP_CIPHER_CTX_free(@ptrCast(@alignCast(native)));
+    }
+}
+
+fn deleteCryptoCipherCtxCallback(
+    conn: ?*c.ngtcp2_conn,
+    cipher_ctx: [*c]c.ngtcp2_crypto_cipher_ctx,
+    user_data: ?*anyopaque,
+) callconv(.c) void {
+    _ = conn;
+    _ = user_data;
+    if (cipher_ctx.native_handle) |native| {
+        openssl.EVP_CIPHER_CTX_free(@ptrCast(@alignCast(native)));
+    }
+}
+
+fn getPathChallengeDataCallback(
+    conn: ?*c.ngtcp2_conn,
+    data: [*c]u8,
+    user_data: ?*anyopaque,
+) callconv(.c) c_int {
+    _ = conn;
+    _ = user_data;
+    getRandomBytes(data[0..c.NGTCP2_PATH_CHALLENGE_DATALEN]);
     return 0;
 }
 
@@ -593,14 +610,15 @@ fn onPtoCallback(conn: ?*c.ngtcp2_conn, user_data: ?*anyopaque) callconv(.c) voi
 /// versionNegotiationCallback: 版本协商通知
 fn versionNegotiationCallback(
     conn: ?*c.ngtcp2_conn,
-    su: [*c]const c.ngtcp2_supported_version,
-    sulen: usize,
+    version: u32,
+    client_dcid: [*c]const c.ngtcp2_cid,
     user_data: ?*anyopaque,
-) callconv(.c) void {
+) callconv(.c) c_int {
     _ = conn;
-    _ = su;
-    _ = sulen;
+    _ = version;
+    _ = client_dcid;
     _ = user_data;
+    return 0;
 }
 
 /// cryptoDataCallback: TLS 密钥材料回调
@@ -622,12 +640,13 @@ fn cryptoDataCallback(
 /// removeConnectionIdCallback: 移除连接 ID 通知
 fn removeConnectionIdCallback(
     conn: ?*c.ngtcp2_conn,
-    cid: *const c.ngtcp2_cid,
+    cid: [*c]const c.ngtcp2_cid,
     user_data: ?*anyopaque,
-) callconv(.c) void {
+) callconv(.c) c_int {
     _ = conn;
     _ = cid;
     _ = user_data;
+    return 0;
 }
 
 /// fillConnectionIdCallback: 填充连接 ID 回调
