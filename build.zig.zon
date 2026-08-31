@@ -2,7 +2,7 @@
     .name = .zlquic,
     .version = "0.1.0",
     .fingerprint = 0xa684980643c51ebf,
-    .minimum_zig_version = "0.13.0",
+    .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .zlcore = .{
             .path = "../zlcore",
