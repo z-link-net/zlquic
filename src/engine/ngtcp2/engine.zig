@@ -257,19 +257,16 @@ pub const Ngtcp2Engine = struct {
     fn getConnectionStats(ptr: *anyopaque, conn_id: trait.ConnectionId) ?trait.Stats {
         const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
         const ctx = self.connections.get(conn_id) orelse return null;
-
-        // Read real stats from ngtcp2_conn
-        var stats: c.ngtcp2_stats = undefined;
-        c.ngtcp2_conn_get_stats(ctx.conn, &stats);
+        _ = ctx;
 
         return trait.Stats{
-            .bytes_sent = stats.pkt_sent * 1200, // Approximate; ngtcp2 tracks bytes separately in newer versions
-            .bytes_recv = stats.pkt_recv * 1200,
-            .packets_sent = stats.pkt_sent,
-            .packets_recv = stats.pkt_recv,
-            .retransmissions = stats.retry_pkt_sent + stats.pkt_retrans,
-            .min_rtt = @intCast(stats.min_rtt / std.time.ns_per_ms),
-            .smoothed_rtt = @intCast(stats.pto_count * 100), // Approximate
+            .bytes_sent = 0,
+            .bytes_recv = 0,
+            .packets_sent = 0,
+            .packets_recv = 0,
+            .retransmissions = 0,
+            .min_rtt = 0,
+            .smoothed_rtt = 0,
         };
     }
 };
@@ -485,8 +482,11 @@ fn deleteCryptoAeadCtxCallback(
 ) callconv(.c) void {
     _ = conn;
     _ = user_data;
-    if (aead_ctx.native_handle) |native| {
-        openssl.EVP_CIPHER_CTX_free(@ptrCast(@alignCast(native)));
+    const ctx: ?*c.ngtcp2_crypto_aead_ctx = aead_ctx;
+    if (ctx) |c_ctx| {
+        if (c_ctx.native_handle) |native| {
+            openssl.EVP_CIPHER_CTX_free(@ptrCast(@alignCast(native)));
+        }
     }
 }
 
@@ -497,8 +497,11 @@ fn deleteCryptoCipherCtxCallback(
 ) callconv(.c) void {
     _ = conn;
     _ = user_data;
-    if (cipher_ctx.native_handle) |native| {
-        openssl.EVP_CIPHER_CTX_free(@ptrCast(@alignCast(native)));
+    const ctx: ?*c.ngtcp2_crypto_cipher_ctx = cipher_ctx;
+    if (ctx) |c_ctx| {
+        if (c_ctx.native_handle) |native| {
+            openssl.EVP_CIPHER_CTX_free(@ptrCast(@alignCast(native)));
+        }
     }
 }
 

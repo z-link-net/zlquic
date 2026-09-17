@@ -34,65 +34,60 @@ pub const UdpTransport = struct {
         return udp_api.recv(self.udp_handle, out);
     }
 
+    pub const QuicDatagram = struct {
+        data: []const u8,
+        remote_ip: u32,
+        remote_port: u16,
+        local_port: u16,
+        lease_handle: ?*anyopaque = null,
+        gso_size: u16 = 0,
+
+        pub inline fn release(self: *QuicDatagram) void {
+            if (self.lease_handle) |h| {
+                zlcore.protocols.udp.releaseZcBuffer(h);
+                self.lease_handle = null;
+            }
+        }
+    };
+
     pub const UdpPacket = struct {
         data: []const u8,
         ip: u32,
         port: u16,
-        handle: *anyopaque,
+        handle: ?*anyopaque = null,
 
         pub fn release(self: UdpPacket) void {
-            zlcore.protocols.udp.releaseZcBuffer(self.handle);
+            if (self.handle) |h| {
+                zlcore.protocols.udp.releaseZcBuffer(h);
+            }
         }
     };
 
     pub fn recvFrom(self: *UdpTransport) !UdpPacket {
-        const zc = try zlcore.protocols.udp.recvZc(self.udp_handle);
-        const PacketBuf = udp_api.PacketBuf;
-        const pkt: *PacketBuf = @ptrCast(@alignCast(zc.handle));
-
-        // Safety check: ensure buffer address and length are valid
-        if (pkt.buf_len == 0 or pkt.data_off >= pkt.buf_len) {
-            zlcore.protocols.udp.releaseZcBuffer(zc.handle);
-            return error.InvalidPacket;
-        }
-
-        // Find the IP header start
-        var ip_hdr_len: usize = 20; // Default fallback
-        const max_ip_hdr_len = @min(60, pkt.buf_len); // IPv4 header max = 15 * 4 = 60
-        var x: usize = 5;
-        while (x <= 15) : (x += 1) {
-            const len = x * 4;
-            if (len > max_ip_hdr_len) continue;
-            if (pkt.data_off < 8 + len) continue;
-            const first_byte_offset = pkt.data_off - 8 - len;
-            // Boundary check before reading
-            if (first_byte_offset < 0 or first_byte_offset + 10 >= pkt.buf_len) continue;
-            if (pkt.buf_addr[first_byte_offset] == (0x40 + x) and pkt.buf_addr[first_byte_offset + 9] == 17) {
-                ip_hdr_len = len;
-                break;
-            }
-        }
-
-        const first_byte_offset = pkt.data_off - 8 - ip_hdr_len;
-        // Final boundary validation before extracting IP/port
-        if (first_byte_offset < 0 or first_byte_offset + 16 > pkt.buf_len) {
-            zlcore.protocols.udp.releaseZcBuffer(zc.handle);
-            return error.InvalidPacket;
-        }
-        if (pkt.data_off < 8 or pkt.data_off - 8 + 2 > pkt.buf_len) {
-            zlcore.protocols.udp.releaseZcBuffer(zc.handle);
-            return error.InvalidPacket;
-        }
-
-        const src_ip = std.mem.readInt(u32, pkt.buf_addr[first_byte_offset + 12 .. first_byte_offset + 16][0..4], .big);
-        const src_port = std.mem.readInt(u16, pkt.buf_addr[pkt.data_off - 8 .. pkt.data_off - 6][0..2], .big);
-
+        const dgram = try zlcore.protocols.udp.recvDatagramZc(self.udp_handle);
         return UdpPacket{
-            .data = zc.data,
-            .ip = src_ip,
-            .port = src_port,
-            .handle = zc.handle,
+            .data = dgram.data,
+            .ip = dgram.remote_ip,
+            .port = dgram.remote_port,
+            .handle = dgram.lease_handle,
         };
+    }
+
+    pub fn recvZcPacket(self: *UdpTransport) !QuicDatagram {
+        const dgram = try zlcore.protocols.udp.recvDatagramZc(self.udp_handle);
+        return QuicDatagram{
+            .data = dgram.data,
+            .remote_ip = dgram.remote_ip,
+            .remote_port = dgram.remote_port,
+            .local_port = dgram.local_port,
+            .lease_handle = dgram.lease_handle,
+            .gso_size = dgram.gso_size,
+        };
+    }
+
+    pub fn releasePacket(self: *UdpTransport, dgram: *QuicDatagram) void {
+        _ = self;
+        dgram.release();
     }
 
     pub fn wait(self: *UdpTransport, event_loop: *zlcore.traits.event_loop.EventLoop, timeout_ms: i32) !usize {
