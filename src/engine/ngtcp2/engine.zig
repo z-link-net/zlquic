@@ -147,7 +147,7 @@ pub const Ngtcp2Engine = struct {
             .vtable = &.{
                 .deinit = deinitTrait,
                 .createConnection = createConnection,
-                .closeConnection = closeConnection,
+                .closeConnection = closeConnectionTrait,
                 .onUdpPacket = onUdpPacket,
                 .getConnectionStats = getConnectionStats,
             },
@@ -187,6 +187,10 @@ pub const Ngtcp2Engine = struct {
     ) !*ConnectionContext {
         if (self.connections.get(conn_id)) |existing| {
             return existing;
+        }
+
+        if (self.connections.count() >= self.config.max_connections) {
+            return error.ConnectionTableFull;
         }
 
         const ctx = try self.allocator.create(ConnectionContext);
@@ -284,8 +288,7 @@ pub const Ngtcp2Engine = struct {
         _ = try self.createConnectionCtx(conn_id, .{ .ip = 0, .port = 0 }, null);
     }
 
-    fn closeConnection(ptr: *anyopaque, conn_id: trait.ConnectionId) void {
-        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+    pub fn closeConnection(self: *Ngtcp2Engine, conn_id: trait.ConnectionId) void {
         if (self.connections.fetchRemove(conn_id)) |entry| {
             const ctx = entry.value;
             if (ctx.encrypt_ctx) |ectx| c.EVP_CIPHER_CTX_free(ectx);
@@ -296,6 +299,11 @@ pub const Ngtcp2Engine = struct {
             c.ngtcp2_conn_del(ctx.conn);
             self.allocator.destroy(ctx);
         }
+    }
+
+    fn closeConnectionTrait(ptr: *anyopaque, conn_id: trait.ConnectionId) void {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        self.closeConnection(conn_id);
     }
 
     fn onUdpPacket(ptr: *anyopaque, data: []const u8, addr: trait.RemoteAddr) anyerror!void {
@@ -313,7 +321,17 @@ pub const Ngtcp2Engine = struct {
         conn_id.len = @intCast(dcid_len);
         @memcpy(conn_id.data[0..dcid_len], dest_cid.dcid[0..dcid_len]);
 
+        // RFC 9000: 只有 Long Header 的 Initial 报文才允许创建新连接
+        // 非 Initial 报文针对未知 CID 直接静默丢弃，彻底消除内存耗尽攻击
+        const is_initial = (data.len > 0) and ((data[0] & 0x80) != 0) and ((data[0] & 0x30) == 0x00);
+
         const ctx = self.connections.get(conn_id) orelse blk: {
+            if (!is_initial) {
+                return;
+            }
+            if (self.connections.count() >= self.config.max_connections) {
+                return error.ConnectionTableFull;
+            }
             const new_ctx = try self.createConnectionCtx(conn_id, addr, null);
             break :blk new_ctx;
         };
@@ -451,17 +469,47 @@ pub const Ngtcp2Engine = struct {
         return false;
     }
 
-    /// 扫描引擎中所有连接并处理超时，返回触发超时的连接总数
+    /// 扫描引擎中所有连接并处理超时，清理已超时/已关闭连接并释放资源，返回触发超时的连接总数
     pub fn checkAndHandleAllExpiries(self: *Ngtcp2Engine, now_ts: ?c.ngtcp2_tstamp) usize {
         const ts = now_ts orelse nanoTimestamp();
         var expired_count: usize = 0;
+        var to_remove_buf: [128]trait.ConnectionId = undefined;
+        var to_remove_len: usize = 0;
+
         var iter = self.connections.iterator();
         while (iter.next()) |entry| {
             const ctx = entry.value_ptr.*;
-            if (self.handleExpiry(ctx, ts) catch false) {
+            var is_closed = false;
+            if (ctx.quic_conn) |qc| {
+                if (qc.state == .closed) is_closed = true;
+            }
+
+            if (is_closed) {
+                if (to_remove_len < to_remove_buf.len) {
+                    to_remove_buf[to_remove_len] = ctx.cid;
+                    to_remove_len += 1;
+                }
                 expired_count += 1;
+                continue;
+            }
+
+            const expired = self.handleExpiry(ctx, ts) catch |err| switch (err) {
+                error.IdleTimeout, error.HandshakeTimeout, error.ExpiryHandlingFailed => true,
+            };
+
+            if (expired) {
+                expired_count += 1;
+                if (to_remove_len < to_remove_buf.len) {
+                    to_remove_buf[to_remove_len] = ctx.cid;
+                    to_remove_len += 1;
+                }
             }
         }
+
+        for (to_remove_buf[0..to_remove_len]) |cid| {
+            self.closeConnection(cid);
+        }
+
         return expired_count;
     }
 

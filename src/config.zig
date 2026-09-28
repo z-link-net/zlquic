@@ -10,6 +10,7 @@ pub const QuicConfig = struct {
     initial_max_data: u64 = 1024 * 1024,
 
     // 连接参数
+    max_connections: usize = 16384,
     idle_timeout_ms: u64 = 30000,
     max_idle_timeout_ms: u64 = 120000,
     keep_alive_interval_ms: ?u64 = null,
