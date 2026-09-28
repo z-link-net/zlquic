@@ -8,6 +8,7 @@ const conn_mod = @import("../../quic/connection.zig");
 const Connection = conn_mod.Connection;
 const stream_mod = @import("../../quic/stream.zig");
 const Stream = stream_mod.Stream;
+const http3_server = @import("../../http3/server.zig");
 
 pub const KeyMaterial = struct {
     key: [32]u8,
@@ -36,6 +37,7 @@ pub const ConnectionContext = struct {
     tx_pn: u64 = 0,
     encrypt_ctx: ?*c.EVP_CIPHER_CTX = null,
     decrypt_ctx: ?*c.EVP_CIPHER_CTX = null,
+    ssl: ?*c.SSL = null,
 
     // 关联的 QUIC 流与连接管理器
     quic_conn: ?*Connection = null,
@@ -93,16 +95,26 @@ pub const Ngtcp2Engine = struct {
     connections: std.AutoHashMap(trait.ConnectionId, *ConnectionContext),
     callbacks: c.ngtcp2_callbacks,
     config: @import("../../config.zig").QuicConfig,
+    ssl_ctx: ?*c.SSL_CTX = null,
 
     pub fn init(allocator: std.mem.Allocator, config: @import("../../config.zig").QuicConfig) !*Ngtcp2Engine {
         const self = try allocator.create(Ngtcp2Engine);
         errdefer allocator.destroy(self);
+
+        const ssl_ctx: ?*c.SSL_CTX = c.SSL_CTX_new(c.TLS_server_method());
+        if (ssl_ctx) |sctx| {
+            _ = c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION);
+            _ = c.SSL_CTX_set_max_proto_version(sctx, c.TLS1_3_VERSION);
+            const alpn = "\x02h3";
+            _ = c.SSL_CTX_set_alpn_protos(sctx, alpn.ptr, alpn.len);
+        }
 
         self.* = .{
             .allocator = allocator,
             .connections = std.AutoHashMap(trait.ConnectionId, *ConnectionContext).initContext(allocator, .{}),
             .callbacks = undefined,
             .config = config,
+            .ssl_ctx = ssl_ctx,
         };
 
         // Initialize ALL callbacks to avoid undefined behavior
@@ -158,6 +170,7 @@ pub const Ngtcp2Engine = struct {
         var iter = self.connections.iterator();
         while (iter.next()) |entry| {
             const ctx = entry.value_ptr.*;
+            if (ctx.ssl) |s| c.SSL_free(s);
             if (ctx.encrypt_ctx) |ectx| c.EVP_CIPHER_CTX_free(ectx);
             if (ctx.decrypt_ctx) |dctx| c.EVP_CIPHER_CTX_free(dctx);
             if (ctx.owned_quic_conn and ctx.quic_conn != null) {
@@ -167,6 +180,10 @@ pub const Ngtcp2Engine = struct {
             self.allocator.destroy(ctx);
         }
         self.connections.deinit();
+        if (self.ssl_ctx) |sctx| {
+            c.SSL_CTX_free(sctx);
+            self.ssl_ctx = null;
+        }
         self.allocator.destroy(self);
     }
 
@@ -217,10 +234,15 @@ pub const Ngtcp2Engine = struct {
             .remote_sa = undefined,
         };
 
+        if (self.ssl_ctx) |sctx| {
+            ctx.ssl = c.SSL_new(sctx);
+        }
+
         // Create OpenSSL cipher contexts for AEAD
         ctx.encrypt_ctx = c.EVP_CIPHER_CTX_new();
         ctx.decrypt_ctx = c.EVP_CIPHER_CTX_new();
         if (ctx.encrypt_ctx == null or ctx.decrypt_ctx == null) {
+            if (ctx.ssl) |s| c.SSL_free(s);
             if (ctx.encrypt_ctx) |ectx| c.EVP_CIPHER_CTX_free(ectx);
             if (ctx.decrypt_ctx) |dctx| c.EVP_CIPHER_CTX_free(dctx);
             if (owned and quic_conn != null) quic_conn.?.deinit();
@@ -291,6 +313,7 @@ pub const Ngtcp2Engine = struct {
     pub fn closeConnection(self: *Ngtcp2Engine, conn_id: trait.ConnectionId) void {
         if (self.connections.fetchRemove(conn_id)) |entry| {
             const ctx = entry.value;
+            if (ctx.ssl) |s| c.SSL_free(s);
             if (ctx.encrypt_ctx) |ectx| c.EVP_CIPHER_CTX_free(ectx);
             if (ctx.decrypt_ctx) |dctx| c.EVP_CIPHER_CTX_free(dctx);
             if (ctx.owned_quic_conn and ctx.quic_conn != null) {
@@ -535,6 +558,47 @@ pub const Ngtcp2Engine = struct {
             total += try self.driveConnectionTx(entry.value_ptr.*, sender);
         }
         return total;
+    }
+
+    /// 处理所有 QUIC 连接中的活跃 HTTP/3 流：解析请求并生成 HTTP/3 响应
+    pub fn processHttp3Streams(self: *Ngtcp2Engine) !usize {
+        var handled_count: usize = 0;
+        var iter = self.connections.iterator();
+        while (iter.next()) |entry| {
+            const ctx = entry.value_ptr.*;
+            if (ctx.quic_conn) |qc| {
+                var stream_iter = qc.streams.iterator();
+                while (stream_iter.next()) |s_entry| {
+                    const stream = s_entry.value_ptr.*;
+                    // 只处理尚未响应且已有接收数据的流
+                    if (stream.user_data == null and stream.rx_buf.items.len > 0) {
+                        var req = http3_server.parseRequest(stream.rx_buf.items, self.allocator) catch {
+                            continue;
+                        };
+                        defer req.deinit(self.allocator);
+
+                        const resp_headers = [_]http3_server.Header{
+                            .{ .name = "content-type", .value = "text/plain" },
+                            .{ .name = "alt-svc", .value = "h3=\":8080\"; ma=86400; persist=1" },
+                        };
+                        var resp_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                        defer resp_bytes.deinit(self.allocator);
+
+                        try http3_server.encodeResponse(.{
+                            .status = 200,
+                            .headers = &resp_headers,
+                            .body = "Hello Final",
+                        }, &resp_bytes, self.allocator);
+
+                        _ = try stream.write(resp_bytes.items);
+                        stream.close();
+                        stream.user_data = @ptrFromInt(1);
+                        handled_count += 1;
+                    }
+                }
+            }
+        }
+        return handled_count;
     }
 
     fn getConnectionStats(ptr: *anyopaque, conn_id: trait.ConnectionId) ?trait.Stats {
