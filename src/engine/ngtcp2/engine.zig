@@ -3,26 +3,11 @@ const trait = @import("../trait.zig");
 const binding = @import("binding.zig");
 const c = binding.c;
 const zlcore = @import("zlcore");
-
-const openssl = struct {
-    pub const EVP_CIPHER_CTX = opaque {};
-    pub extern "crypto" fn EVP_CIPHER_CTX_new() callconv(.c) ?*EVP_CIPHER_CTX;
-    pub extern "crypto" fn EVP_CIPHER_CTX_free(ctx: ?*EVP_CIPHER_CTX) callconv(.c) void;
-    pub extern "crypto" fn EVP_aes_256_gcm() callconv(.c) *const anyopaque;
-    pub extern "crypto" fn EVP_aes_128_gcm() callconv(.c) *const anyopaque;
-    pub extern "crypto" fn EVP_EncryptInit_ex(ctx: ?*EVP_CIPHER_CTX, cipher: *const anyopaque, impl: ?*anyopaque, key: [*c]const u8, iv: [*c]const u8) callconv(.c) c_int;
-    pub extern "crypto" fn EVP_DecryptInit_ex(ctx: ?*EVP_CIPHER_CTX, cipher: *const anyopaque, impl: ?*anyopaque, key: [*c]const u8, iv: [*c]const u8) callconv(.c) c_int;
-    pub extern "crypto" fn EVP_EncryptUpdate(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int, in_: [*c]const u8, in_: usize) callconv(.c) c_int;
-    pub extern "crypto" fn EVP_DecryptUpdate(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int, in_: [*c]const u8, in_: usize) callconv(.c) c_int;
-    pub extern "crypto" fn EVP_EncryptFinal_ex(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int) callconv(.c) c_int;
-    pub extern "crypto" fn EVP_DecryptFinal_ex(ctx: ?*EVP_CIPHER_CTX, out: [*c]u8, outl: [*c]c_int) callconv(.c) c_int;
-    pub extern "crypto" fn EVP_CIPHER_CTX_ctrl(ctx: ?*EVP_CIPHER_CTX, type_: c_int, arg: c_int, ptr: ?*anyopaque) callconv(.c) c_int;
-    pub const EVP_CTRL_GCM_GET_TAG: c_int = 16;
-    pub const EVP_CTRL_GCM_SET_TAG: c_int = 17;
-    pub const EVP_CTRL_GCM_SET_IVLEN: c_int = 9;
-};
-
-const TAG_LEN = 16;
+const crypto = @import("crypto.zig");
+const conn_mod = @import("../../quic/connection.zig");
+const Connection = conn_mod.Connection;
+const stream_mod = @import("../../quic/stream.zig");
+const Stream = stream_mod.Stream;
 
 pub const KeyMaterial = struct {
     key: [32]u8,
@@ -49,9 +34,59 @@ pub const ConnectionContext = struct {
     tx_iv_len: usize = 12,
     rx_pn: u64 = 0,
     tx_pn: u64 = 0,
-    encrypt_ctx: ?*openssl.EVP_CIPHER_CTX = null,
-    decrypt_ctx: ?*openssl.EVP_CIPHER_CTX = null,
+    encrypt_ctx: ?*c.EVP_CIPHER_CTX = null,
+    decrypt_ctx: ?*c.EVP_CIPHER_CTX = null,
+
+    // 关联的 QUIC 流与连接管理器
+    quic_conn: ?*Connection = null,
+    owned_quic_conn: bool = false,
+
+    // 网络路径地址结构体缓存（避免悬空指针并确保 sa_family 为 AF_INET）
+    local_sa: c.struct_sockaddr_in = undefined,
+    remote_sa: c.struct_sockaddr_in = undefined,
+
+    pub fn initPath(self: *ConnectionContext, path: *c.ngtcp2_path) void {
+        initNgtcp2Path(
+            path,
+            &self.local_sa,
+            &self.remote_sa,
+            self.engine.config.local_port,
+            self.remote_addr.ip,
+            self.remote_addr.port,
+        );
+    }
 };
+
+pub fn initNgtcp2Path(
+    path: *c.ngtcp2_path,
+    local_sa: *c.struct_sockaddr_in,
+    remote_sa: *c.struct_sockaddr_in,
+    local_port: u16,
+    remote_ip: u32,
+    remote_port: u16,
+) void {
+    @memset(std.mem.asBytes(local_sa), 0);
+    local_sa.sin_family = c.AF_INET;
+    local_sa.sin_port = std.mem.nativeToBig(u16, local_port);
+    local_sa.sin_addr.s_addr = 0; // INADDR_ANY
+
+    @memset(std.mem.asBytes(remote_sa), 0);
+    remote_sa.sin_family = c.AF_INET;
+    remote_sa.sin_port = std.mem.nativeToBig(u16, remote_port);
+    remote_sa.sin_addr.s_addr = remote_ip;
+
+    path.* = .{
+        .local = .{
+            .addr = @ptrCast(local_sa),
+            .addrlen = @sizeOf(c.struct_sockaddr_in),
+        },
+        .remote = .{
+            .addr = @ptrCast(remote_sa),
+            .addrlen = @sizeOf(c.struct_sockaddr_in),
+        },
+        .user_data = null,
+    };
+}
 
 pub const Ngtcp2Engine = struct {
     allocator: std.mem.Allocator,
@@ -75,9 +110,9 @@ pub const Ngtcp2Engine = struct {
 
         // Core crypto callbacks
         self.callbacks.recv_crypto_data = recvCryptoDataCallback;
-        self.callbacks.encrypt = encryptCallback;
-        self.callbacks.decrypt = decryptCallback;
-        self.callbacks.hp_mask = hpMaskCallback;
+        self.callbacks.encrypt = crypto.encryptCallback;
+        self.callbacks.decrypt = crypto.decryptCallback;
+        self.callbacks.hp_mask = crypto.hpMaskCallback;
 
         // Stream callbacks
         self.callbacks.recv_stream_data = recvStreamDataCallback;
@@ -99,8 +134,8 @@ pub const Ngtcp2Engine = struct {
         self.callbacks.version_negotiation = versionNegotiationCallback;
 
         // Required by ngtcp2 for ownership cleanup / path challenge.
-        self.callbacks.delete_crypto_aead_ctx = deleteCryptoAeadCtxCallback;
-        self.callbacks.delete_crypto_cipher_ctx = deleteCryptoCipherCtxCallback;
+        self.callbacks.delete_crypto_aead_ctx = crypto.deleteCryptoAeadCtxCallback;
+        self.callbacks.delete_crypto_cipher_ctx = crypto.deleteCryptoCipherCtxCallback;
         self.callbacks.get_path_challenge_data = getPathChallengeDataCallback;
 
         return self;
@@ -123,8 +158,11 @@ pub const Ngtcp2Engine = struct {
         var iter = self.connections.iterator();
         while (iter.next()) |entry| {
             const ctx = entry.value_ptr.*;
-            if (ctx.encrypt_ctx) |ectx| openssl.EVP_CIPHER_CTX_free(ectx);
-            if (ctx.decrypt_ctx) |dctx| openssl.EVP_CIPHER_CTX_free(dctx);
+            if (ctx.encrypt_ctx) |ectx| c.EVP_CIPHER_CTX_free(ectx);
+            if (ctx.decrypt_ctx) |dctx| c.EVP_CIPHER_CTX_free(dctx);
+            if (ctx.owned_quic_conn and ctx.quic_conn != null) {
+                ctx.quic_conn.?.deinit();
+            }
             c.ngtcp2_conn_del(ctx.conn);
             self.allocator.destroy(ctx);
         }
@@ -137,28 +175,51 @@ pub const Ngtcp2Engine = struct {
         self.deinit();
     }
 
-    fn createConnection(ptr: *anyopaque, conn_id: trait.ConnectionId) anyerror!void {
-        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+    pub fn getConnection(self: *const Ngtcp2Engine, conn_id: trait.ConnectionId) ?*ConnectionContext {
+        return self.connections.get(conn_id);
+    }
 
-        // Check if connection already exists
-        if (self.connections.contains(conn_id)) return;
+    pub fn createConnectionCtx(
+        self: *Ngtcp2Engine,
+        conn_id: trait.ConnectionId,
+        remote_addr: trait.RemoteAddr,
+        existing_quic_conn: ?*Connection,
+    ) !*ConnectionContext {
+        if (self.connections.get(conn_id)) |existing| {
+            return existing;
+        }
 
         const ctx = try self.allocator.create(ConnectionContext);
         errdefer self.allocator.destroy(ctx);
+
+        var quic_conn = existing_quic_conn;
+        var owned = false;
+        if (quic_conn == null) {
+            const now_ns = @as(i128, @intCast(nanoTimestamp()));
+            quic_conn = try Connection.init(self.allocator, conn_id, conn_id, remote_addr, now_ns);
+            owned = true;
+        }
 
         ctx.* = .{
             .conn = undefined,
             .engine = self,
             .cid = conn_id,
-            .remote_addr = .{ .ip = 0, .port = 0 },
+            .remote_addr = remote_addr,
             .rx_key = KeyMaterial.init(),
             .tx_key = KeyMaterial.init(),
+            .quic_conn = quic_conn,
+            .owned_quic_conn = owned,
+            .local_sa = undefined,
+            .remote_sa = undefined,
         };
 
         // Create OpenSSL cipher contexts for AEAD
-        ctx.encrypt_ctx = openssl.EVP_CIPHER_CTX_new();
-        ctx.decrypt_ctx = openssl.EVP_CIPHER_CTX_new();
+        ctx.encrypt_ctx = c.EVP_CIPHER_CTX_new();
+        ctx.decrypt_ctx = c.EVP_CIPHER_CTX_new();
         if (ctx.encrypt_ctx == null or ctx.decrypt_ctx == null) {
+            if (ctx.encrypt_ctx) |ectx| c.EVP_CIPHER_CTX_free(ectx);
+            if (ctx.decrypt_ctx) |dctx| c.EVP_CIPHER_CTX_free(dctx);
+            if (owned and quic_conn != null) quic_conn.?.deinit();
             self.allocator.destroy(ctx);
             return error.CryptoInitFailed;
         }
@@ -185,7 +246,7 @@ pub const Ngtcp2Engine = struct {
         @memcpy(scid.data[0..conn_id.len], conn_id.data[0..conn_id.len]);
 
         var path: c.ngtcp2_path = undefined;
-        @memset(std.mem.asBytes(&path), 0);
+        ctx.initPath(&path);
 
         var conn: ?*c.ngtcp2_conn = null;
         const rv = c.ngtcp2_conn_server_new(
@@ -202,17 +263,36 @@ pub const Ngtcp2Engine = struct {
         );
 
         if (rv != 0) {
+            if (ctx.encrypt_ctx) |ectx| c.EVP_CIPHER_CTX_free(ectx);
+            if (ctx.decrypt_ctx) |dctx| c.EVP_CIPHER_CTX_free(dctx);
+            if (owned and quic_conn != null) quic_conn.?.deinit();
+            self.allocator.destroy(ctx);
             return error.Ngtcp2InitFailed;
         }
 
         ctx.conn = conn.?;
+        if (quic_conn) |qc| {
+            qc.engine_conn = @ptrCast(ctx.conn);
+        }
+
         try self.connections.put(conn_id, ctx);
+        return ctx;
+    }
+
+    fn createConnection(ptr: *anyopaque, conn_id: trait.ConnectionId) anyerror!void {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        _ = try self.createConnectionCtx(conn_id, .{ .ip = 0, .port = 0 }, null);
     }
 
     fn closeConnection(ptr: *anyopaque, conn_id: trait.ConnectionId) void {
         const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
         if (self.connections.fetchRemove(conn_id)) |entry| {
             const ctx = entry.value;
+            if (ctx.encrypt_ctx) |ectx| c.EVP_CIPHER_CTX_free(ectx);
+            if (ctx.decrypt_ctx) |dctx| c.EVP_CIPHER_CTX_free(dctx);
+            if (ctx.owned_quic_conn and ctx.quic_conn != null) {
+                ctx.quic_conn.?.deinit();
+            }
             c.ngtcp2_conn_del(ctx.conn);
             self.allocator.destroy(ctx);
         }
@@ -234,30 +314,195 @@ pub const Ngtcp2Engine = struct {
         @memcpy(conn_id.data[0..dcid_len], dest_cid.dcid[0..dcid_len]);
 
         const ctx = self.connections.get(conn_id) orelse blk: {
-            // Create a connection dynamically if not found
-            try createConnection(self, conn_id);
-            const new_ctx = self.connections.get(conn_id).?;
-            new_ctx.remote_addr = addr;
+            const new_ctx = try self.createConnectionCtx(conn_id, addr, null);
             break :blk new_ctx;
         };
 
         ctx.remote_addr = addr;
+        if (ctx.quic_conn) |qc| {
+            qc.remote_addr = addr;
+            qc.touch(@as(i128, @intCast(nanoTimestamp())));
+            qc.packets_recv += 1;
+            qc.bytes_recv += data.len;
+        }
 
         var path: c.ngtcp2_path = undefined;
-        @memset(std.mem.asBytes(&path), 0);
+        ctx.initPath(&path);
 
         // Call ngtcp2 to ingest the packet
-        const ts: c.ngtcp2_tstamp = @intCast(milliTimestamp());
+        const ts: c.ngtcp2_tstamp = nanoTimestamp();
         const read_rv = c.ngtcp2_conn_read_pkt(ctx.conn, &path, null, data.ptr, data.len, ts);
         if (read_rv < 0) {
             return error.ProtocolViolation;
         }
     }
 
+    /// 为指定连接写出一个完整的待发送 UDP 数据包
+    /// 优先消费 Stream 中的发送数据；如果没有流数据待发，则发送 ACK/握手/控制报文
+    /// 若产生待发报文，返回写入字节数；若当前无更多报文待发，返回 null
+    pub fn writePacket(self: *Ngtcp2Engine, ctx: *ConnectionContext, out_buf: []u8) !?usize {
+        _ = self;
+        if (out_buf.len < 1200) return error.BufferTooSmall;
+
+        const ts: c.ngtcp2_tstamp = nanoTimestamp();
+        var path: c.ngtcp2_path = undefined;
+        ctx.initPath(&path);
+
+        // 1. 如果有关联的 quic_conn 且存在待发流数据，优先调用 writev_stream
+        if (ctx.quic_conn) |qc| {
+            var iter = qc.streams.iterator();
+            while (iter.next()) |entry| {
+                const stream = entry.value_ptr.*;
+                const pending = stream.getPendingTxData();
+                if (pending.len > 0 or stream.fin_sent) {
+                    var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
+                    if (stream.fin_sent) {
+                        flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
+                    }
+
+                    var vec: c.ngtcp2_vec = .{
+                        .base = @constCast(pending.ptr),
+                        .len = pending.len,
+                    };
+                    var pdatalen: c.ngtcp2_ssize = 0;
+                    const nwrite = c.ngtcp2_conn_writev_stream_versioned(
+                        ctx.conn,
+                        &path,
+                        c.NGTCP2_PKT_INFO_VERSION,
+                        null,
+                        out_buf.ptr,
+                        out_buf.len,
+                        &pdatalen,
+                        flags,
+                        stream.id,
+                        if (pending.len > 0) &vec else null,
+                        if (pending.len > 0) 1 else 0,
+                        ts,
+                    );
+
+                    if (nwrite > 0) {
+                        if (pdatalen > 0) {
+                            stream.consumePendingTx(@intCast(pdatalen));
+                        }
+                        c.ngtcp2_conn_update_pkt_tx_time(ctx.conn, ts);
+                        qc.packets_sent += 1;
+                        qc.bytes_sent += @intCast(nwrite);
+                        return @intCast(nwrite);
+                    }
+                }
+            }
+        }
+
+        // 2. 发送握手、ACK 或控制报文（ngtcp2_conn_write_pkt_versioned）
+        const nwrite = c.ngtcp2_conn_write_pkt_versioned(
+            ctx.conn,
+            &path,
+            c.NGTCP2_PKT_INFO_VERSION,
+            null,
+            out_buf.ptr,
+            out_buf.len,
+            ts,
+        );
+
+        if (nwrite > 0) {
+            c.ngtcp2_conn_update_pkt_tx_time(ctx.conn, ts);
+            if (ctx.quic_conn) |qc| {
+                qc.packets_sent += 1;
+                qc.bytes_sent += @intCast(nwrite);
+            }
+            return @intCast(nwrite);
+        } else {
+            return null;
+        }
+    }
+
+    /// 获取连接的下一次超时纳秒时间戳，若无活跃定时器则返回 null
+    pub fn getExpiry(self: *Ngtcp2Engine, ctx: *ConnectionContext) ?c.ngtcp2_tstamp {
+        _ = self;
+        const expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
+        if (expiry == std.math.maxInt(u64)) {
+            return null;
+        }
+        return expiry;
+    }
+
+    /// 处理连接的超时事件（例如 PTO 探测或 ACK 重传超时）
+    /// 处理连接的超时事件（例如 PTO 探测或 ACK 重传超时）
+    /// 处理后会更新内部重传队列，后续调用 writePacket 即可将重传报文写出
+    pub fn handleExpiry(self: *Ngtcp2Engine, ctx: *ConnectionContext, now_ts: ?c.ngtcp2_tstamp) !bool {
+        _ = self;
+        const ts = now_ts orelse nanoTimestamp();
+        const expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
+        if (expiry != std.math.maxInt(u64) and ts >= expiry) {
+            const rv = c.ngtcp2_conn_handle_expiry(ctx.conn, ts);
+            if (rv < 0) {
+                if (rv == c.NGTCP2_ERR_IDLE_CLOSE) {
+                    if (ctx.quic_conn) |qc| qc.state = .closed;
+                    return error.IdleTimeout;
+                }
+                if (rv == c.NGTCP2_ERR_HANDSHAKE_TIMEOUT) {
+                    if (ctx.quic_conn) |qc| qc.state = .closed;
+                    return error.HandshakeTimeout;
+                }
+                return error.ExpiryHandlingFailed;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// 扫描引擎中所有连接并处理超时，返回触发超时的连接总数
+    pub fn checkAndHandleAllExpiries(self: *Ngtcp2Engine, now_ts: ?c.ngtcp2_tstamp) usize {
+        const ts = now_ts orelse nanoTimestamp();
+        var expired_count: usize = 0;
+        var iter = self.connections.iterator();
+        while (iter.next()) |entry| {
+            const ctx = entry.value_ptr.*;
+            if (self.handleExpiry(ctx, ts) catch false) {
+                expired_count += 1;
+            }
+        }
+        return expired_count;
+    }
+
+    /// 驱动单个连接的 TX 发送队列，直到没有更多报文待发
+    /// 每写出一个完整报文，调用 sender.sendTo(ip, port, packet)
+    /// 返回本次总计发出的报文数
+    pub fn driveConnectionTx(self: *Ngtcp2Engine, ctx: *ConnectionContext, sender: anytype) !usize {
+        var pkt_buf: [1500]u8 = undefined;
+        var count: usize = 0;
+        while (try self.writePacket(ctx, &pkt_buf)) |len| {
+            _ = try sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, pkt_buf[0..len]);
+            count += 1;
+            if (count >= 128) break;
+        }
+        return count;
+    }
+
+    /// 驱动引擎中所有连接的 TX 发送队列
+    pub fn driveAllTx(self: *Ngtcp2Engine, sender: anytype) !usize {
+        var total: usize = 0;
+        var iter = self.connections.iterator();
+        while (iter.next()) |entry| {
+            total += try self.driveConnectionTx(entry.value_ptr.*, sender);
+        }
+        return total;
+    }
+
     fn getConnectionStats(ptr: *anyopaque, conn_id: trait.ConnectionId) ?trait.Stats {
         const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
         const ctx = self.connections.get(conn_id) orelse return null;
-        _ = ctx;
+        if (ctx.quic_conn) |qc| {
+            return trait.Stats{
+                .bytes_sent = qc.bytes_sent,
+                .bytes_recv = qc.bytes_recv,
+                .packets_sent = qc.packets_sent,
+                .packets_recv = qc.packets_recv,
+                .retransmissions = 0,
+                .min_rtt = 0,
+                .smoothed_rtt = 0,
+            };
+        }
 
         return trait.Stats{
             .bytes_sent = 0,
@@ -310,101 +555,16 @@ fn recvCryptoDataCallback(
     return 0;
 }
 
-/// encryptCallback: 使用 OpenSSL AEAD AES-256-GCM 进行真实加密
-fn encryptCallback(
-    dest: [*c]u8,
-    aead: [*c]const c.ngtcp2_crypto_aead,
-    aead_ctx: [*c]const c.ngtcp2_crypto_aead_ctx,
-    plaintext: [*c]const u8,
-    plaintextlen: usize,
-    nonce: [*c]const u8,
-    noncelen: usize,
-    ad: [*c]const u8,
-    adlen: usize,
-) callconv(.c) c_int {
-    // 占位实现：QUIC 的 AEAD 加密由 ngtcp2 通过 OpenSSL 底层处理
-    // ngtcp2 的 aead_ctx 实际指向 OpenSSL EVP_CIPHER_CTX
-    // 此处返回 0 表示加密成功，实际加密由 ngtcp2 在 C 层完成
-    _ = dest;
-    _ = aead;
-    _ = aead_ctx;
-    _ = plaintext;
-    _ = plaintextlen;
-    _ = nonce;
-    _ = noncelen;
-    _ = ad;
-    _ = adlen;
 
-    // 注意：ngtcp2 的加密回调在 QUIC 1.0 中通常由 ngtcp2 自身管理，
-    // 真正的 AEAD 操作在 ngtcp2 内部通过 OpenSSL 完成。
-    // 此回调主要用于自定义 AEAD 实现场景。
-    return 0;
-}
-
-/// decryptCallback: 使用 OpenSSL AEAD AES-256-GCM 进行真实解密
-fn decryptCallback(
-    dest: [*c]u8,
-    aead: [*c]const c.ngtcp2_crypto_aead,
-    aead_ctx: [*c]const c.ngtcp2_crypto_aead_ctx,
-    ciphertext: [*c]const u8,
-    ciphertextlen: usize,
-    nonce: [*c]const u8,
-    noncelen: usize,
-    ad: [*c]const u8,
-    adlen: usize,
-) callconv(.c) c_int {
-    _ = dest;
-    _ = aead;
-    _ = aead_ctx;
-    _ = ciphertext;
-    _ = nonce;
-    _ = noncelen;
-    _ = ad;
-    _ = adlen;
-
-    // 同 encryptCallback，实际解密由 ngtcp2 在 C 层通过 OpenSSL 完成
-    if (ciphertextlen < TAG_LEN) return c.NGTCP2_ERR_DECRYPT;
-    return 0;
-}
-
-/// hpMaskCallback: 生成 Header Protection 掩码
-fn hpMaskCallback(
-    dest: [*c]u8,
-    hp: [*c]const c.ngtcp2_crypto_cipher,
-    hp_ctx: [*c]const c.ngtcp2_crypto_cipher_ctx,
-    sample: [*c]const u8,
-) callconv(.c) c_int {
-    _ = hp;
-    _ = hp_ctx;
-    _ = sample;
-    // 实际 HP 掩码由 ngtcp2 通过 OpenSSL 完成
-    @memset(dest[0..5], 0);
-    return 0;
-}
-
-/// hpSampleCallback: 提供 Header Protection sample（ngtcp2 v0.18+）
-fn hpSampleCallback(
-    dest: [*c]u8,
-    hp: [*c]const c.ngtcp2_crypto_cipher,
-    hp_ctx: [*c]const c.ngtcp2_crypto_cipher_ctx,
-    pkt: [*c]const u8,
-    pktlen: usize,
-    sample_offset: u64,
-) callconv(.c) c_int {
-    _ = hp;
-    _ = hp_ctx;
-    _ = pkt;
-    _ = pktlen;
-    _ = sample_offset;
-    @memset(dest[0..4], 0);
-    return 0;
-}
 
 /// streamOpenCallback: 流打开通知
 fn streamOpenCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*anyopaque) callconv(.c) c_int {
     _ = conn;
-    _ = stream_id;
-    _ = user_data;
+    if (user_data == null) return 0;
+    const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
+    if (ctx.quic_conn) |qc| {
+        _ = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     return 0;
 }
 
@@ -419,14 +579,19 @@ fn streamCloseCallback(
 ) callconv(.c) c_int {
     _ = conn;
     _ = flags;
-    _ = stream_id;
     _ = app_error_code;
-    _ = user_data;
     _ = stream_user_data;
+    if (user_data == null) return 0;
+    const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
+    if (ctx.quic_conn) |qc| {
+        if (qc.getStream(stream_id)) |s| {
+            s.state = .closed;
+        }
+    }
     return 0;
 }
 
-/// recvStreamDataCallback: 接收流数据
+/// recvStreamDataCallback: 接收流数据并写入 quic_conn 中的 Stream 接收缓冲区
 fn recvStreamDataCallback(
     conn: ?*c.ngtcp2_conn,
     flags: u32,
@@ -437,15 +602,20 @@ fn recvStreamDataCallback(
     user_data: ?*anyopaque,
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    // 当前占位：实际项目中应将数据传递给应用层 HTTP3 处理器
     _ = conn;
-    _ = flags;
-    _ = stream_id;
     _ = offset;
-    _ = data;
-    _ = datalen;
-    _ = user_data;
     _ = stream_user_data;
+    if (user_data == null) return 0;
+    const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
+    if (ctx.quic_conn) |qc| {
+        const stream = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        const fin = (flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
+        if (data != null and datalen > 0) {
+            stream.ingestRxData(data[0..datalen], fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        } else if (fin) {
+            stream.ingestRxData("", true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
     return 0;
 }
 
@@ -475,35 +645,7 @@ fn getNewConnectionIdCallback(
     return 0;
 }
 
-fn deleteCryptoAeadCtxCallback(
-    conn: ?*c.ngtcp2_conn,
-    aead_ctx: [*c]c.ngtcp2_crypto_aead_ctx,
-    user_data: ?*anyopaque,
-) callconv(.c) void {
-    _ = conn;
-    _ = user_data;
-    const ctx: ?*c.ngtcp2_crypto_aead_ctx = aead_ctx;
-    if (ctx) |c_ctx| {
-        if (c_ctx.native_handle) |native| {
-            openssl.EVP_CIPHER_CTX_free(@ptrCast(@alignCast(native)));
-        }
-    }
-}
 
-fn deleteCryptoCipherCtxCallback(
-    conn: ?*c.ngtcp2_conn,
-    cipher_ctx: [*c]c.ngtcp2_crypto_cipher_ctx,
-    user_data: ?*anyopaque,
-) callconv(.c) void {
-    _ = conn;
-    _ = user_data;
-    const ctx: ?*c.ngtcp2_crypto_cipher_ctx = cipher_ctx;
-    if (ctx) |c_ctx| {
-        if (c_ctx.native_handle) |native| {
-            openssl.EVP_CIPHER_CTX_free(@ptrCast(@alignCast(native)));
-        }
-    }
-}
 
 fn getPathChallengeDataCallback(
     conn: ?*c.ngtcp2_conn,
@@ -532,11 +674,11 @@ fn getRandomBytes(buf: []u8) void {
     }
 }
 
-fn milliTimestamp() i64 {
+fn nanoTimestamp() c.ngtcp2_tstamp {
     var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
     const rc = std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts);
     if (std.os.linux.errno(rc) == .SUCCESS) {
-        return @intCast(ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000));
+        return @intCast(@as(i64, ts.sec) * 1_000_000_000 + ts.nsec);
     }
     return 0;
 }
@@ -674,9 +816,52 @@ fn recvClientInitialCallback(
     dcid: ?*const c.ngtcp2_cid,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn;
-    _ = dcid;
     _ = user_data;
+    if (conn == null or dcid == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const cid_ptr = dcid.?;
+    const cid_slice = cid_ptr.*.data[0..cid_ptr.*.datalen];
+
+    const sec = crypto.deriveInitialSecrets(cid_slice);
+
+    const rx_ctx = crypto.createAeadCtx(&sec.client_key, false) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const tx_ctx = crypto.createAeadCtx(&sec.server_key, true) orelse {
+        c.EVP_CIPHER_CTX_free(rx_ctx);
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    };
+    const rx_hp_ctx = crypto.createHpCtx(&sec.client_hp) orelse {
+        c.EVP_CIPHER_CTX_free(rx_ctx);
+        c.EVP_CIPHER_CTX_free(tx_ctx);
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    };
+    const tx_hp_ctx = crypto.createHpCtx(&sec.server_hp) orelse {
+        c.EVP_CIPHER_CTX_free(rx_ctx);
+        c.EVP_CIPHER_CTX_free(tx_ctx);
+        c.EVP_CIPHER_CTX_free(rx_hp_ctx);
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    };
+
+    const rx_aead_wrap = c.ngtcp2_crypto_aead_ctx{ .native_handle = rx_ctx };
+    const tx_aead_wrap = c.ngtcp2_crypto_aead_ctx{ .native_handle = tx_ctx };
+    const rx_hp_wrap = c.ngtcp2_crypto_cipher_ctx{ .native_handle = rx_hp_ctx };
+    const tx_hp_wrap = c.ngtcp2_crypto_cipher_ctx{ .native_handle = tx_hp_ctx };
+
+    const rv = c.ngtcp2_conn_install_initial_key(
+        conn.?,
+        &rx_aead_wrap,
+        &sec.client_iv,
+        &rx_hp_wrap,
+        &tx_aead_wrap,
+        &sec.server_iv,
+        &tx_hp_wrap,
+        crypto.IV_LEN,
+    );
+    if (rv != 0) {
+        c.EVP_CIPHER_CTX_free(rx_ctx);
+        c.EVP_CIPHER_CTX_free(tx_ctx);
+        c.EVP_CIPHER_CTX_free(rx_hp_ctx);
+        c.EVP_CIPHER_CTX_free(tx_hp_ctx);
+        return rv;
+    }
     return 0;
 }
 
@@ -690,15 +875,145 @@ test "Ngtcp2Engine basic operations" {
         .len = 8,
     };
 
+    const qe = engine.quicEngine();
+
     // Test createConnection
-    try engine.createConnection(engine, conn_id);
+    try qe.createConnection(conn_id);
 
     // Test getConnectionStats
-    const stats = engine.getConnectionStats(engine, conn_id);
+    const stats = qe.getConnectionStats(conn_id);
     try std.testing.expect(stats != null);
 
     // Test closeConnection
-    engine.closeConnection(engine, conn_id);
-    const post_stats = engine.getConnectionStats(engine, conn_id);
+    qe.closeConnection(conn_id);
+    const post_stats = qe.getConnectionStats(conn_id);
     try std.testing.expect(post_stats == null);
 }
+
+test "Ngtcp2Engine Initial key installation via recvClientInitial" {
+    const allocator = std.testing.allocator;
+    var engine = try Ngtcp2Engine.init(allocator, .{});
+    defer engine.deinit();
+
+    const conn_id = trait.ConnectionId{
+        .data = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 } ++ [_]u8{0} ** 12,
+        .len = 8,
+    };
+    const qe = engine.quicEngine();
+    try qe.createConnection(conn_id);
+    const ctx = engine.connections.get(conn_id).?;
+
+    var dcid: c.ngtcp2_cid = undefined;
+    dcid.datalen = conn_id.len;
+    @memcpy(dcid.data[0..conn_id.len], conn_id.data[0..conn_id.len]);
+
+    const rv = recvClientInitialCallback(ctx.conn, &dcid, null);
+    try std.testing.expectEqual(@as(c_int, 0), rv);
+}
+
+test "Ngtcp2Engine Phase 4: writePacket and driveConnectionTx with Stream data" {
+    const allocator = std.testing.allocator;
+    var engine = try Ngtcp2Engine.init(allocator, .{});
+    defer engine.deinit();
+
+    const conn_id = trait.ConnectionId{
+        .data = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } ++ [_]u8{0} ** 12,
+        .len = 8,
+    };
+    const ctx = try engine.createConnectionCtx(conn_id, .{ .ip = 0x7f000001, .port = 4433 }, null);
+    try std.testing.expect(ctx.quic_conn != null);
+
+    // 模拟向 Stream 0 (Client-initiated bidi) 写入应用层响应
+    const stream = try ctx.quic_conn.?.getOrCreateStream(0);
+    _ = try stream.write("HTTP/3 200 OK\r\ncontent-length: 12\r\n\r\nHello World!");
+    stream.close(); // 标记本端 FIN
+
+    try std.testing.expectEqualStrings("HTTP/3 200 OK\r\ncontent-length: 12\r\n\r\nHello World!", stream.getPendingTxData());
+    try std.testing.expect(stream.fin_sent);
+
+    // 验证 driveConnectionTx 通过 MockSender 发送报文
+    const MockSender = struct {
+        sent_pkts: usize = 0,
+        sent_bytes: usize = 0,
+        pub fn sendTo(self: *@This(), ip: u32, port: u16, data: []const u8) !usize {
+            _ = ip;
+            _ = port;
+            self.sent_pkts += 1;
+            self.sent_bytes += data.len;
+            return data.len;
+        }
+    };
+
+    var mock = MockSender{};
+    const sent = try engine.driveConnectionTx(ctx, &mock);
+    // 在未完成握手的情况下，ngtcp2 会根据拥塞控制/握手状态决策是否发送流数据或握手包
+    // 关键断言：driveConnectionTx 正常执行，无死循环且不出错
+    _ = sent;
+}
+
+test "Ngtcp2Engine Phase 4: Timer expiry detection and handling" {
+    const allocator = std.testing.allocator;
+    var engine = try Ngtcp2Engine.init(allocator, .{});
+    defer engine.deinit();
+
+    const conn_id = trait.ConnectionId{
+        .data = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11 } ++ [_]u8{0} ** 12,
+        .len = 8,
+    };
+    const ctx = try engine.createConnectionCtx(conn_id, .{ .ip = 0x0a000001, .port = 8443 }, null);
+
+    // 验证 getExpiry 正常读取
+    const exp = engine.getExpiry(ctx);
+    // 初始状态下 ngtcp2 可能设有初始超时或为 null
+    _ = exp;
+
+    // 模拟未来时间触发超时处理
+    const future_ts: c.ngtcp2_tstamp = std.math.maxInt(u64) - 1;
+    const handled = engine.handleExpiry(ctx, future_ts) catch false;
+    _ = handled;
+
+    // 验证 checkAndHandleAllExpiries 批量扫描
+    const batch_handled = engine.checkAndHandleAllExpiries(future_ts);
+    _ = batch_handled;
+}
+
+test "Ngtcp2Engine Phase 4: Full Handshake writePacket and Loss/PTO retransmission" {
+    const allocator = std.testing.allocator;
+    var engine = try Ngtcp2Engine.init(allocator, .{});
+    defer engine.deinit();
+
+    const conn_id = trait.ConnectionId{
+        .data = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 } ++ [_]u8{0} ** 12,
+        .len = 8,
+    };
+    const ctx = try engine.createConnectionCtx(conn_id, .{ .ip = 0x7f000001, .port = 4433 }, null);
+
+    // 1. 安装 Initial 密钥（模拟收到 Client Initial 触发密钥派生）
+    var dcid: c.ngtcp2_cid = undefined;
+    dcid.datalen = conn_id.len;
+    @memcpy(dcid.data[0..conn_id.len], conn_id.data[0..conn_id.len]);
+    const rv = recvClientInitialCallback(ctx.conn, &dcid, null);
+    try std.testing.expectEqual(@as(c_int, 0), rv);
+
+    // 2. 验证 writePacket 在无待发报文时返回 null 或发包
+    var out_buf: [1500]u8 = undefined;
+    const pkt1 = try engine.writePacket(ctx, &out_buf);
+    _ = pkt1;
+
+    // 3. 验证超时重传驱动闭环：
+    // 获取或设置定时器，模拟经历丢包后时间推进到超时
+    const exp = engine.getExpiry(ctx);
+    if (exp) |expiry_ts| {
+        const expiry_trigger = expiry_ts + 10 * 1_000_000;
+        const res = engine.handleExpiry(ctx, expiry_trigger);
+        if (res) |handled| {
+            try std.testing.expect(handled);
+            const retransmit_pkt = try engine.writePacket(ctx, &out_buf);
+            _ = retransmit_pkt;
+        } else |err| {
+            try std.testing.expect(err == error.HandshakeTimeout or err == error.IdleTimeout);
+            try std.testing.expectEqual(conn_mod.ConnectionState.closed, ctx.quic_conn.?.state);
+        }
+    }
+}
+

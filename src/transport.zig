@@ -1,11 +1,13 @@
 // transport.zig
 // QUIC 传输层
 //
-// P4 风险优化：使用 zlcore.protocols.udp 而非 zlcore.impl.zlstack_socket，
-// 让 zlquic 面向 zlcore 自身的 UDP 协议，不直接绑定具体实现。
+// 使用 zlcore.protocols.udp 访问底层 UDP 能力，直接复用 UdpDatagramView。
 const std = @import("std");
 const zlcore = @import("zlcore");
 const udp_api = zlcore.protocols.udp;
+
+/// 直接复用 zlcore 平台层结构化零拷贝数据报类型
+pub const UdpDatagramView = udp_api.UdpDatagramView;
 
 pub const UdpTransport = struct {
     udp_handle: udp_api.Handle,
@@ -21,7 +23,6 @@ pub const UdpTransport = struct {
 
     pub fn deinit(self: *UdpTransport) void {
         udp_api.close(self.udp_handle) catch |err| {
-            // 记录关闭错误，但不 panic
             std.debug.print("UdpTransport deinit: close failed: {any}\n", .{err});
         };
     }
@@ -34,69 +35,19 @@ pub const UdpTransport = struct {
         return udp_api.recv(self.udp_handle, out);
     }
 
-    pub const QuicDatagram = struct {
-        data: []const u8,
-        remote_ip: u32,
-        remote_port: u16,
-        local_port: u16,
-        lease_handle: ?*anyopaque = null,
-        gso_size: u16 = 0,
-
-        pub inline fn release(self: *QuicDatagram) void {
-            if (self.lease_handle) |h| {
-                zlcore.protocols.udp.releaseZcBuffer(h);
-                self.lease_handle = null;
-            }
-        }
-    };
-
-    pub const UdpPacket = struct {
-        data: []const u8,
-        ip: u32,
-        port: u16,
-        handle: ?*anyopaque = null,
-
-        pub fn release(self: UdpPacket) void {
-            if (self.handle) |h| {
-                zlcore.protocols.udp.releaseZcBuffer(h);
-            }
-        }
-    };
-
-    pub fn recvFrom(self: *UdpTransport) !UdpPacket {
-        const dgram = try zlcore.protocols.udp.recvDatagramZc(self.udp_handle);
-        return UdpPacket{
-            .data = dgram.data,
-            .ip = dgram.remote_ip,
-            .port = dgram.remote_port,
-            .handle = dgram.lease_handle,
-        };
+    /// 结构化零拷贝数据报接收（直接拿到包含对端 IP、端口与租约的视图）
+    pub fn recvDatagram(self: *UdpTransport) !UdpDatagramView {
+        return udp_api.recvDatagramZc(self.udp_handle);
     }
 
-    pub fn recvZcPacket(self: *UdpTransport) !QuicDatagram {
-        const dgram = try zlcore.protocols.udp.recvDatagramZc(self.udp_handle);
-        return QuicDatagram{
-            .data = dgram.data,
-            .remote_ip = dgram.remote_ip,
-            .remote_port = dgram.remote_port,
-            .local_port = dgram.local_port,
-            .lease_handle = dgram.lease_handle,
-            .gso_size = dgram.gso_size,
-        };
+    /// 接收数据报（等价于 recvDatagram）
+    pub inline fn recvFrom(self: *UdpTransport) !UdpDatagramView {
+        return self.recvDatagram();
     }
 
-    pub fn releasePacket(self: *UdpTransport, dgram: *QuicDatagram) void {
+    /// 释放数据报租约
+    pub inline fn releasePacket(self: *UdpTransport, dgram: *UdpDatagramView) void {
         _ = self;
         dgram.release();
-    }
-
-    pub fn wait(self: *UdpTransport, event_loop: *zlcore.traits.event_loop.EventLoop, timeout_ms: i32) !usize {
-        _ = self;
-        return event_loop.wait(timeout_ms);
-    }
-
-    pub fn reap(self: *UdpTransport, event_loop: *zlcore.traits.event_loop.EventLoop) ?zlcore.traits.event_loop.Event {
-        _ = self;
-        return event_loop.reap();
     }
 };

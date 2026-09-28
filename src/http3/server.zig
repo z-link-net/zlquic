@@ -1,0 +1,253 @@
+// http3/server.zig
+// RFC 9114 HTTP/3 基础帧解包与服务端请求/响应编解码器
+const std = @import("std");
+const qpack = @import("qpack.zig");
+const Header = qpack.Header;
+
+pub const FrameType = struct {
+    pub const DATA: u64 = 0x00;
+    pub const HEADERS: u64 = 0x01;
+    pub const CANCEL_PUSH: u64 = 0x03;
+    pub const SETTINGS: u64 = 0x04;
+    pub const PUSH_PROMISE: u64 = 0x05;
+    pub const GOAWAY: u64 = 0x07;
+    pub const MAX_PUSH_ID: u64 = 0x0d;
+};
+
+pub const Request = struct {
+    method: []const u8 = "GET",
+    path: []const u8 = "/",
+    scheme: []const u8 = "https",
+    authority: []const u8 = "",
+    headers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
+    body: []const u8 = &.{},
+
+    pub fn deinit(self: *Request, allocator: std.mem.Allocator) void {
+        self.headers.deinit(allocator);
+    }
+};
+
+pub const Response = struct {
+    status: u16 = 200,
+    headers: []const Header = &.{},
+    body: []const u8 = &.{},
+};
+
+/// RFC 9000 规范可变长整数编码（Variable-Length Integer）
+pub fn encodeVarInt(val: u64, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    if (val <= 0x3f) {
+        try out.append(allocator, @as(u8, @intCast(val)));
+    } else if (val <= 0x3fff) {
+        var buf: [2]u8 = undefined;
+        std.mem.writeInt(u16, &buf, @as(u16, @intCast(val)) | 0x4000, .big);
+        try out.appendSlice(allocator, &buf);
+    } else if (val <= 0x3fffffff) {
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, @as(u32, @intCast(val)) | 0x80000000, .big);
+        try out.appendSlice(allocator, &buf);
+    } else {
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, val | 0xc000000000000000, .big);
+        try out.appendSlice(allocator, &buf);
+    }
+}
+
+pub const DecodedVarInt = struct {
+    val: u64,
+    len: usize,
+};
+
+pub fn decodeVarInt(data: []const u8) !DecodedVarInt {
+    if (data.len == 0) return error.UnexpectedEof;
+    const first = data[0];
+    const prefix = first >> 6;
+    switch (prefix) {
+        0 => return .{ .val = first & 0x3f, .len = 1 },
+        1 => {
+            if (data.len < 2) return error.UnexpectedEof;
+            const raw = std.mem.readInt(u16, data[0..2], .big);
+            return .{ .val = raw & 0x3fff, .len = 2 };
+        },
+        2 => {
+            if (data.len < 4) return error.UnexpectedEof;
+            const raw = std.mem.readInt(u32, data[0..4], .big);
+            return .{ .val = raw & 0x3fffffff, .len = 4 };
+        },
+        3 => {
+            if (data.len < 8) return error.UnexpectedEof;
+            const raw = std.mem.readInt(u64, data[0..8], .big);
+            return .{ .val = raw & 0x3fffffffffffffff, .len = 8 };
+        },
+        else => unreachable,
+    }
+}
+
+pub const DecodedFrame = struct {
+    frame_type: u64,
+    payload: []const u8,
+    read_len: usize,
+};
+
+/// 解码单个 HTTP/3 帧
+pub fn decodeFrame(data: []const u8) !DecodedFrame {
+    var offset: usize = 0;
+    const type_res = try decodeVarInt(data[offset..]);
+    offset += type_res.len;
+
+    const len_res = try decodeVarInt(data[offset..]);
+    offset += len_res.len;
+
+    const payload_len = len_res.val;
+    if (data.len < offset + payload_len) return error.IncompleteFrame;
+
+    const payload = data[offset .. offset + payload_len];
+    offset += @intCast(payload_len);
+
+    return .{
+        .frame_type = type_res.val,
+        .payload = payload,
+        .read_len = offset,
+    };
+}
+
+/// 编码单个 HTTP/3 帧
+pub fn encodeFrame(
+    frame_type: u64,
+    payload: []const u8,
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    try encodeVarInt(frame_type, out, allocator);
+    try encodeVarInt(payload.len, out, allocator);
+    try out.appendSlice(allocator, payload);
+}
+
+/// 将 HTTP/3 响应编码为完整的 Stream 字节序列（HEADERS 帧 + DATA 帧）
+pub fn encodeResponse(
+    resp: Response,
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    // 1. 准备 QPACK 头部字段
+    var headers_list: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer headers_list.deinit(allocator);
+
+    // 格式化状态码
+    var status_buf: [8]u8 = undefined;
+    const status_str = try std.fmt.bufPrint(&status_buf, "{d}", .{resp.status});
+    try headers_list.append(allocator, .{ .name = ":status", .value = status_str });
+
+    // 追加用户自定义响应头
+    for (resp.headers) |h| {
+        try headers_list.append(allocator, h);
+    }
+
+    // 2. QPACK 压缩 HEADERS payload
+    var qpack_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer qpack_buf.deinit(allocator);
+    try qpack.encodeHeaders(headers_list.items, &qpack_buf, allocator);
+
+    // 3. 写入 HEADERS 帧
+    try encodeFrame(FrameType.HEADERS, qpack_buf.items, out, allocator);
+
+    // 4. 如果有响应体，写入 DATA 帧
+    if (resp.body.len > 0) {
+        try encodeFrame(FrameType.DATA, resp.body, out, allocator);
+    }
+}
+
+/// 从 Stream 字节流中解析 HTTP/3 请求
+pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
+    var req: Request = .{};
+    var offset: usize = 0;
+
+    while (offset < data.len) {
+        const frame = try decodeFrame(data[offset..]);
+        offset += frame.read_len;
+
+        switch (frame.frame_type) {
+            FrameType.HEADERS => {
+                try qpack.decodeHeaders(frame.payload, &req.headers, allocator);
+                for (req.headers.items) |h| {
+                    if (std.mem.eql(u8, h.name, ":method")) req.method = h.value;
+                    if (std.mem.eql(u8, h.name, ":path")) req.path = h.value;
+                    if (std.mem.eql(u8, h.name, ":scheme")) req.scheme = h.value;
+                    if (std.mem.eql(u8, h.name, ":authority")) req.authority = h.value;
+                }
+            },
+            FrameType.DATA => {
+                req.body = frame.payload;
+            },
+            else => {
+                // 忽略非关键控制帧（如 SETTINGS, CANCEL_PUSH）
+            },
+        }
+    }
+
+    return req;
+}
+
+// ============================================================================
+// 单元测试
+// ============================================================================
+test "HTTP/3 VarInt roundtrip" {
+    const allocator = std.testing.allocator;
+    const test_values = [_]u64{ 0, 1, 63, 64, 16383, 16384, 1073741823, 1073741824, 4611686018427387903 };
+
+    for (test_values) |expected| {
+        var buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer buf.deinit(allocator);
+
+        try encodeVarInt(expected, &buf, allocator);
+        const decoded = try decodeVarInt(buf.items);
+        try std.testing.expectEqual(expected, decoded.val);
+        try std.testing.expectEqual(buf.items.len, decoded.len);
+    }
+}
+
+test "HTTP/3 Response encoding and Request parsing roundtrip" {
+    const allocator = std.testing.allocator;
+
+    // 1. 模拟生成客户端请求帧序列
+    var client_req_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer client_req_buf.deinit(allocator);
+
+    const client_headers = [_]Header{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":path", .value = "/api/v1/ping" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost:8080" },
+        .{ .name = "content-type", .value = "application/octet-stream" },
+    };
+    var qpack_payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer qpack_payload.deinit(allocator);
+    try qpack.encodeHeaders(&client_headers, &qpack_payload, allocator);
+
+    try encodeFrame(FrameType.HEADERS, qpack_payload.items, &client_req_buf, allocator);
+    try encodeFrame(FrameType.DATA, "{\"ping\":true}", &client_req_buf, allocator);
+
+    // 2. 解析客户端请求
+    var req = try parseRequest(client_req_buf.items, allocator);
+    defer req.deinit(allocator);
+
+    try std.testing.expectEqualStrings("POST", req.method);
+    try std.testing.expectEqualStrings("/api/v1/ping", req.path);
+    try std.testing.expectEqualStrings("https", req.scheme);
+    try std.testing.expectEqualStrings("localhost:8080", req.authority);
+    try std.testing.expectEqualStrings("{\"ping\":true}", req.body);
+
+    // 3. 服务端编码 HTTP/3 响应
+    var resp_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer resp_buf.deinit(allocator);
+
+    const extra_headers = [_]Header{
+        .{ .name = "content-type", .value = "text/plain" },
+    };
+    try encodeResponse(.{
+        .status = 200,
+        .headers = &extra_headers,
+        .body = "pong",
+    }, &resp_buf, allocator);
+
+    try std.testing.expect(resp_buf.items.len > 0);
+}

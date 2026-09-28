@@ -41,6 +41,7 @@ pub const QuicConfig = struct {
     // TLS 配置（服务器模式）
     cert_path: ?[]const u8 = null,
     key_path: ?[]const u8 = null,
+    local_port: u16 = 4433,
 
     pub fn validate(self: *const QuicConfig) !void {
         if (self.idle_timeout_ms > self.max_idle_timeout_ms) {
