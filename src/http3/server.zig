@@ -2,7 +2,7 @@
 // RFC 9114 HTTP/3 基础帧解包与服务端请求/响应编解码器
 const std = @import("std");
 const qpack = @import("qpack.zig");
-const Header = qpack.Header;
+pub const Header = qpack.Header;
 
 pub const FrameType = struct {
     pub const DATA: u64 = 0x00;
