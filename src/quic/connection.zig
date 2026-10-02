@@ -1,10 +1,12 @@
 // quic/connection.zig
-// QUIC 连接抽象与连接表（RFC 9000 第 5 章）
+// QUIC 连接抽象与状态机（RFC 9000 第 5 章、第 10 章）
 //
 // 职责：
-//   - 维护单条 QUIC 连接的生命周期（CID、对端地址、状态、流映射表）
+//   - 维护单条 QUIC 连接的六态生命周期（initial, handshaking, established, closing, draining, closed）
+//   - 严格约束合法状态跃迁（isValidTransition / transitionTo），防护非法状态跳变
+//   - 提供基于单调时钟的超时生命周期模型（PTO、Idle Timeout、Draining Timeout 3*PTO）
 //   - 维护连接内的所有活跃 Stream，提供按 StreamId 的多路复用查找
-//   - ConnectionTable: 提供基于 ConnectionId 的极速连接查找与生命周期管理
+//   - 导出 ConnectionTable（路由表实现已解耦至 connection_table.zig）
 const std = @import("std");
 const stream_mod = @import("stream.zig");
 const Stream = stream_mod.Stream;
@@ -12,6 +14,10 @@ const trait = @import("../engine/trait.zig");
 pub const ConnectionId = trait.ConnectionId;
 pub const RemoteAddr = trait.RemoteAddr;
 
+pub const connection_table = @import("connection_table.zig");
+pub const ConnectionTable = connection_table.ConnectionTable;
+
+/// QUIC 连接六态状态机（RFC 9000 §5）
 pub const ConnectionState = enum {
     initial,
     handshaking,
@@ -19,6 +25,43 @@ pub const ConnectionState = enum {
     closing,
     draining,
     closed,
+};
+
+/// 状态机跃迁合法性校验
+pub fn isValidTransition(from: ConnectionState, to: ConnectionState) bool {
+    if (from == to) return true;
+    return switch (from) {
+        .initial => switch (to) {
+            .handshaking, .closing, .draining, .closed => true,
+            else => false,
+        },
+        .handshaking => switch (to) {
+            .established, .closing, .draining, .closed => true,
+            else => false,
+        },
+        .established => switch (to) {
+            .closing, .draining, .closed => true,
+            else => false,
+        },
+        .closing => switch (to) {
+            .draining, .closed => true,
+            else => false,
+        },
+        .draining => switch (to) {
+            .closed => true,
+            else => false,
+        },
+        .closed => false,
+    };
+}
+
+/// 定时器超时动作类型
+pub const TimeoutAction = enum {
+    none,
+    send_probe,      // PTO 触发探测重传
+    enter_draining,  // closing 窗口耗尽进入 draining
+    close_idle,      // 空闲超时关闭连接
+    destroy_drained, // draining 周期（3*PTO）结束，彻底销毁
 };
 
 pub const Connection = struct {
@@ -34,7 +77,7 @@ pub const Connection = struct {
     // 连接内部的流集合（按 StreamId 索引）
     streams: std.AutoHashMap(i64, *Stream),
 
-    // 活跃统计与时间戳
+    // 活跃统计与时间戳（纳秒）
     created_at_ns: i128,
     last_active_ns: i128,
     bytes_sent: u64 = 0,
@@ -42,8 +85,22 @@ pub const Connection = struct {
     packets_sent: u64 = 0,
     packets_recv: u64 = 0,
 
+    // RFC 9000 / RFC 9002 定时器与 RTT 状态
+    idle_timeout_ns: i128 = 30_000_000_000, // 30 秒默认空闲超时 (RFC 9000 §10.1)
+    pto_ns: i128 = 1_000_000_000,          // 1 秒初始探测超时 PTO (RFC 9002 §6.2.1)
+    pto_count: u32 = 0,                     // 连续 PTO 触发次数（指数退避）
+    pto_deadline_ns: ?i128 = null,          // 当前待触发的 PTO 截止时间
+    closing_deadline_ns: ?i128 = null,      // closing 状态截止时间
+    draining_deadline_ns: ?i128 = null,     // draining 状态截止时间 (3 * PTO)
+    rtt_ns: i128 = 100_000_000,             // 平滑 RTT 预估值（默认 100ms）
+    rtt_var_ns: i128 = 50_000_000,          // RTT 方差预估值（默认 50ms）
+
     // 用户业务上下文指针（供应用层挂载 RequestContext 等）
     user_data: ?*anyopaque = null,
+
+    // HTTP/3 控制流状态 (RFC 9114 §6.2.1)
+    control_stream_id: ?i64 = null,
+    control_stream_opened: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -74,6 +131,23 @@ pub const Connection = struct {
         self.allocator.destroy(self);
     }
 
+    /// 执行连接状态跃迁（带合法性校验与定时器联动）
+    pub fn transitionTo(self: *Connection, new_state: ConnectionState, now_ns: i128) error{InvalidStateTransition}!void {
+        if (!isValidTransition(self.state, new_state)) {
+            return error.InvalidStateTransition;
+        }
+        self.state = new_state;
+        if (new_state == .closing) {
+            self.closing_deadline_ns = now_ns + self.pto_ns * 3;
+        } else if (new_state == .draining) {
+            self.draining_deadline_ns = now_ns + self.pto_ns * 3;
+        } else if (new_state == .closed) {
+            self.draining_deadline_ns = null;
+            self.closing_deadline_ns = null;
+            self.pto_deadline_ns = null;
+        }
+    }
+
     /// 获取或创建指定 ID 的流
     pub fn getOrCreateStream(self: *Connection, stream_id: i64) !*Stream {
         if (self.streams.get(stream_id)) |s| {
@@ -98,62 +172,104 @@ pub const Connection = struct {
         }
     }
 
+    /// 初始化并注册 HTTP/3 服务端控制流（Uni Stream）
+    pub fn initHttp3ControlStream(self: *Connection, stream_id: i64) !*Stream {
+        const s = try self.getOrCreateStream(stream_id);
+        self.control_stream_id = stream_id;
+        self.control_stream_opened = true;
+        return s;
+    }
+
     /// 更新连接活跃时间戳
     pub inline fn touch(self: *Connection, now_ns: i128) void {
         self.last_active_ns = now_ns;
     }
 
-    /// 判断连接是否已超时
+    /// 判断连接是否已空闲超时
     pub inline fn isExpired(self: *const Connection, now_ns: i128, timeout_ns: i128) bool {
         return (now_ns - self.last_active_ns) > timeout_ns;
     }
-};
 
-/// ConnectionTable: 按 ConnectionId 索引的管理表
-pub const ConnectionTable = struct {
-    allocator: std.mem.Allocator,
-    connections: std.AutoHashMap(ConnectionId, *Connection),
-
-    pub fn init(allocator: std.mem.Allocator) ConnectionTable {
-        return .{
-            .allocator = allocator,
-            .connections = std.AutoHashMap(ConnectionId, *Connection).init(allocator),
-        };
+    /// 调度下一次 PTO 定时器（按指数退避）
+    pub fn schedulePto(self: *Connection, now_ns: i128) void {
+        const backoff: i128 = @as(i128, 1) << @intCast(@min(self.pto_count, 10));
+        self.pto_deadline_ns = now_ns + self.pto_ns * backoff;
     }
 
-    pub fn deinit(self: *ConnectionTable) void {
-        var iter = self.connections.iterator();
-        while (iter.next()) |entry| {
-            entry.value_ptr.*.deinit();
+    /// 取消当前待触发的 PTO
+    pub fn cancelPto(self: *Connection) void {
+        self.pto_deadline_ns = null;
+        self.pto_count = 0;
+    }
+
+    /// 基于采样 RTT 更新平滑 RTT 与 PTO 估算（RFC 9002 §5.3）
+    pub fn updateRtt(self: *Connection, sample_rtt_ns: i128) void {
+        if (sample_rtt_ns <= 0) return;
+        const diff = @abs(self.rtt_ns - sample_rtt_ns);
+        self.rtt_var_ns = @divTrunc(self.rtt_var_ns * 3 + @as(i128, @intCast(diff)), 4);
+        self.rtt_ns = @divTrunc(self.rtt_ns * 7 + sample_rtt_ns, 8);
+        self.pto_ns = self.rtt_ns + @max(self.rtt_var_ns * 4, 1_000_000);
+    }
+
+    /// 获取连接下一次需要唤醒的最近截止时间戳
+    pub fn getExpiry(self: *const Connection, now_ns: i128) ?i128 {
+        _ = now_ns;
+        if (self.state == .closed) return null;
+        if (self.state == .draining) return self.draining_deadline_ns;
+        if (self.state == .closing) return self.closing_deadline_ns;
+
+        var min_expiry: ?i128 = self.last_active_ns + self.idle_timeout_ns;
+        if (self.pto_deadline_ns) |pto_dl| {
+            if (min_expiry == null or pto_dl < min_expiry.?) {
+                min_expiry = pto_dl;
+            }
         }
-        self.connections.deinit();
+        return min_expiry;
     }
 
-    pub fn get(self: *const ConnectionTable, cid: ConnectionId) ?*Connection {
-        return self.connections.get(cid);
-    }
+    /// 根据当前时钟推进连接定时器并裁决触发动作
+    pub fn handleTimeout(self: *Connection, now_ns: i128) TimeoutAction {
+        if (self.state == .closed) return .none;
 
-    pub fn add(
-        self: *ConnectionTable,
-        scid: ConnectionId,
-        dcid: ConnectionId,
-        remote_addr: RemoteAddr,
-        now_ns: i128,
-    ) !*Connection {
-        const conn = try Connection.init(self.allocator, scid, dcid, remote_addr, now_ns);
-        errdefer conn.deinit();
-        try self.connections.put(scid, conn);
-        return conn;
-    }
-
-    pub fn remove(self: *ConnectionTable, cid: ConnectionId) void {
-        if (self.connections.fetchRemove(cid)) |entry| {
-            entry.value.deinit();
+        // Draining 状态：3*PTO 过去后静默销毁
+        if (self.state == .draining) {
+            if (self.draining_deadline_ns) |dd| {
+                if (now_ns >= dd) {
+                    self.state = .closed;
+                    return .destroy_drained;
+                }
+            }
+            return .none;
         }
-    }
 
-    pub inline fn count(self: *const ConnectionTable) usize {
-        return self.connections.count();
+        // Closing 状态：排空期到期后转为 draining
+        if (self.state == .closing) {
+            if (self.closing_deadline_ns) |cd| {
+                if (now_ns >= cd) {
+                    self.state = .draining;
+                    self.draining_deadline_ns = now_ns + self.pto_ns * 3;
+                    return .enter_draining;
+                }
+            }
+            return .none;
+        }
+
+        // 空闲超时判定
+        if (now_ns - self.last_active_ns >= self.idle_timeout_ns) {
+            self.state = .closed;
+            return .close_idle;
+        }
+
+        // PTO 到期重传判定
+        if (self.pto_deadline_ns) |pdl| {
+            if (now_ns >= pdl) {
+                self.pto_count += 1;
+                self.schedulePto(now_ns);
+                return .send_probe;
+            }
+        }
+
+        return .none;
     }
 };
 
@@ -192,24 +308,88 @@ test "Connection and Stream lifecycle" {
     try std.testing.expect(conn.getStream(0) == null);
 }
 
-test "ConnectionTable CRUD" {
+test "Connection state machine six states transitions and fail-closed checks" {
     const allocator = std.testing.allocator;
-    var table = ConnectionTable.init(allocator);
-    defer table.deinit();
+    const cid = ConnectionId.init("test_cid_fsm");
+    const addr = RemoteAddr{ .ip = 0x7F000001, .port = 443 };
+    const now: i128 = 1_000_000_000;
 
-    const cid1 = ConnectionId.init("client_conn_1");
-    const cid2 = ConnectionId.init("client_conn_2");
-    const addr = RemoteAddr{ .ip = 0x0A000001, .port = 4433 };
+    const conn = try Connection.init(allocator, cid, cid, addr, now);
+    defer conn.deinit();
 
-    _ = try table.add(cid1, cid1, addr, 100);
-    _ = try table.add(cid2, cid2, addr, 200);
-    try std.testing.expectEqual(@as(usize, 2), table.count());
+    // 正常主干流转：initial -> handshaking -> established -> closing -> draining -> closed
+    try std.testing.expectEqual(ConnectionState.initial, conn.state);
+    try conn.transitionTo(.handshaking, now);
+    try std.testing.expectEqual(ConnectionState.handshaking, conn.state);
+    try conn.transitionTo(.established, now);
+    try std.testing.expectEqual(ConnectionState.established, conn.state);
+    try conn.transitionTo(.closing, now);
+    try std.testing.expectEqual(ConnectionState.closing, conn.state);
+    try conn.transitionTo(.draining, now);
+    try std.testing.expectEqual(ConnectionState.draining, conn.state);
+    try conn.transitionTo(.closed, now);
+    try std.testing.expectEqual(ConnectionState.closed, conn.state);
 
-    try std.testing.expect(table.get(cid1) != null);
-    try std.testing.expect(table.get(cid2) != null);
+    // 非法反向流转测试：已 closed 不能再跳回 established 或 handshaking
+    try std.testing.expectError(error.InvalidStateTransition, conn.transitionTo(.established, now));
+    try std.testing.expectError(error.InvalidStateTransition, conn.transitionTo(.handshaking, now));
+}
 
-    table.remove(cid1);
-    try std.testing.expectEqual(@as(usize, 1), table.count());
-    try std.testing.expect(table.get(cid1) == null);
-    try std.testing.expect(table.get(cid2) != null);
+test "Connection timer PTO and idle timeout drivers" {
+    const allocator = std.testing.allocator;
+    const cid = ConnectionId.init("test_cid_timer");
+    const addr = RemoteAddr{ .ip = 0x7F000001, .port = 443 };
+    var now: i128 = 1_000_000_000;
+
+    const conn = try Connection.init(allocator, cid, cid, addr, now);
+    defer conn.deinit();
+
+    conn.idle_timeout_ns = 5_000_000_000; // 5s idle timeout
+    conn.pto_ns = 200_000_000;            // 200ms PTO
+
+    // 调度 PTO
+    conn.schedulePto(now);
+    try std.testing.expect(conn.pto_deadline_ns != null);
+    try std.testing.expectEqual(now + 200_000_000, conn.getExpiry(now).?);
+
+    // 未超时返回 none
+    now += 100_000_000;
+    try std.testing.expectEqual(TimeoutAction.none, conn.handleTimeout(now));
+
+    // PTO 到期触发 send_probe
+    now += 150_000_000; // now = 1_250_000_000 (>= 1_200_000_000)
+    try std.testing.expectEqual(TimeoutAction.send_probe, conn.handleTimeout(now));
+    try std.testing.expectEqual(@as(u32, 1), conn.pto_count);
+
+    // 活跃数据刷新 last_active_ns，取消 PTO
+    conn.cancelPto();
+    conn.touch(now);
+
+    // 推进 6s 触发 idle timeout
+    now += 6_000_000_000;
+    try std.testing.expectEqual(TimeoutAction.close_idle, conn.handleTimeout(now));
+    try std.testing.expectEqual(ConnectionState.closed, conn.state);
+}
+
+test "Connection draining 3*PTO quiet destruction" {
+    const allocator = std.testing.allocator;
+    const cid = ConnectionId.init("test_cid_drain");
+    const addr = RemoteAddr{ .ip = 0, .port = 0 };
+    var now: i128 = 10_000_000;
+
+    const conn = try Connection.init(allocator, cid, cid, addr, now);
+    defer conn.deinit();
+
+    conn.pto_ns = 100_000_000; // 100ms
+    try conn.transitionTo(.draining, now);
+    try std.testing.expectEqual(now + 300_000_000, conn.draining_deadline_ns.?);
+
+    // 未到期
+    now += 200_000_000;
+    try std.testing.expectEqual(TimeoutAction.none, conn.handleTimeout(now));
+
+    // 到期 (300ms 满)
+    now += 100_000_000;
+    try std.testing.expectEqual(TimeoutAction.destroy_drained, conn.handleTimeout(now));
+    try std.testing.expectEqual(ConnectionState.closed, conn.state);
 }

@@ -223,3 +223,264 @@ pub fn deriveInitialSecrets(provider: CryptoProvider, dcid: []const u8) !Initial
 
     return result;
 }
+
+/// 基于 Zig 标准库 (std.crypto) 的默认/测试用 CryptoProvider 实现
+pub const DefaultCryptoProvider = struct {
+    allocator: std.mem.Allocator,
+
+    pub const AeadCtxImpl = struct {
+        key: [32]u8,
+        key_len: usize,
+        algo: AeadAlgorithm,
+    };
+
+    pub const HpCtxImpl = struct {
+        hp_key: [16]u8,
+    };
+
+    pub fn init(allocator: std.mem.Allocator) DefaultCryptoProvider {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn create(allocator: std.mem.Allocator) !*DefaultCryptoProvider {
+        const self = try allocator.create(DefaultCryptoProvider);
+        self.* = init(allocator);
+        return self;
+    }
+
+    pub fn destroy(self: *DefaultCryptoProvider) void {
+        self.allocator.destroy(self);
+    }
+
+    pub fn provider(self: *DefaultCryptoProvider) CryptoProvider {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    const vtable = CryptoProvider.VTable{
+        .aeadCreate = aeadCreate,
+        .aeadEncrypt = aeadEncrypt,
+        .aeadDecrypt = aeadDecrypt,
+        .aeadDestroy = aeadDestroy,
+        .hkdfExtract = hkdfExtract,
+        .hkdfExpand = hkdfExpand,
+        .hpCreate = hpCreate,
+        .hpMask = hpMask,
+        .hpDestroy = hpDestroy,
+        .randomBytes = randomBytes,
+    };
+
+    fn aeadCreate(ptr: *anyopaque, algo: AeadAlgorithm, key: []const u8, iv: []const u8) anyerror!AeadCtx {
+        _ = iv;
+        const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
+        const ctx = try self.allocator.create(AeadCtxImpl);
+        ctx.* = .{
+            .key = undefined,
+            .key_len = key.len,
+            .algo = algo,
+        };
+        @memcpy(ctx.key[0..key.len], key);
+        return @ptrCast(ctx);
+    }
+
+    fn aeadEncrypt(ptr: *anyopaque, ctx: AeadCtx, out: []u8, plaintext: []const u8, aad: []const u8, nonce: []const u8) anyerror!usize {
+        _ = ptr;
+        const c_impl: *AeadCtxImpl = @ptrCast(@alignCast(ctx));
+        if (out.len < plaintext.len + TAG_LEN) return error.BufferTooSmall;
+
+        switch (c_impl.algo) {
+            .aes_128_gcm => {
+                const key: [16]u8 = c_impl.key[0..16].*;
+                var nonce_fixed: [12]u8 = undefined;
+                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
+                var tag: [16]u8 = undefined;
+                std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
+                @memcpy(out[plaintext.len .. plaintext.len + TAG_LEN], &tag);
+                return plaintext.len + TAG_LEN;
+            },
+            .aes_256_gcm => {
+                const key: [32]u8 = c_impl.key[0..32].*;
+                var nonce_fixed: [12]u8 = undefined;
+                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
+                var tag: [16]u8 = undefined;
+                std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
+                @memcpy(out[plaintext.len .. plaintext.len + TAG_LEN], &tag);
+                return plaintext.len + TAG_LEN;
+            },
+            .chacha20_poly1305 => {
+                const key: [32]u8 = c_impl.key[0..32].*;
+                var nonce_fixed: [12]u8 = undefined;
+                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
+                var tag: [16]u8 = undefined;
+                std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
+                @memcpy(out[plaintext.len .. plaintext.len + TAG_LEN], &tag);
+                return plaintext.len + TAG_LEN;
+            },
+        }
+    }
+
+    fn aeadDecrypt(ptr: *anyopaque, ctx: AeadCtx, out: []u8, ciphertext: []const u8, aad: []const u8, nonce: []const u8) anyerror!usize {
+        _ = ptr;
+        const c_impl: *AeadCtxImpl = @ptrCast(@alignCast(ctx));
+        if (ciphertext.len < TAG_LEN) return error.CiphertextTooShort;
+        const plaintext_len = ciphertext.len - TAG_LEN;
+        if (out.len < plaintext_len) return error.BufferTooSmall;
+
+        const tag_slice = ciphertext[plaintext_len .. plaintext_len + TAG_LEN];
+        var tag: [16]u8 = undefined;
+        @memcpy(&tag, tag_slice[0..16]);
+
+        switch (c_impl.algo) {
+            .aes_128_gcm => {
+                const key: [16]u8 = c_impl.key[0..16].*;
+                var nonce_fixed: [12]u8 = undefined;
+                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
+                try std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key);
+            },
+            .aes_256_gcm => {
+                const key: [32]u8 = c_impl.key[0..32].*;
+                var nonce_fixed: [12]u8 = undefined;
+                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
+                try std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key);
+            },
+            .chacha20_poly1305 => {
+                const key: [32]u8 = c_impl.key[0..32].*;
+                var nonce_fixed: [12]u8 = undefined;
+                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
+                try std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key);
+            },
+        }
+        return plaintext_len;
+    }
+
+    fn aeadDestroy(ptr: *anyopaque, ctx: AeadCtx) void {
+        const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
+        const c_impl: *AeadCtxImpl = @ptrCast(@alignCast(ctx));
+        self.allocator.destroy(c_impl);
+    }
+
+    fn hkdfExtract(ptr: *anyopaque, algo: HashAlgorithm, out: []u8, salt: []const u8, ikm: []const u8) anyerror!usize {
+        _ = ptr;
+        switch (algo) {
+            .sha256 => {
+                const prk = std.crypto.kdf.hkdf.HkdfSha256.extract(salt, ikm);
+                @memcpy(out[0..32], &prk);
+                return 32;
+            },
+            .sha384 => return error.UnsupportedAlgorithm,
+            .sha512 => {
+                const prk = std.crypto.kdf.hkdf.HkdfSha512.extract(salt, ikm);
+                @memcpy(out[0..64], &prk);
+                return 64;
+            },
+        }
+    }
+
+    fn hkdfExpand(ptr: *anyopaque, algo: HashAlgorithm, out: []u8, prk: []const u8, info: []const u8, len: usize) anyerror!usize {
+        _ = ptr;
+        switch (algo) {
+            .sha256 => {
+                std.crypto.kdf.hkdf.HkdfSha256.expand(out[0..len], info, prk[0..32].*);
+                return len;
+            },
+            .sha384 => return error.UnsupportedAlgorithm,
+            .sha512 => {
+                std.crypto.kdf.hkdf.HkdfSha512.expand(out[0..len], info, prk[0..64].*);
+                return len;
+            },
+        }
+    }
+
+    fn hpCreate(ptr: *anyopaque, hp_key: []const u8) anyerror!HpCtx {
+        const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
+        const ctx = try self.allocator.create(HpCtxImpl);
+        @memcpy(&ctx.hp_key, hp_key[0..@min(hp_key.len, 16)]);
+        return @ptrCast(ctx);
+    }
+
+    fn hpMask(ptr: *anyopaque, ctx: HpCtx, sample: []const u8, out: *[5]u8) anyerror!void {
+        _ = ptr;
+        const c_impl: *HpCtxImpl = @ptrCast(@alignCast(ctx));
+        if (sample.len < 16) return error.SampleTooShort;
+        var aes_ctx = std.crypto.core.aes.Aes128.initEnc(c_impl.hp_key);
+        var encrypted: [16]u8 = undefined;
+        aes_ctx.encrypt(&encrypted, sample[0..16]);
+        @memcpy(out, encrypted[0..5]);
+    }
+
+    fn hpDestroy(ptr: *anyopaque, ctx: HpCtx) void {
+        const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
+        const c_impl: *HpCtxImpl = @ptrCast(@alignCast(ctx));
+        self.allocator.destroy(c_impl);
+    }
+
+    fn randomBytes(ptr: *anyopaque, out: []u8) void {
+        _ = ptr;
+        _ = std.os.linux.getrandom(out.ptr, out.len, 0);
+    }
+};
+
+// ============================================================================
+// 单元测试
+// ============================================================================
+test "DefaultCryptoProvider RFC 9001 Appendix A Initial Secrets Vector" {
+    const allocator = std.testing.allocator;
+    var dcp = DefaultCryptoProvider.init(allocator);
+    const provider = dcp.provider();
+
+    const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    const sec = try deriveInitialSecrets(provider, &dcid);
+
+    // Client Key Vector: 1f369613dd76d5467730efcbe3b1a22d
+    const exp_client_key = [_]u8{
+        0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46,
+        0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1, 0xa2, 0x2d,
+    };
+    try std.testing.expectEqualSlices(u8, &exp_client_key, &sec.client_key);
+
+    // Server Key Vector: cf3a5331653c364c88f0f379b6067e37
+    const exp_server_key = [_]u8{
+        0xcf, 0x3a, 0x53, 0x31, 0x65, 0x3c, 0x36, 0x4c,
+        0x88, 0xf0, 0xf3, 0x79, 0xb6, 0x06, 0x7e, 0x37,
+    };
+    try std.testing.expectEqualSlices(u8, &exp_server_key, &sec.server_key);
+}
+
+test "DefaultCryptoProvider AEAD and HP mask roundtrip" {
+    const allocator = std.testing.allocator;
+    var dcp = DefaultCryptoProvider.init(allocator);
+    const provider = dcp.provider();
+
+    const key = [_]u8{0x55} ** 16;
+    const iv = [_]u8{0x11} ** 12;
+    const nonce = [_]u8{0x22} ** 12;
+    const aad = "aad_test_data";
+    const plaintext = "hello quic encrypted payload";
+
+    const aead_ctx = try provider.aeadCreate(.aes_128_gcm, &key, &iv);
+    defer provider.aeadDestroy(aead_ctx);
+
+    var ct: [128]u8 = undefined;
+    const enc_len = try provider.aeadEncrypt(aead_ctx, &ct, plaintext, aad, &nonce);
+    try std.testing.expectEqual(plaintext.len + TAG_LEN, enc_len);
+
+    var pt: [128]u8 = undefined;
+    const dec_len = try provider.aeadDecrypt(aead_ctx, &pt, ct[0..enc_len], aad, &nonce);
+    try std.testing.expectEqualStrings(plaintext, pt[0..dec_len]);
+
+    // HP
+    const hp_key = [_]u8{0x77} ** 16;
+    const hp_ctx = try provider.hpCreate(&hp_key);
+    defer provider.hpDestroy(hp_ctx);
+
+    const sample = [_]u8{0x88} ** 16;
+    var mask: [5]u8 = undefined;
+    try provider.hpMask(hp_ctx, &sample, &mask);
+    var has_nonzero = false;
+    for (mask) |b| {
+        if (b != 0) has_nonzero = true;
+    }
+    try std.testing.expect(has_nonzero);
+}

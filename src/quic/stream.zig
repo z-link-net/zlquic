@@ -1,10 +1,11 @@
 // quic/stream.zig
-// QUIC 流抽象（RFC 9000 第 2 章）
+// QUIC 流抽象（RFC 9000 第 2 章、第 4 章 流控）
 //
 // 职责：
 //   - 管理单条流的生命周期、方向性（单向/双向、客户端/服务端发起）
-//   - 维护流的读写缓冲区，支持流式读写与数据提交
 //   - 维护流状态机（open, half_closed_remote, half_closed_local, closed, reset）
+//   - 乱序重组环（Reassembly Buffer）：支持带 offset 的 STREAM 帧乱序交付与连续区间滑动
+//   - 流级双向流量控制（Stream-level Flow Control）：追踪消费与发送限额，支持 MAX_STREAM_DATA
 const std = @import("std");
 
 pub const StreamType = enum {
@@ -32,19 +33,40 @@ pub const StreamState = enum {
     reset,              // 已重置
 };
 
+/// 乱序接收分段块缓存
+pub const ReassemblyChunk = struct {
+    offset: u64,
+    data: []u8,
+    fin: bool,
+};
+
 pub const Stream = struct {
     allocator: std.mem.Allocator,
     id: i64,
     stream_type: StreamType,
     state: StreamState = .open,
 
-    // 接收缓冲区（对端写入，应用层读取）
+    // 连续已按序重组的接收缓冲区（应用层读取）
     rx_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
     rx_read_offset: usize = 0,
+    rx_contiguous_offset: u64 = 0, // 当前已连续交付的最大数据偏移
+
+    // 乱序数据暂存区（有空洞 Hole 时缓存）
+    buffered_chunks: std.ArrayListUnmanaged(ReassemblyChunk) = .{ .items = &.{}, .capacity = 0 },
+    buffered_bytes: usize = 0,
+    max_buffered_bytes: usize = 4 * 1024 * 1024, // 默认最大 4MB 乱序缓存
 
     // 发送缓冲区（应用层写入，传输层发包）
     tx_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
     tx_sent_offset: usize = 0,
+
+    // RFC 9000 §4.1 流级流量控制参数
+    max_rx_data: u64 = 256 * 1024,              // 对端可向本流发送的最大累计偏移
+    rx_window_size: u64 = 256 * 1024,           // 接收滑动窗口大小
+    rx_bytes_consumed: u64 = 0,                 // 应用层累计已 read 消费的字节数
+    last_advertised_rx_offset: u64 = 256 * 1024,// 最近一次向对端通告的 MAX_STREAM_DATA
+    max_tx_data: u64 = 256 * 1024,              // 对端允许本端发送的最大累计偏移
+    tx_bytes_written: u64 = 0,                  // 应用层累计已 write 写入的总偏移
 
     // FIN 状态
     fin_received: bool = false,
@@ -64,6 +86,10 @@ pub const Stream = struct {
     }
 
     pub fn deinit(self: *Stream) void {
+        for (self.buffered_chunks.items) |chunk| {
+            self.allocator.free(chunk.data);
+        }
+        self.buffered_chunks.deinit(self.allocator);
         self.rx_buf.deinit(self.allocator);
         self.tx_buf.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -77,25 +103,102 @@ pub const Stream = struct {
         return self.stream_type == .client_bidi or self.stream_type == .client_uni;
     }
 
-    /// 对端送达流数据（由 QUIC 引擎在接收到 STREAM 帧时调用）
-    pub fn ingestRxData(self: *Stream, data: []const u8, fin: bool) !void {
-        if (self.state == .closed or self.state == .reset) return;
-
-        if (data.len > 0) {
-            try self.rx_buf.appendSlice(self.allocator, data);
+    fn markFinReceived(self: *Stream) void {
+        self.fin_received = true;
+        if (self.state == .half_closed_local) {
+            self.state = .closed;
+        } else if (self.state == .open) {
+            self.state = .half_closed_remote;
         }
+    }
 
-        if (fin) {
-            self.fin_received = true;
-            if (self.state == .half_closed_local) {
-                self.state = .closed;
-            } else {
-                self.state = .half_closed_remote;
+    /// 尝试将暂存的乱序分段拼接入连续缓冲区
+    fn drainContiguousBufferedChunks(self: *Stream) !void {
+        var made_progress = true;
+        while (made_progress) {
+            made_progress = false;
+            var i: usize = 0;
+            while (i < self.buffered_chunks.items.len) {
+                const chunk = &self.buffered_chunks.items[i];
+                if (chunk.offset <= self.rx_contiguous_offset) {
+                    if (chunk.offset + chunk.data.len > self.rx_contiguous_offset) {
+                        const delta: usize = @intCast(self.rx_contiguous_offset - chunk.offset);
+                        const slice = chunk.data[delta..];
+                        try self.rx_buf.appendSlice(self.allocator, slice);
+                        self.rx_contiguous_offset += slice.len;
+                        if (chunk.fin) {
+                            self.markFinReceived();
+                        }
+                    } else if (chunk.fin) {
+                        self.markFinReceived();
+                    }
+                    self.buffered_bytes -= chunk.data.len;
+                    self.allocator.free(chunk.data);
+                    _ = self.buffered_chunks.swapRemove(i);
+                    made_progress = true;
+                } else {
+                    i += 1;
+                }
             }
         }
     }
 
-    /// 应用层读取流数据
+    /// 默认顺序接入（兼容历史调用）
+    pub fn ingestRxData(self: *Stream, data: []const u8, fin: bool) !void {
+        return self.ingestRxDataAtOffset(self.rx_contiguous_offset, data, fin);
+    }
+
+    /// 按照指定 offset 接收流数据（支持乱序到达与重组）
+    pub fn ingestRxDataAtOffset(self: *Stream, offset: u64, data: []const u8, fin: bool) !void {
+        if (self.state == .closed or self.state == .reset) return;
+
+        // 流控校验：超出当前允许上限时拒绝
+        if (offset + data.len > self.max_rx_data) {
+            return error.FlowControlViolation;
+        }
+
+        if (offset == self.rx_contiguous_offset) {
+            // 恰好连续到达
+            if (data.len > 0) {
+                try self.rx_buf.appendSlice(self.allocator, data);
+                self.rx_contiguous_offset += data.len;
+            }
+            if (fin) {
+                self.markFinReceived();
+            }
+            // 检查是否有此前已缓存的后序分段可供拼接
+            try self.drainContiguousBufferedChunks();
+        } else if (offset > self.rx_contiguous_offset) {
+            // 存在空洞，进入暂存队列
+            if (self.buffered_bytes + data.len > self.max_buffered_bytes) {
+                return error.ReassemblyBufferFull;
+            }
+            const dup = try self.allocator.dupe(u8, data);
+            errdefer self.allocator.free(dup);
+            try self.buffered_chunks.append(self.allocator, .{
+                .offset = offset,
+                .data = dup,
+                .fin = fin,
+            });
+            self.buffered_bytes += data.len;
+        } else {
+            // offset < self.rx_contiguous_offset: 重复或部分重叠包
+            if (offset + data.len > self.rx_contiguous_offset) {
+                const delta: usize = @intCast(self.rx_contiguous_offset - offset);
+                const slice = data[delta..];
+                try self.rx_buf.appendSlice(self.allocator, slice);
+                self.rx_contiguous_offset += slice.len;
+                if (fin) {
+                    self.markFinReceived();
+                }
+                try self.drainContiguousBufferedChunks();
+            } else if (fin) {
+                self.markFinReceived();
+            }
+        }
+    }
+
+    /// 应用层读取流数据并递增消费计数
     pub fn read(self: *Stream, out: []u8) usize {
         const available = self.rx_buf.items.len - self.rx_read_offset;
         if (available == 0) return 0;
@@ -103,6 +206,7 @@ pub const Stream = struct {
         const to_read = @min(out.len, available);
         @memcpy(out[0..to_read], self.rx_buf.items[self.rx_read_offset .. self.rx_read_offset + to_read]);
         self.rx_read_offset += to_read;
+        self.rx_bytes_consumed += to_read;
 
         // 紧缩缓冲区（当已读偏移过半且超过 4KB 时清理）
         if (self.rx_read_offset > 4096 and self.rx_read_offset >= self.rx_buf.items.len / 2) {
@@ -117,13 +221,39 @@ pub const Stream = struct {
         return to_read;
     }
 
-    /// 应用层写入流数据（等待传输层发包）
+    /// 判定是否需要通告更新 MAX_STREAM_DATA（当已消费超窗口 50% 时）
+    pub fn shouldSendMaxStreamData(self: *Stream) ?u64 {
+        if (self.rx_bytes_consumed + (self.rx_window_size / 2) >= self.last_advertised_rx_offset) {
+            const new_limit = self.rx_bytes_consumed + self.rx_window_size;
+            self.max_rx_data = new_limit;
+            self.last_advertised_rx_offset = new_limit;
+            return new_limit;
+        }
+        return null;
+    }
+
+    /// 对端通过 MAX_STREAM_DATA 更新了本端的发送配额
+    pub fn updateMaxTxData(self: *Stream, new_max: u64) void {
+        if (new_max > self.max_tx_data) {
+            self.max_tx_data = new_max;
+        }
+    }
+
+    /// 应用层写入流数据（受对端 max_tx_data 流控约束）
     pub fn write(self: *Stream, data: []const u8) !usize {
         if (self.state == .half_closed_local or self.state == .closed or self.state == .reset) {
             return error.StreamClosed;
         }
-        try self.tx_buf.appendSlice(self.allocator, data);
-        return data.len;
+
+        const allowed = if (self.max_tx_data > self.tx_bytes_written) self.max_tx_data - self.tx_bytes_written else 0;
+        if (allowed == 0) {
+            return error.StreamBlocked;
+        }
+
+        const to_write = @min(data.len, allowed);
+        try self.tx_buf.appendSlice(self.allocator, data[0..to_write]);
+        self.tx_bytes_written += to_write;
+        return to_write;
     }
 
     /// 获取待发出的流数据切片
@@ -158,6 +288,11 @@ pub const Stream = struct {
     /// 重置流
     pub fn reset(self: *Stream) void {
         self.state = .reset;
+        for (self.buffered_chunks.items) |chunk| {
+            self.allocator.free(chunk.data);
+        }
+        self.buffered_chunks.clearRetainingCapacity();
+        self.buffered_bytes = 0;
         self.rx_buf.clearRetainingCapacity();
         self.tx_buf.clearRetainingCapacity();
     }
@@ -203,4 +338,75 @@ test "Stream read write and FIN lifecycle" {
     try std.testing.expectEqual(StreamState.half_closed_remote, stream.state);
     stream.close();
     try std.testing.expectEqual(StreamState.closed, stream.state);
+}
+
+test "Stream out of order reassembly buffer" {
+    const allocator = std.testing.allocator;
+    const stream = try Stream.init(allocator, 4);
+    defer stream.deinit();
+
+    // 先到达 [6..12]（存在 0..6 的空洞）
+    try stream.ingestRxDataAtOffset(6, "world!", false);
+    try std.testing.expectEqual(@as(u64, 0), stream.rx_contiguous_offset);
+    try std.testing.expectEqual(@as(usize, 1), stream.buffered_chunks.items.len);
+
+    // 此时应用层 read 应读不出数据
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), stream.read(&buf));
+
+    // 后到达 [0..10] "hello "，填补空洞并自动拼接
+    try stream.ingestRxDataAtOffset(0, "hello ", false);
+    try std.testing.expectEqual(@as(u64, 12), stream.rx_contiguous_offset);
+    try std.testing.expectEqual(@as(usize, 0), stream.buffered_chunks.items.len);
+
+    const n = stream.read(&buf);
+    try std.testing.expectEqualStrings("hello world!", buf[0..n]);
+}
+
+test "Stream flow control MAX_STREAM_DATA triggering" {
+    const allocator = std.testing.allocator;
+    const stream = try Stream.init(allocator, 0);
+    defer stream.deinit();
+
+    stream.rx_window_size = 1000;
+    stream.max_rx_data = 1000;
+    stream.last_advertised_rx_offset = 1000;
+
+    // 接收 600 字节
+    const chunk = [_]u8{'A'} ** 600;
+    try stream.ingestRxDataAtOffset(0, &chunk, false);
+
+    // 尚未读取消费，不触发通告
+    try std.testing.expect(stream.shouldSendMaxStreamData() == null);
+
+    // 消费 550 字节（> 50% 窗口）
+    var buf: [600]u8 = undefined;
+    _ = stream.read(buf[0..550]);
+
+    // 触发更新 MAX_STREAM_DATA = 550 + 1000 = 1550
+    const new_limit = stream.shouldSendMaxStreamData();
+    try std.testing.expect(new_limit != null);
+    try std.testing.expectEqual(@as(u64, 1550), new_limit.?);
+    try std.testing.expectEqual(@as(u64, 1550), stream.max_rx_data);
+
+    // 再次检查已无更新
+    try std.testing.expect(stream.shouldSendMaxStreamData() == null);
+}
+
+test "Stream TX flow control and StreamBlocked" {
+    const allocator = std.testing.allocator;
+    const stream = try Stream.init(allocator, 0);
+    defer stream.deinit();
+
+    stream.max_tx_data = 10;
+    const written = try stream.write("1234567890");
+    try std.testing.expectEqual(@as(usize, 10), written);
+
+    // 超出限额，返回 StreamBlocked
+    try std.testing.expectError(error.StreamBlocked, stream.write("extra"));
+
+    // 对端更新窗口到 20
+    stream.updateMaxTxData(20);
+    const written2 = try stream.write("extra");
+    try std.testing.expectEqual(@as(usize, 5), written2);
 }

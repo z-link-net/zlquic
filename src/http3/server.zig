@@ -14,6 +14,29 @@ pub const FrameType = struct {
     pub const MAX_PUSH_ID: u64 = 0x0d;
 };
 
+/// RFC 9114 §6.2: 单向流类型定义
+pub const StreamType = struct {
+    pub const CONTROL: u64 = 0x00;
+    pub const PUSH: u64 = 0x01;
+    pub const QPACK_ENCODER: u64 = 0x02;
+    pub const QPACK_DECODER: u64 = 0x03;
+};
+
+/// RFC 9114 §7.2.4.1: HTTP/3 设置标识符
+pub const SettingId = struct {
+    pub const QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
+    pub const MAX_HEADER_LIST_SIZE: u64 = 0x06;
+    pub const QPACK_BLOCKED_STREAMS: u64 = 0x07;
+};
+
+pub const Setting = struct {
+    id: u64,
+    value: u64,
+};
+
+pub const DEFAULT_ALT_SVC: []const u8 = "h3=\":8443\"; ma=86400";
+pub const SETTINGS_MAX_HEADER_LIST_SIZE: u64 = 65536;
+
 pub const Request = struct {
     method: []const u8 = "GET",
     path: []const u8 = "/",
@@ -120,6 +143,56 @@ pub fn encodeFrame(
     try encodeVarInt(frame_type, out, allocator);
     try encodeVarInt(payload.len, out, allocator);
     try out.appendSlice(allocator, payload);
+}
+
+/// 编码 HTTP/3 SETTINGS 帧
+pub fn encodeSettingsFrame(
+    settings: []const Setting,
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    var payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer payload.deinit(allocator);
+
+    for (settings) |s| {
+        try encodeVarInt(s.id, &payload, allocator);
+        try encodeVarInt(s.value, &payload, allocator);
+    }
+
+    try encodeFrame(FrameType.SETTINGS, payload.items, out, allocator);
+}
+
+/// 解码 HTTP/3 SETTINGS 帧负载
+pub fn decodeSettingsFrame(
+    payload: []const u8,
+    out: *std.ArrayListUnmanaged(Setting),
+    allocator: std.mem.Allocator,
+) !void {
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const id_res = try decodeVarInt(payload[offset..]);
+        offset += id_res.len;
+        const val_res = try decodeVarInt(payload[offset..]);
+        offset += val_res.len;
+        try out.append(allocator, .{ .id = id_res.val, .value = val_res.val });
+    }
+}
+
+/// 编码控制流初始序列（Stream Type + SETTINGS 帧）
+pub fn encodeControlStreamInit(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    // 1. 写入 Stream Type = 0x00 (Control Stream)
+    try encodeVarInt(StreamType.CONTROL, out, allocator);
+
+    // 2. 写入 SETTINGS 帧（SETTINGS_MAX_HEADER_LIST_SIZE = 65536，QPACK 0 容积静态表）
+    const default_settings = [_]Setting{
+        .{ .id = SettingId.MAX_HEADER_LIST_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE },
+        .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = 0 },
+        .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = 0 },
+    };
+    try encodeSettingsFrame(&default_settings, out, allocator);
 }
 
 /// 将 HTTP/3 响应编码为完整的 Stream 字节序列（HEADERS 帧 + DATA 帧）
@@ -250,4 +323,30 @@ test "HTTP/3 Response encoding and Request parsing roundtrip" {
     }, &resp_buf, allocator);
 
     try std.testing.expect(resp_buf.items.len > 0);
+}
+
+test "HTTP/3 Control Stream and Settings Frame encode/decode" {
+    const allocator = std.testing.allocator;
+    var ctrl_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer ctrl_buf.deinit(allocator);
+
+    try encodeControlStreamInit(&ctrl_buf, allocator);
+    try std.testing.expect(ctrl_buf.items.len > 0);
+
+    // 验证 Stream Type
+    const stream_type_res = try decodeVarInt(ctrl_buf.items);
+    try std.testing.expectEqual(StreamType.CONTROL, stream_type_res.val);
+
+    // 验证 SETTINGS 帧
+    const frame = try decodeFrame(ctrl_buf.items[stream_type_res.len..]);
+    try std.testing.expectEqual(FrameType.SETTINGS, frame.frame_type);
+
+    var settings: std.ArrayListUnmanaged(Setting) = .{ .items = &.{}, .capacity = 0 };
+    defer settings.deinit(allocator);
+    try decodeSettingsFrame(frame.payload, &settings, allocator);
+    try std.testing.expectEqual(@as(usize, 3), settings.items.len);
+    try std.testing.expectEqual(SettingId.MAX_HEADER_LIST_SIZE, settings.items[0].id);
+    try std.testing.expectEqual(@as(u64, 65536), settings.items[0].value);
+    try std.testing.expectEqual(SettingId.QPACK_MAX_TABLE_CAPACITY, settings.items[1].id);
+    try std.testing.expectEqual(@as(u64, 0), settings.items[1].value);
 }

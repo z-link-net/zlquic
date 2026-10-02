@@ -101,10 +101,11 @@ pub const Ngtcp2Engine = struct {
     callbacks: c.ngtcp2_callbacks,
     config: @import("../../config.zig").QuicConfig,
 
-    // 加密提供者（由 zlcore 注入）
+    // 加密提供者（由 zlcore 注入或内部默认提供）
     crypto_provider: cp.CryptoProvider,
+    owned_crypto_provider: ?*cp.DefaultCryptoProvider = null,
 
-    pub fn init(
+    pub fn initWithCrypto(
         allocator: std.mem.Allocator,
         config: @import("../../config.zig").QuicConfig,
         crypto_provider: cp.CryptoProvider,
@@ -118,6 +119,7 @@ pub const Ngtcp2Engine = struct {
             .callbacks = undefined,
             .config = config,
             .crypto_provider = crypto_provider,
+            .owned_crypto_provider = null,
         };
 
         // 注册全局 CryptoProvider（供 ngtcp2 C 回调使用）
@@ -159,6 +161,18 @@ pub const Ngtcp2Engine = struct {
         return self;
     }
 
+    /// 默认构造器（使用内部 DefaultCryptoProvider，无须外部注入）
+    pub fn init(
+        allocator: std.mem.Allocator,
+        config: @import("../../config.zig").QuicConfig,
+    ) !*Ngtcp2Engine {
+        const def_prov = try cp.DefaultCryptoProvider.create(allocator);
+        errdefer def_prov.destroy();
+        const self = try initWithCrypto(allocator, config, def_prov.provider());
+        self.owned_crypto_provider = def_prov;
+        return self;
+    }
+
     pub fn quicEngine(self: *Ngtcp2Engine) trait.QuicEngine {
         return .{
             .ptr = self,
@@ -183,6 +197,10 @@ pub const Ngtcp2Engine = struct {
             self.allocator.destroy(ctx);
         }
         self.connections.deinit();
+        if (self.owned_crypto_provider) |dp| {
+            dp.destroy();
+            self.owned_crypto_provider = null;
+        }
         self.allocator.destroy(self);
     }
 
@@ -539,26 +557,56 @@ pub const Ngtcp2Engine = struct {
         while (iter.next()) |entry| {
             const ctx = entry.value_ptr.*;
             if (ctx.quic_conn) |qc| {
+                // 1. 控制流握手：建立 Uni 流作为 Control Stream，首帧写入 SETTINGS
+                if (!qc.control_stream_opened and (qc.state == .established or qc.state == .handshaking)) {
+                    var stream_id: i64 = 0;
+                    if (c.ngtcp2_conn_open_uni_stream(ctx.conn, &stream_id, null) == 0) {
+                        if (qc.initHttp3ControlStream(stream_id)) |ctrl_stream| {
+                            var ctrl_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                            defer ctrl_bytes.deinit(self.allocator);
+                            if (http3_server.encodeControlStreamInit(&ctrl_bytes, self.allocator)) {
+                                _ = ctrl_stream.write(ctrl_bytes.items) catch {};
+                            } else |_| {}
+                        } else |_| {}
+                    }
+                }
+
                 var stream_iter = qc.streams.iterator();
                 while (stream_iter.next()) |s_entry| {
                     const stream = s_entry.value_ptr.*;
+                    // 跳过控制流（单向控制流不用于请求-响应）
+                    if (qc.control_stream_id != null and stream.id == qc.control_stream_id.?) {
+                        continue;
+                    }
+
                     if (stream.user_data == null and stream.rx_buf.items.len > 0) {
                         var req = http3_server.parseRequest(stream.rx_buf.items, self.allocator) catch {
                             continue;
                         };
                         defer req.deinit(self.allocator);
 
+                        var resp_status: u16 = 200;
+                        var resp_body: []const u8 = "Hello Final";
+                        if (std.mem.eql(u8, req.path, "/api/status")) {
+                            resp_body = "UP-AND-OK";
+                        } else if (std.mem.eql(u8, req.path, "/") or req.path.len == 0) {
+                            resp_body = "Hello Final";
+                        } else {
+                            resp_status = 404;
+                            resp_body = "Not Found";
+                        }
+
                         const resp_headers = [_]http3_server.Header{
                             .{ .name = "content-type", .value = "text/plain" },
-                            .{ .name = "alt-svc", .value = "h3=\":8080\"; ma=86400; persist=1" },
+                            .{ .name = "alt-svc", .value = "h3=\":8443\"; ma=86400; persist=1" },
                         };
                         var resp_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
                         defer resp_bytes.deinit(self.allocator);
 
                         try http3_server.encodeResponse(.{
-                            .status = 200,
+                            .status = resp_status,
                             .headers = &resp_headers,
-                            .body = "Hello Final",
+                            .body = resp_body,
                         }, &resp_bytes, self.allocator);
 
                         _ = try stream.write(resp_bytes.items);
@@ -673,7 +721,6 @@ fn recvStreamDataCallback(
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     _ = conn;
-    _ = offset;
     _ = stream_user_data;
     if (user_data == null) return 0;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
@@ -681,9 +728,9 @@ fn recvStreamDataCallback(
         const stream = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         const fin = (flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
         if (data != null and datalen > 0) {
-            stream.ingestRxData(data[0..datalen], fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            stream.ingestRxDataAtOffset(offset, data[0..datalen], fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         } else if (fin) {
-            stream.ingestRxData("", true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            stream.ingestRxDataAtOffset(offset, "", true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         }
     }
     return 0;
@@ -751,7 +798,7 @@ fn nanoTimestamp() c.ngtcp2_tstamp {
     return 0;
 }
 
-/// updateKeyCallback: 处理密钥更新（Key Rotation）
+/// updateKeyCallback: 处理 1-RTT 密钥轮换（RFC 9001 §6）
 fn updateKeyCallback(
     conn: ?*c.ngtcp2_conn,
     rx_secret: [*c]u8,
@@ -766,16 +813,43 @@ fn updateKeyCallback(
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     _ = conn;
-    _ = rx_secret;
-    _ = tx_secret;
-    _ = rx_aead_ctx;
-    _ = rx_iv;
-    _ = tx_aead_ctx;
-    _ = tx_iv;
-    _ = current_rx_secret;
-    _ = current_tx_secret;
-    _ = secretlen;
     _ = user_data;
+    const provider = crypto.global_crypto orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    if (rx_secret == null or tx_secret == null or current_rx_secret == null or current_tx_secret == null) {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+
+    const cur_rx_sec = current_rx_secret[0..secretlen];
+    const cur_tx_sec = current_tx_secret[0..secretlen];
+    const new_rx_sec = rx_secret[0..secretlen];
+    const new_tx_sec = tx_secret[0..secretlen];
+
+    // RFC 9001 §6.1: Next Secrets = HKDF-Expand-Label(secret, "quic ku", "", secretlen)
+    cp.hkdfExpandLabel(provider, new_rx_sec, cur_rx_sec, "quic ku", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    cp.hkdfExpandLabel(provider, new_tx_sec, cur_tx_sec, "quic ku", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+
+    // 派生新的 Key 与 IV
+    var new_rx_key: [16]u8 = undefined;
+    var new_tx_key: [16]u8 = undefined;
+    cp.hkdfExpandLabel(provider, &new_rx_key, new_rx_sec, "quic key", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    cp.hkdfExpandLabel(provider, &new_tx_key, new_tx_sec, "quic key", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+
+    if (rx_iv != null) {
+        cp.hkdfExpandLabel(provider, rx_iv[0..cp.IV_LEN], new_rx_sec, "quic iv", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    if (tx_iv != null) {
+        cp.hkdfExpandLabel(provider, tx_iv[0..cp.IV_LEN], new_tx_sec, "quic iv", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+
+    if (rx_aead_ctx != null) {
+        const wrap = crypto.createAeadCtx(provider, &new_rx_key, false) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        rx_aead_ctx.* = wrap;
+    }
+    if (tx_aead_ctx != null) {
+        const wrap = crypto.createAeadCtx(provider, &new_tx_key, true) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        tx_aead_ctx.* = wrap;
+    }
+
     return 0;
 }
 

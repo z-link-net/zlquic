@@ -14,6 +14,7 @@ pub const engine = struct {
 
 pub const quic = struct {
     pub const connection = @import("quic/connection.zig");
+    pub const connection_table = @import("quic/connection_table.zig");
     pub const stream = @import("quic/stream.zig");
 };
 
@@ -33,6 +34,7 @@ test {
     _ = @import("engine/ngtcp2/engine.zig");
     _ = @import("quic/stream.zig");
     _ = @import("quic/connection.zig");
+    _ = @import("quic/connection_table.zig");
     _ = @import("http3/qpack.zig");
     _ = @import("http3/server.zig");
 }
