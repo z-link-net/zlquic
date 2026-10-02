@@ -1,5 +1,11 @@
 const std = @import("std");
 
+// 加密提供者接口（由 zlcore 实现，注入到 zlquic）
+pub const crypto_provider = @import("crypto_provider.zig");
+
+// 传输提供者接口（由 zlcore 实现，注入到 zlquic）
+pub const transport_provider = @import("transport_provider.zig");
+
 pub const engine = struct {
     pub const trait = @import("engine/trait.zig");
     pub const ngtcp2 = @import("engine/ngtcp2/engine.zig");
@@ -30,4 +36,3 @@ test {
     _ = @import("http3/qpack.zig");
     _ = @import("http3/server.zig");
 }
-

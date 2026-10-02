@@ -1,5 +1,15 @@
+// engine/trait.zig
+// QUIC 引擎抽象接口（VTable 模式）
+//
+// zlquic 自包含的类型定义，不依赖 zlcore。
+// zlcore 引用 zlquic 时，通过此接口驱动 QUIC 引擎。
+
 const std = @import("std");
-const zlcore = @import("zlcore");
+const crypto_provider = @import("../crypto_provider.zig");
+const transport_provider = @import("../transport_provider.zig");
+
+pub const CryptoProvider = crypto_provider.CryptoProvider;
+pub const TransportProvider = transport_provider.TransportProvider;
 
 pub const ConnectionId = struct {
     data: [20]u8,
@@ -31,20 +41,40 @@ pub const ConnectionId = struct {
     }
 };
 
+pub const RemoteAddr = struct {
+    ip: u32,
+    port: u16,
+};
+
+pub const Stats = struct {
+    bytes_sent: u64,
+    bytes_recv: u64,
+    packets_sent: u64,
+    packets_recv: u64,
+    retransmissions: u64,
+    min_rtt: u64,
+    smoothed_rtt: u64,
+};
+
+/// QUIC 引擎抽象 — 由 zlcore 通过此接口驱动 QUIC 协议处理
+///
+/// 引擎初始化时需要注入两个 provider：
+///   - `crypto` : 加密提供者（由 zlcore 实现，提供 AEAD/HKDF/HP 等能力）
+///   - `transport` : UDP 传输提供者（由 zlcore 实现，提供底层收发能力）
 pub const QuicEngine = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
         deinit: *const fn (*anyopaque) void,
-        
+
         // 连接管理
         createConnection: *const fn (*anyopaque, ConnectionId) anyerror!void,
         closeConnection: *const fn (*anyopaque, ConnectionId) void,
-        
+
         // 数据处理
         onUdpPacket: *const fn (*anyopaque, []const u8, RemoteAddr) anyerror!void,
-        
+
         // 状态查询
         getConnectionStats: *const fn (*anyopaque, ConnectionId) ?Stats,
     };
@@ -68,19 +98,4 @@ pub const QuicEngine = struct {
     pub fn getConnectionStats(self: QuicEngine, conn_id: ConnectionId) ?Stats {
         return self.vtable.getConnectionStats(self.ptr, conn_id);
     }
-};
-
-pub const RemoteAddr = struct {
-    ip: u32,
-    port: u16,
-};
-
-pub const Stats = struct {
-    bytes_sent: u64,
-    bytes_recv: u64,
-    packets_sent: u64,
-    packets_recv: u64,
-    retransmissions: u64,
-    min_rtt: u64,
-    smoothed_rtt: u64,
 };

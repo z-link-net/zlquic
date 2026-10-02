@@ -4,9 +4,9 @@
     .fingerprint = 0xa684980643c51ebf,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .zlcore = .{
-            .path = "../zlcore",
-        },
+        // zlquic 不依赖 zlcore（依赖方向已反转：zlcore 引用 zlquic）
+        // 加密通过 CryptoProvider 接口由 zlcore 注入
+        // 传输通过 TransportProvider 接口由 zlcore 注入
     },
     .paths = .{
         "build.zig",
