@@ -37,6 +37,18 @@ pub const UdpTransport = struct {
         const fd: i32 = @intCast(rc);
         errdefer _ = std.os.linux.close(fd);
 
+        // Multi-worker HTTP/3: every worker calls init() on the same UDP port.
+        // SO_REUSEPORT must be set on ALL sockets before any bind, otherwise
+        // the second worker fails with EADDRINUSE (12.5 startup blocker).
+        const one: c_int = 1;
+        _ = std.os.linux.setsockopt(
+            fd,
+            std.os.linux.SOL.SOCKET,
+            std.os.linux.SO.REUSEPORT,
+            std.mem.asBytes(&one),
+            @sizeOf(c_int),
+        );
+
         var sa = std.posix.sockaddr.in{
             .family = std.posix.AF.INET,
             .port = std.mem.nativeToBig(u16, port),
