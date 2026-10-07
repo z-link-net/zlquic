@@ -1,2 +1,9 @@
 .zig-*
 zig-*
+.vscode/
+.claude/
+.kilo*
+*.o
+*.a
+*.so
+.DS_Store
