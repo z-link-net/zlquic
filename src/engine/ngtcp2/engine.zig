@@ -965,7 +965,6 @@ fn streamCloseCallback(
     user_data: ?*anyopaque,
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn;
     _ = flags;
     _ = app_error_code;
     _ = stream_user_data;
@@ -974,6 +973,13 @@ fn streamCloseCallback(
     if (ctx.quic_conn) |qc| {
         if (qc.getStream(stream_id)) |s| {
             s.state = .closed;
+        }
+    }
+    if (conn) |c_conn| {
+        if ((stream_id & 0x03) == 0) {
+            c.ngtcp2_conn_extend_max_streams_bidi(c_conn, 1);
+        } else if ((stream_id & 0x03) == 0x02) {
+            c.ngtcp2_conn_extend_max_streams_uni(c_conn, 1);
         }
     }
     return 0;
