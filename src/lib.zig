@@ -6,6 +6,9 @@ pub const crypto_provider = @import("crypto_provider.zig");
 // 传输提供者接口（由 zlcore 实现，注入到 zlquic）
 pub const transport_provider = @import("transport_provider.zig");
 
+// TLS 握手提供者接口（由 zlcore 实现，注入到 zlquic）
+pub const tls_provider = @import("tls_provider.zig");
+
 pub const engine = struct {
     pub const trait = @import("engine/trait.zig");
     pub const ngtcp2 = @import("engine/ngtcp2/engine.zig");
@@ -22,6 +25,7 @@ pub const http3 = struct {
     pub const server = @import("http3/server.zig");
     pub const client = @import("http3/client.zig");
     pub const qpack = @import("http3/qpack.zig");
+    pub const huffman = @import("http3/huffman.zig");
 };
 
 pub const transport = @import("transport.zig");
@@ -37,4 +41,6 @@ test {
     _ = @import("quic/connection_table.zig");
     _ = @import("http3/qpack.zig");
     _ = @import("http3/server.zig");
+    _ = @import("http3/huffman.zig");
+    _ = @import("tls_provider.zig");
 }

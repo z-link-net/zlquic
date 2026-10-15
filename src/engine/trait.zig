@@ -12,18 +12,20 @@ pub const CryptoProvider = crypto_provider.CryptoProvider;
 pub const TransportProvider = transport_provider.TransportProvider;
 
 pub const ConnectionId = struct {
-    data: [20]u8,
-    len: u8,
+    data: [20]u8 = [_]u8{0} ** 20,
+    len: u8 = 0,
 
     pub fn init(bytes: []const u8) ConnectionId {
-        var cid: ConnectionId = .{ .data = undefined, .len = @min(bytes.len, 20) };
-        @memset(&cid.data, 0);
+        var cid: ConnectionId = .{};
+        cid.len = @intCast(@min(bytes.len, 20));
         @memcpy(cid.data[0..cid.len], bytes[0..cid.len]);
         return cid;
     }
 
     pub fn hash(self: ConnectionId) u64 {
-        return std.mem.hash(u8, self.data[0..self.len]);
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(self.data[0..self.len]);
+        return hasher.final();
     }
 
     pub fn eql(l: ConnectionId, r: ConnectionId) bool {
@@ -32,12 +34,23 @@ pub const ConnectionId = struct {
 
     pub fn copy(self: *ConnectionId, bytes: []const u8) void {
         @memset(&self.data, 0);
-        self.len = @min(bytes.len, 20);
+        self.len = @intCast(@min(bytes.len, 20));
         @memcpy(self.data[0..self.len], bytes[0..self.len]);
     }
 
     pub fn slice(self: ConnectionId) []const u8 {
         return self.data[0..self.len];
+    }
+};
+
+pub const ConnectionIdContext = struct {
+    pub fn hash(self: @This(), s: ConnectionId) u64 {
+        _ = self;
+        return s.hash();
+    }
+    pub fn eql(self: @This(), a: ConnectionId, b: ConnectionId) bool {
+        _ = self;
+        return a.eql(b);
     }
 };
 

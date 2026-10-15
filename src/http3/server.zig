@@ -43,9 +43,14 @@ pub const Request = struct {
     scheme: []const u8 = "https",
     authority: []const u8 = "",
     headers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
+    allocated_strings: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
     body: []const u8 = &.{},
 
     pub fn deinit(self: *Request, allocator: std.mem.Allocator) void {
+        for (self.allocated_strings.items) |s| {
+            allocator.free(s);
+        }
+        self.allocated_strings.deinit(allocator);
         self.headers.deinit(allocator);
     }
 };
@@ -240,7 +245,7 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
 
         switch (frame.frame_type) {
             FrameType.HEADERS => {
-                try qpack.decodeHeaders(frame.payload, &req.headers, allocator);
+                try qpack.decodeHeaders(frame.payload, &req.headers, &req.allocated_strings, allocator);
                 for (req.headers.items) |h| {
                     if (std.mem.eql(u8, h.name, ":method")) req.method = h.value;
                     if (std.mem.eql(u8, h.name, ":path")) req.path = h.value;

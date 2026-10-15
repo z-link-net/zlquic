@@ -26,6 +26,11 @@ pub fn build(b: *std.Build) void {
     if (std.mem.eql(u8, engine_type, "hybrid")) {
         lib_mod.link_libc = true;
         lib_mod.linkSystemLibrary("ngtcp2", .{});
+        lib_mod.addIncludePath(b.path("src/engine/ngtcp2"));
+        lib_mod.addCSourceFile(.{
+            .file = b.path("src/engine/ngtcp2/log_helper.c"),
+            .flags = &.{},
+        });
     } else if (std.mem.eql(u8, engine_type, "native")) {
         // native implementation
     } else {

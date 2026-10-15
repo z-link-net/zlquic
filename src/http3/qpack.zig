@@ -7,6 +7,7 @@
 //   - 纯字面键值编码（Literal Field Line without Name Reference）
 //   - 零动态表依赖的确定性快速编解码
 const std = @import("std");
+const huffman = @import("huffman.zig");
 
 pub const Header = struct {
     name: []const u8,
@@ -18,7 +19,7 @@ pub const StaticEntry = struct {
     value: []const u8,
 };
 
-/// RFC 9204 附录 A 静态表定义（部分高频静态条目）
+/// RFC 9204 附录 A 完整静态表定义（0..98）
 pub const STATIC_TABLE = [_]StaticEntry{
     .{ .name = ":authority", .value = "" }, // 0
     .{ .name = ":path", .value = "/" }, // 1
@@ -53,12 +54,72 @@ pub const STATIC_TABLE = [_]StaticEntry{
     .{ .name = "accept", .value = "application/dns-message" }, // 30
     .{ .name = "accept-encoding", .value = "gzip, deflate, br" }, // 31
     .{ .name = "accept-ranges", .value = "bytes" }, // 32
-    .{ .name = "access-control-allow-headers", .value = "cache-control, content-type" }, // 33
+    .{ .name = "access-control-allow-headers", .value = "cache-control" }, // 33
     .{ .name = "access-control-allow-headers", .value = "content-type" }, // 34
     .{ .name = "access-control-allow-origin", .value = "*" }, // 35
-    .{ .name = "content-type", .value = "application/octet-stream" }, // 36
-    .{ .name = "content-type", .value = "text/plain" }, // 37
-    .{ .name = "content-type", .value = "text/html; charset=utf-8" }, // 38
+    .{ .name = "cache-control", .value = "max-age=0" }, // 36
+    .{ .name = "cache-control", .value = "max-age=2592000" }, // 37
+    .{ .name = "cache-control", .value = "max-age=604800" }, // 38
+    .{ .name = "cache-control", .value = "no-cache" }, // 39
+    .{ .name = "cache-control", .value = "no-store" }, // 40
+    .{ .name = "cache-control", .value = "public, max-age=31536000" }, // 41
+    .{ .name = "content-encoding", .value = "br" }, // 42
+    .{ .name = "content-encoding", .value = "gzip" }, // 43
+    .{ .name = "content-type", .value = "application/dns-message" }, // 44
+    .{ .name = "content-type", .value = "application/javascript" }, // 45
+    .{ .name = "content-type", .value = "application/json" }, // 46
+    .{ .name = "content-type", .value = "application/x-www-form-urlencoded" }, // 47
+    .{ .name = "content-type", .value = "image/gif" }, // 48
+    .{ .name = "content-type", .value = "image/jpeg" }, // 49
+    .{ .name = "content-type", .value = "image/png" }, // 50
+    .{ .name = "content-type", .value = "text/css" }, // 51
+    .{ .name = "content-type", .value = "text/html; charset=utf-8" }, // 52
+    .{ .name = "content-type", .value = "text/plain" }, // 53
+    .{ .name = "content-type", .value = "text/plain;charset=utf-8" }, // 54
+    .{ .name = "range", .value = "bytes=0-" }, // 55
+    .{ .name = "strict-transport-security", .value = "max-age=31536000" }, // 56
+    .{ .name = "strict-transport-security", .value = "max-age=31536000; includesubdomains" }, // 57
+    .{ .name = "strict-transport-security", .value = "max-age=31536000; includesubdomains; preload" }, // 58
+    .{ .name = "vary", .value = "accept-encoding" }, // 59
+    .{ .name = "vary", .value = "origin" }, // 60
+    .{ .name = "x-content-type-options", .value = "nosniff" }, // 61
+    .{ .name = "x-xss-protection", .value = "1; mode=block" }, // 62
+    .{ .name = ":status", .value = "100" }, // 63
+    .{ .name = ":status", .value = "204" }, // 64
+    .{ .name = ":status", .value = "206" }, // 65
+    .{ .name = ":status", .value = "302" }, // 66
+    .{ .name = ":status", .value = "400" }, // 67
+    .{ .name = ":status", .value = "403" }, // 68
+    .{ .name = ":status", .value = "421" }, // 69
+    .{ .name = ":status", .value = "425" }, // 70
+    .{ .name = ":status", .value = "500" }, // 71
+    .{ .name = "accept-language", .value = "" }, // 72
+    .{ .name = "access-control-allow-credentials", .value = "FALSE" }, // 73
+    .{ .name = "access-control-allow-credentials", .value = "TRUE" }, // 74
+    .{ .name = "access-control-allow-headers", .value = "*" }, // 75
+    .{ .name = "access-control-allow-methods", .value = "get" }, // 76
+    .{ .name = "access-control-allow-methods", .value = "get, post, options" }, // 77
+    .{ .name = "access-control-allow-methods", .value = "options" }, // 78
+    .{ .name = "access-control-expose-headers", .value = "content-length" }, // 79
+    .{ .name = "access-control-request-headers", .value = "content-type" }, // 80
+    .{ .name = "access-control-request-method", .value = "get" }, // 81
+    .{ .name = "access-control-request-method", .value = "post" }, // 82
+    .{ .name = "alt-svc", .value = "clear" }, // 83
+    .{ .name = "authorization", .value = "" }, // 84
+    .{ .name = "content-security-policy", .value = "script-src 'none'; object-src 'none'; base-uri 'none'" }, // 85
+    .{ .name = "early-data", .value = "1" }, // 86
+    .{ .name = "expect-ct", .value = "" }, // 87
+    .{ .name = "forwarded", .value = "" }, // 88
+    .{ .name = "if-range", .value = "" }, // 89
+    .{ .name = "origin", .value = "" }, // 90
+    .{ .name = "purpose", .value = "prefetch" }, // 91
+    .{ .name = "server", .value = "" }, // 92
+    .{ .name = "timing-allow-origin", .value = "*" }, // 93
+    .{ .name = "upgrade-insecure-requests", .value = "1" }, // 94
+    .{ .name = "user-agent", .value = "" }, // 95
+    .{ .name = "x-forwarded-for", .value = "" }, // 96
+    .{ .name = "x-frame-options", .value = "deny" }, // 97
+    .{ .name = "x-frame-options", .value = "sameorigin" }, // 98
 };
 
 /// 查询静态表：精确匹配 name 和 value 返回 exact_idx，或者仅匹配 name 返回 name_idx
@@ -117,7 +178,12 @@ pub fn encodeHeaders(headers: []const Header, out: *std.ArrayListUnmanaged(u8), 
 }
 
 /// 解码一组 HTTP/3 头部
-pub fn decodeHeaders(data: []const u8, out_headers: *std.ArrayListUnmanaged(Header), allocator: std.mem.Allocator) !void {
+pub fn decodeHeaders(
+    data: []const u8,
+    out_headers: *std.ArrayListUnmanaged(Header),
+    allocated_strings: ?*std.ArrayListUnmanaged([]const u8),
+    allocator: std.mem.Allocator,
+) !void {
     if (data.len < 2) return error.IncompleteHeaderBlock;
 
     // 跳过前缀：2 字节（RIC 和 Delta Base）
@@ -144,7 +210,7 @@ pub fn decodeHeaders(data: []const u8, out_headers: *std.ArrayListUnmanaged(Head
                 offset += var_res.len;
             }
             if (idx >= STATIC_TABLE.len) return error.InvalidStaticIndex;
-            const str_res = try decodeString(data[offset..]);
+            const str_res = try decodeString(data[offset..], allocated_strings, allocator);
             offset += str_res.read_len;
 
             try out_headers.append(allocator, .{
@@ -154,9 +220,9 @@ pub fn decodeHeaders(data: []const u8, out_headers: *std.ArrayListUnmanaged(Head
         } else if ((b & 0xe0) == 0x20) {
             // 3. Literal Field Line without Name Reference (001xxxxx)
             offset += 1;
-            const name_res = try decodeString(data[offset..]);
+            const name_res = try decodeString(data[offset..], allocated_strings, allocator);
             offset += name_res.read_len;
-            const val_res = try decodeString(data[offset..]);
+            const val_res = try decodeString(data[offset..], allocated_strings, allocator);
             offset += val_res.read_len;
 
             try out_headers.append(allocator, .{
@@ -186,11 +252,16 @@ const DecodeStringResult = struct {
     read_len: usize,
 };
 
-fn decodeString(data: []const u8) !DecodeStringResult {
+fn decodeString(
+    data: []const u8,
+    allocated_strings: ?*std.ArrayListUnmanaged([]const u8),
+    allocator: std.mem.Allocator,
+) !DecodeStringResult {
     if (data.len == 0) return error.UnexpectedEof;
     var offset: usize = 0;
     const b = data[offset];
     offset += 1;
+    const is_huffman = (b & 0x80) != 0;
     var len: usize = b & 0x7f;
     if (len == 0x7f) {
         const var_res = try decodeVarInt(data[offset..]);
@@ -198,9 +269,18 @@ fn decodeString(data: []const u8) !DecodeStringResult {
         offset += var_res.len;
     }
     if (data.len < offset + len) return error.UnexpectedEof;
-    const str = data[offset .. offset + len];
+    const raw_bytes = data[offset .. offset + len];
     offset += len;
-    return .{ .str = str, .read_len = offset };
+
+    if (is_huffman) {
+        const decoded_str = try huffman.decodeHuffmanAlloc(raw_bytes, allocator);
+        if (allocated_strings) |list| {
+            try list.append(allocator, decoded_str);
+        }
+        return .{ .str = decoded_str, .read_len = offset };
+    } else {
+        return .{ .str = raw_bytes, .read_len = offset };
+    }
 }
 
 fn encodeVarInt(val: usize, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
@@ -259,7 +339,7 @@ test "QPACK encode and decode roundtrip" {
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
 
-    try decodeHeaders(buf.items, &decoded, allocator);
+    try decodeHeaders(buf.items, &decoded, null, allocator);
     try std.testing.expectEqual(headers.len, decoded.items.len);
 
     for (headers, 0..) |expected, i| {
