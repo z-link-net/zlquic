@@ -381,7 +381,6 @@ pub const Ngtcp2Engine = struct {
     }
 
     pub fn closeConnection(self: *Ngtcp2Engine, conn_id: trait.ConnectionId) void {
-        std.log.err("[CLOSE_CONNECTION] cid={any} conn_count_before={}", .{ conn_id, self.connections.count() });
         if (self.connections.fetchRemove(conn_id)) |entry| {
             const ctx = entry.value;
             ctx.ch_buf.deinit(self.allocator);
@@ -433,7 +432,6 @@ pub const Ngtcp2Engine = struct {
             client_scid = trait.ConnectionId.init(dest_cid.scid[0..scid_len]);
         }
 
-        std.log.err("[ON_UDP_PACKET] len={} dcid={any} is_initial={} conn_found={}", .{ data.len, conn_id, is_initial, self.connections.get(conn_id) != null });
         const ctx = self.connections.get(conn_id) orelse blk: {
             if (!is_initial) {
                 return;
@@ -458,10 +456,15 @@ pub const Ngtcp2Engine = struct {
 
         // Call ngtcp2 to ingest the packet
         const ts: c.ngtcp2_tstamp = nanoTimestamp();
-        std.log.debug("[QUIC_TRACE] calling ngtcp2_conn_read_pkt len={}", .{data.len});
         const read_rv = c.ngtcp2_conn_read_pkt(ctx.conn, &path, null, data.ptr, data.len, ts);
-        std.log.err("[QUIC_TRACE] ngtcp2_conn_read_pkt returned rv={} (err: {s})", .{ read_rv, c.ngtcp2_strerror(@intCast(read_rv)) });
         if (read_rv < 0) {
+            if (read_rv == c.NGTCP2_ERR_DRAINING or read_rv == c.NGTCP2_ERR_CLOSING or read_rv == c.NGTCP2_ERR_DISCARD_PKT) {
+                return;
+            }
+            if (read_rv == c.NGTCP2_ERR_DROP_CONN) {
+                self.closeConnection(conn_id);
+                return;
+            }
             self.closeConnection(conn_id);
             return error.ProtocolViolation;
         }
@@ -524,24 +527,6 @@ pub const Ngtcp2Engine = struct {
         }
 
         // 2. 发送握手、ACK 或控制报文（ngtcp2_conn_write_pkt_versioned）
-        const cur_path = c.ngtcp2_conn_get_path(ctx.conn);
-        const path_eq = if (cur_path != null) c.ngtcp2_path_eq(cur_path, &path) else -1;
-        std.log.err("[QUIC_PATH_CHECK] path_eq={} cur_path_null={}", .{ path_eq, cur_path == null });
-        if (cur_path) |pth| {
-            const cur_loc: *const c.struct_sockaddr_in = @ptrCast(@alignCast(pth.*.local.addr));
-            const cur_rem: *const c.struct_sockaddr_in = @ptrCast(@alignCast(pth.*.remote.addr));
-            std.log.err("[QUIC_PATH_CHECK] cur: loc_ip=0x{x}:{} rem_ip=0x{x}:{}", .{
-                cur_loc.sin_addr.s_addr, std.mem.bigToNative(u16, cur_loc.sin_port),
-                cur_rem.sin_addr.s_addr, std.mem.bigToNative(u16, cur_rem.sin_port),
-            });
-            std.log.err("[QUIC_PATH_CHECK] new: loc_ip=0x{x}:{} rem_ip=0x{x}:{}", .{
-                ctx.local_sa.sin_addr.s_addr, std.mem.bigToNative(u16, ctx.local_sa.sin_port),
-                ctx.remote_sa.sin_addr.s_addr, std.mem.bigToNative(u16, ctx.remote_sa.sin_port),
-            });
-        }
-        var cstat: c.ngtcp2_conn_stat = undefined;
-        c.ngtcp2_conn_get_conn_stat_versioned(ctx.conn, c.NGTCP2_CONN_STAT_VERSION, &cstat);
-        std.log.err("[QUIC_CSTAT] cwnd={} bytes_in_flight={}", .{ cstat.cwnd, cstat.bytes_in_flight });
 
         std.log.debug("[QUIC_TRACE] calling ngtcp2_conn_write_pkt_versioned", .{});
         const nwrite = c.ngtcp2_conn_write_pkt_versioned(
@@ -585,7 +570,6 @@ pub const Ngtcp2Engine = struct {
         if (expiry != std.math.maxInt(u64) and ts >= expiry) {
             const rv = c.ngtcp2_conn_handle_expiry(ctx.conn, ts);
             if (rv < 0) {
-                std.log.err("[HANDLE_EXPIRY_ERR] cid={any} rv={} ({s}) ts={} expiry={}", .{ ctx.cid, rv, c.ngtcp2_strerror(rv), ts, expiry });
                 if (rv == c.NGTCP2_ERR_IDLE_CLOSE) {
                     if (ctx.quic_conn) |qc| qc.state = .closed;
                     return error.IdleTimeout;
@@ -594,6 +578,7 @@ pub const Ngtcp2Engine = struct {
                     if (ctx.quic_conn) |qc| qc.state = .closed;
                     return error.HandshakeTimeout;
                 }
+                std.log.debug("[HANDLE_EXPIRY_ERR] cid={any} rv={} ({s}) ts={} expiry={}", .{ ctx.cid, rv, c.ngtcp2_strerror(rv), ts, expiry });
                 return error.ExpiryHandlingFailed;
             }
             return false;
@@ -903,7 +888,7 @@ fn recvCryptoDataCallback(
                 flight.handshake_flight.ptr,
                 flight.handshake_flight.len,
             );
-            std.log.err("[H3_HANDSHAKE] install keys rv1={} rv2={}, submit handshake flight len={} rv={}", .{ rv1, rv2, flight.handshake_flight.len, rv });
+            std.log.debug("[H3_HANDSHAKE] install keys rv1={} rv2={}, submit handshake flight len={} rv={}", .{ rv1, rv2, flight.handshake_flight.len, rv });
             if (rv != 0) return rv;
         }
         return 0;
@@ -1002,7 +987,6 @@ fn recvStreamDataCallback(
     if (ctx.quic_conn) |qc| {
         const stream = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         const fin = (flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
-        std.log.err("[RECV_STREAM_DATA] stream_id={} offset={} datalen={} fin={}", .{ stream_id, offset, datalen, fin });
         if (data != null and datalen > 0) {
             stream.ingestRxDataAtOffset(offset, data[0..datalen], fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         } else if (fin) {
