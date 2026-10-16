@@ -307,7 +307,7 @@ pub const Ngtcp2Engine = struct {
         c.ngtcp2_transport_params_default_versioned(c.NGTCP2_TRANSPORT_PARAMS_VERSION, &params);
         settings.log_printf = c.zlquic_ngtcp2_log_printf;
         settings.initial_ts = nanoTimestamp();
-        settings.handshake_timeout = 30 * std.time.ns_per_s;
+        settings.handshake_timeout = 5 * std.time.ns_per_s;
 
         params.initial_max_streams_bidi = self.config.max_streams_bidi;
         params.initial_max_streams_uni = self.config.max_streams_uni;
@@ -409,9 +409,7 @@ pub const Ngtcp2Engine = struct {
         self.closeConnection(conn_id);
     }
 
-    fn onUdpPacket(ptr: *anyopaque, data: []const u8, addr: trait.RemoteAddr) anyerror!void {
-        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
-
+    pub fn ingestPacket(self: *Ngtcp2Engine, data: []const u8, addr: trait.RemoteAddr) anyerror!?*ConnectionContext {
         // Parse long/short header to extract CID
         var dest_cid: c.ngtcp2_version_cid = undefined;
         const rv = c.ngtcp2_pkt_decode_version_cid(&dest_cid, data.ptr, data.len, 8);
@@ -434,7 +432,7 @@ pub const Ngtcp2Engine = struct {
 
         const ctx = self.connections.get(conn_id) orelse blk: {
             if (!is_initial) {
-                return;
+                return null;
             }
             if (self.connections.count() >= self.config.max_connections) {
                 return error.ConnectionTableFull;
@@ -459,15 +457,29 @@ pub const Ngtcp2Engine = struct {
         const read_rv = c.ngtcp2_conn_read_pkt(ctx.conn, &path, null, data.ptr, data.len, ts);
         if (read_rv < 0) {
             if (read_rv == c.NGTCP2_ERR_DRAINING or read_rv == c.NGTCP2_ERR_CLOSING or read_rv == c.NGTCP2_ERR_DISCARD_PKT) {
-                return;
+                return null;
             }
             if (read_rv == c.NGTCP2_ERR_DROP_CONN) {
                 self.closeConnection(conn_id);
-                return;
+                return null;
             }
             self.closeConnection(conn_id);
             return error.ProtocolViolation;
         }
+
+        return ctx;
+    }
+
+    fn onUdpPacket(ptr: *anyopaque, data: []const u8, addr: trait.RemoteAddr) anyerror!void {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        _ = try self.ingestPacket(data, addr);
+    }
+
+    /// O(1) 报文就地吸收与响应写出：只驱动命中此报文的具体连接，杜绝全表 O(N) 遍历
+    pub fn onPacketIngest(self: *Ngtcp2Engine, data: []const u8, addr: trait.RemoteAddr, sender: anytype) !void {
+        const ctx = (try self.ingestPacket(data, addr)) orelse return;
+        _ = self.processConnectionHttp3Streams(ctx) catch {};
+        _ = self.driveConnectionTx(ctx, sender) catch {};
     }
 
     /// 为指定连接写出一个完整的待发送 UDP 数据包
@@ -590,8 +602,8 @@ pub const Ngtcp2Engine = struct {
     pub fn checkAndHandleAllExpiries(self: *Ngtcp2Engine, now_ts: ?c.ngtcp2_tstamp) usize {
         const ts = now_ts orelse nanoTimestamp();
         var expired_count: usize = 0;
-        var to_remove_buf: [128]trait.ConnectionId = undefined;
-        var to_remove_len: usize = 0;
+        var to_remove = std.ArrayListUnmanaged(trait.ConnectionId){ .items = &.{}, .capacity = 0 };
+        defer to_remove.deinit(self.allocator);
 
         var iter = self.connections.iterator();
         while (iter.next()) |entry| {
@@ -602,10 +614,7 @@ pub const Ngtcp2Engine = struct {
             }
 
             if (is_closed) {
-                if (to_remove_len < to_remove_buf.len) {
-                    to_remove_buf[to_remove_len] = ctx.cid;
-                    to_remove_len += 1;
-                }
+                to_remove.append(self.allocator, ctx.cid) catch {};
                 expired_count += 1;
                 continue;
             }
@@ -613,15 +622,12 @@ pub const Ngtcp2Engine = struct {
             _ = self.handleExpiry(ctx, ts) catch |err| switch (err) {
                 error.IdleTimeout, error.HandshakeTimeout, error.ExpiryHandlingFailed => {
                     expired_count += 1;
-                    if (to_remove_len < to_remove_buf.len) {
-                        to_remove_buf[to_remove_len] = ctx.cid;
-                        to_remove_len += 1;
-                    }
+                    to_remove.append(self.allocator, ctx.cid) catch {};
                 },
             };
         }
 
-        for (to_remove_buf[0..to_remove_len]) |cid| {
+        for (to_remove.items) |cid| {
             self.closeConnection(cid);
         }
 
@@ -655,97 +661,103 @@ pub const Ngtcp2Engine = struct {
         return total;
     }
 
+    /// 处理单个 QUIC 连接中的活跃 HTTP/3 流
+    pub fn processConnectionHttp3Streams(self: *Ngtcp2Engine, ctx: *ConnectionContext) !usize {
+        var handled_count: usize = 0;
+        if (ctx.quic_conn) |qc| {
+            // 1. 控制流握手：建立 Uni 流作为 Control Stream，首帧写入 SETTINGS
+            if (!qc.control_stream_opened and (qc.state == .established or qc.state == .handshaking)) {
+                var stream_id: i64 = 0;
+                if (c.ngtcp2_conn_open_uni_stream(ctx.conn, &stream_id, null) == 0) {
+                    if (qc.initHttp3ControlStream(stream_id)) |ctrl_stream| {
+                        var ctrl_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                        defer ctrl_bytes.deinit(self.allocator);
+                        if (http3_server.encodeControlStreamInit(&ctrl_bytes, self.allocator)) {
+                            _ = ctrl_stream.write(ctrl_bytes.items) catch {};
+                        } else |_| {}
+                    } else |_| {}
+                }
+            }
+
+            var stream_iter = qc.streams.iterator();
+            while (stream_iter.next()) |s_entry| {
+                const stream = s_entry.value_ptr.*;
+                // RFC 9000 §2.1 & RFC 9114 §4.1:
+                // HTTP/3 请求流必须是客户端发起的双向流 (stream.id & 0x03 == 0)
+                // 单向流 (stream.id & 0x02 != 0) 为 Control/QPACK 流，不作为请求解析
+                if ((stream.id & 0x03) != 0) {
+                    continue;
+                }
+                if (qc.control_stream_id != null and stream.id == qc.control_stream_id.?) {
+                    continue;
+                }
+
+                if (stream.user_data == null and stream.rx_buf.items.len > 0) {
+                    var req = http3_server.parseRequest(stream.rx_buf.items, self.allocator) catch |err| {
+                        std.log.debug("[PROCESS_H3_PARSE_ERR] stream_id={} err={}", .{ stream.id, err });
+                        continue;
+                    };
+                    defer req.deinit(self.allocator);
+
+                    var resp_status: u16 = 200;
+                    var resp_body: []const u8 = "Hello Final";
+                    var custom_headers: []const http3_server.Header = &.{};
+
+                    if (self.http3_dispatcher) |disp| {
+                        var custom_resp = http3_server.Response{};
+                        if (disp.dispatch_fn(disp.ctx, &req, &custom_resp, self.allocator)) {
+                            resp_status = custom_resp.status;
+                            resp_body = custom_resp.body;
+                            custom_headers = custom_resp.headers;
+                        } else |err| {
+                            std.log.err("[PROCESS_H3_DISPATCH_ERR] stream_id={} err={}", .{ stream.id, err });
+                            resp_status = 500;
+                            resp_body = "Internal Server Error";
+                        }
+                    } else {
+                        if (std.mem.eql(u8, req.path, "/api/status")) {
+                            resp_body = "UP-AND-OK";
+                        } else if (std.mem.eql(u8, req.path, "/") or req.path.len == 0) {
+                            resp_body = "Hello Final";
+                        } else {
+                            resp_status = 404;
+                            resp_body = "Not Found";
+                        }
+                    }
+
+                    var resp_headers_buf: [4]http3_server.Header = undefined;
+                    var resp_headers_slice: []const http3_server.Header = custom_headers;
+                    if (resp_headers_slice.len == 0) {
+                        resp_headers_buf[0] = .{ .name = "content-type", .value = "text/plain" };
+                        resp_headers_buf[1] = .{ .name = "alt-svc", .value = "h3=\":8443\"; ma=86400; persist=1" };
+                        resp_headers_slice = resp_headers_buf[0..2];
+                    }
+
+                    var resp_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                    defer resp_bytes.deinit(self.allocator);
+
+                    try http3_server.encodeResponse(.{
+                        .status = resp_status,
+                        .headers = resp_headers_slice,
+                        .body = resp_body,
+                    }, &resp_bytes, self.allocator);
+
+                    _ = try stream.write(resp_bytes.items);
+                    stream.close();
+                    stream.user_data = @ptrFromInt(1);
+                    handled_count += 1;
+                }
+            }
+        }
+        return handled_count;
+    }
+
     /// 处理所有 QUIC 连接中的活跃 HTTP/3 流
     pub fn processHttp3Streams(self: *Ngtcp2Engine) !usize {
         var handled_count: usize = 0;
         var iter = self.connections.iterator();
         while (iter.next()) |entry| {
-            const ctx = entry.value_ptr.*;
-            if (ctx.quic_conn) |qc| {
-                // 1. 控制流握手：建立 Uni 流作为 Control Stream，首帧写入 SETTINGS
-                if (!qc.control_stream_opened and (qc.state == .established or qc.state == .handshaking)) {
-                    var stream_id: i64 = 0;
-                    if (c.ngtcp2_conn_open_uni_stream(ctx.conn, &stream_id, null) == 0) {
-                        if (qc.initHttp3ControlStream(stream_id)) |ctrl_stream| {
-                            var ctrl_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-                            defer ctrl_bytes.deinit(self.allocator);
-                            if (http3_server.encodeControlStreamInit(&ctrl_bytes, self.allocator)) {
-                                _ = ctrl_stream.write(ctrl_bytes.items) catch {};
-                            } else |_| {}
-                        } else |_| {}
-                    }
-                }
-
-                var stream_iter = qc.streams.iterator();
-                while (stream_iter.next()) |s_entry| {
-                    const stream = s_entry.value_ptr.*;
-                    // RFC 9000 §2.1 & RFC 9114 §4.1:
-                    // HTTP/3 请求流必须是客户端发起的双向流 (stream.id & 0x03 == 0)
-                    // 单向流 (stream.id & 0x02 != 0) 为 Control/QPACK 流，不作为请求解析
-                    if ((stream.id & 0x03) != 0) {
-                        continue;
-                    }
-                    if (qc.control_stream_id != null and stream.id == qc.control_stream_id.?) {
-                        continue;
-                    }
-
-                    if (stream.user_data == null and stream.rx_buf.items.len > 0) {
-                        var req = http3_server.parseRequest(stream.rx_buf.items, self.allocator) catch |err| {
-                            std.log.debug("[PROCESS_H3_PARSE_ERR] stream_id={} err={}", .{ stream.id, err });
-                            continue;
-                        };
-                        defer req.deinit(self.allocator);
-
-                        var resp_status: u16 = 200;
-                        var resp_body: []const u8 = "Hello Final";
-                        var custom_headers: []const http3_server.Header = &.{};
-
-                        if (self.http3_dispatcher) |disp| {
-                            var custom_resp = http3_server.Response{};
-                            if (disp.dispatch_fn(disp.ctx, &req, &custom_resp, self.allocator)) {
-                                resp_status = custom_resp.status;
-                                resp_body = custom_resp.body;
-                                custom_headers = custom_resp.headers;
-                            } else |err| {
-                                std.log.err("[PROCESS_H3_DISPATCH_ERR] stream_id={} err={}", .{ stream.id, err });
-                                resp_status = 500;
-                                resp_body = "Internal Server Error";
-                            }
-                        } else {
-                            if (std.mem.eql(u8, req.path, "/api/status")) {
-                                resp_body = "UP-AND-OK";
-                            } else if (std.mem.eql(u8, req.path, "/") or req.path.len == 0) {
-                                resp_body = "Hello Final";
-                            } else {
-                                resp_status = 404;
-                                resp_body = "Not Found";
-                            }
-                        }
-
-                        var resp_headers_buf: [4]http3_server.Header = undefined;
-                        var resp_headers_slice: []const http3_server.Header = custom_headers;
-                        if (resp_headers_slice.len == 0) {
-                            resp_headers_buf[0] = .{ .name = "content-type", .value = "text/plain" };
-                            resp_headers_buf[1] = .{ .name = "alt-svc", .value = "h3=\":8443\"; ma=86400; persist=1" };
-                            resp_headers_slice = resp_headers_buf[0..2];
-                        }
-
-                        var resp_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-                        defer resp_bytes.deinit(self.allocator);
-
-                        try http3_server.encodeResponse(.{
-                            .status = resp_status,
-                            .headers = resp_headers_slice,
-                            .body = resp_body,
-                        }, &resp_bytes, self.allocator);
-
-                        _ = try stream.write(resp_bytes.items);
-                        stream.close();
-                        stream.user_data = @ptrFromInt(1);
-                        handled_count += 1;
-                    }
-                }
-            }
+            handled_count += try self.processConnectionHttp3Streams(entry.value_ptr.*);
         }
         return handled_count;
     }
