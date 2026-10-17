@@ -47,6 +47,9 @@ pub const Stream = struct {
     state: StreamState = .open,
 
     // 连续已按序重组的接收缓冲区（应用层读取）
+    // 小包快路径：<= 256 字节直接暂存在 inline_rx，零堆分配
+    inline_rx: [256]u8 = undefined,
+    inline_rx_len: u16 = 0,
     rx_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
     rx_read_offset: usize = 0,
     rx_contiguous_offset: u64 = 0, // 当前已连续交付的最大数据偏移
@@ -57,6 +60,9 @@ pub const Stream = struct {
     max_buffered_bytes: usize = 4 * 1024 * 1024, // 默认最大 4MB 乱序缓存
 
     // 发送缓冲区（应用层写入，传输层发包）
+    // 小包快路径：<= 256 字节直接暂存在 inline_tx，零堆分配
+    inline_tx: [256]u8 = undefined,
+    inline_tx_len: u16 = 0,
     tx_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
     tx_sent_offset: usize = 0,
 
@@ -112,6 +118,20 @@ pub const Stream = struct {
         }
     }
 
+    fn appendRxSlice(self: *Stream, data: []const u8) !void {
+        if (data.len == 0) return;
+        if (self.rx_buf.items.len == 0 and (self.inline_rx_len + data.len) <= self.inline_rx.len) {
+            @memcpy(self.inline_rx[self.inline_rx_len .. self.inline_rx_len + data.len], data);
+            self.inline_rx_len += @intCast(data.len);
+        } else {
+            if (self.inline_rx_len > 0) {
+                try self.rx_buf.appendSlice(self.allocator, self.inline_rx[0..self.inline_rx_len]);
+                self.inline_rx_len = 0;
+            }
+            try self.rx_buf.appendSlice(self.allocator, data);
+        }
+    }
+
     /// 尝试将暂存的乱序分段拼接入连续缓冲区
     fn drainContiguousBufferedChunks(self: *Stream) !void {
         var made_progress = true;
@@ -124,7 +144,7 @@ pub const Stream = struct {
                     if (chunk.offset + chunk.data.len > self.rx_contiguous_offset) {
                         const delta: usize = @intCast(self.rx_contiguous_offset - chunk.offset);
                         const slice = chunk.data[delta..];
-                        try self.rx_buf.appendSlice(self.allocator, slice);
+                        try self.appendRxSlice(slice);
                         self.rx_contiguous_offset += slice.len;
                         if (chunk.fin) {
                             self.markFinReceived();
@@ -160,7 +180,7 @@ pub const Stream = struct {
         if (offset == self.rx_contiguous_offset) {
             // 恰好连续到达
             if (data.len > 0) {
-                try self.rx_buf.appendSlice(self.allocator, data);
+                try self.appendRxSlice(data);
                 self.rx_contiguous_offset += data.len;
             }
             if (fin) {
@@ -186,7 +206,7 @@ pub const Stream = struct {
             if (offset + data.len > self.rx_contiguous_offset) {
                 const delta: usize = @intCast(self.rx_contiguous_offset - offset);
                 const slice = data[delta..];
-                try self.rx_buf.appendSlice(self.allocator, slice);
+                try self.appendRxSlice(slice);
                 self.rx_contiguous_offset += slice.len;
                 if (fin) {
                     self.markFinReceived();
@@ -198,27 +218,55 @@ pub const Stream = struct {
         }
     }
 
+    /// 获取当前已接收且重组完毕的连续数据切片
+    pub fn getRxData(self: *const Stream) []const u8 {
+        if (self.rx_buf.items.len == 0) {
+            if (self.rx_read_offset >= self.inline_rx_len) return &.{};
+            return self.inline_rx[self.rx_read_offset..self.inline_rx_len];
+        } else {
+            if (self.rx_read_offset >= self.rx_buf.items.len) return &.{};
+            return self.rx_buf.items[self.rx_read_offset..];
+        }
+    }
+
     /// 应用层读取流数据并递增消费计数
     pub fn read(self: *Stream, out: []u8) usize {
-        const available = self.rx_buf.items.len - self.rx_read_offset;
-        if (available == 0) return 0;
+        if (self.rx_buf.items.len == 0) {
+            const available = self.inline_rx_len - @min(self.rx_read_offset, self.inline_rx_len);
+            if (available == 0) return 0;
 
-        const to_read = @min(out.len, available);
-        @memcpy(out[0..to_read], self.rx_buf.items[self.rx_read_offset .. self.rx_read_offset + to_read]);
-        self.rx_read_offset += to_read;
-        self.rx_bytes_consumed += to_read;
+            const to_read = @min(out.len, available);
+            @memcpy(out[0..to_read], self.inline_rx[self.rx_read_offset .. self.rx_read_offset + to_read]);
+            self.rx_read_offset += to_read;
+            self.rx_bytes_consumed += to_read;
 
-        // 紧缩缓冲区（当已读偏移过半且超过 4KB 时清理）
-        if (self.rx_read_offset > 4096 and self.rx_read_offset >= self.rx_buf.items.len / 2) {
-            const remaining = self.rx_buf.items.len - self.rx_read_offset;
-            if (remaining > 0) {
-                std.mem.copyForwards(u8, self.rx_buf.items[0..remaining], self.rx_buf.items[self.rx_read_offset..]);
+            if (self.rx_read_offset >= self.inline_rx_len) {
+                self.rx_read_offset = 0;
+                self.inline_rx_len = 0;
             }
-            self.rx_buf.items.len = remaining;
-            self.rx_read_offset = 0;
-        }
 
-        return to_read;
+            return to_read;
+        } else {
+            const available = self.rx_buf.items.len - self.rx_read_offset;
+            if (available == 0) return 0;
+
+            const to_read = @min(out.len, available);
+            @memcpy(out[0..to_read], self.rx_buf.items[self.rx_read_offset .. self.rx_read_offset + to_read]);
+            self.rx_read_offset += to_read;
+            self.rx_bytes_consumed += to_read;
+
+            // 紧缩缓冲区（当已读偏移过半且超过 4KB 时清理）
+            if (self.rx_read_offset > 4096 and self.rx_read_offset >= self.rx_buf.items.len / 2) {
+                const remaining = self.rx_buf.items.len - self.rx_read_offset;
+                if (remaining > 0) {
+                    std.mem.copyForwards(u8, self.rx_buf.items[0..remaining], self.rx_buf.items[self.rx_read_offset..]);
+                }
+                self.rx_buf.items.len = remaining;
+                self.rx_read_offset = 0;
+            }
+
+            return to_read;
+        }
     }
 
     /// 判定是否需要通告更新 MAX_STREAM_DATA（当已消费超窗口 50% 时）
@@ -251,27 +299,50 @@ pub const Stream = struct {
         }
 
         const to_write = @min(data.len, allowed);
-        try self.tx_buf.appendSlice(self.allocator, data[0..to_write]);
+        if (self.tx_buf.items.len == 0 and (self.inline_tx_len + to_write) <= self.inline_tx.len) {
+            @memcpy(self.inline_tx[self.inline_tx_len .. self.inline_tx_len + to_write], data[0..to_write]);
+            self.inline_tx_len += @intCast(to_write);
+        } else {
+            if (self.inline_tx_len > 0) {
+                try self.tx_buf.appendSlice(self.allocator, self.inline_tx[0..self.inline_tx_len]);
+                self.inline_tx_len = 0;
+            }
+            try self.tx_buf.appendSlice(self.allocator, data[0..to_write]);
+        }
         self.tx_bytes_written += to_write;
         return to_write;
     }
 
     /// 获取待发出的流数据切片
     pub fn getPendingTxData(self: *const Stream) []const u8 {
-        if (self.tx_sent_offset >= self.tx_buf.items.len) return &.{};
-        return self.tx_buf.items[self.tx_sent_offset..];
+        if (self.tx_buf.items.len == 0) {
+            if (self.tx_sent_offset >= self.inline_tx_len) return &.{};
+            return self.inline_tx[self.tx_sent_offset..self.inline_tx_len];
+        } else {
+            if (self.tx_sent_offset >= self.tx_buf.items.len) return &.{};
+            return self.tx_buf.items[self.tx_sent_offset..];
+        }
     }
 
     /// 标记已成功发出的字节数
     pub fn consumePendingTx(self: *Stream, bytes: usize) void {
-        self.tx_sent_offset += @min(bytes, self.tx_buf.items.len - self.tx_sent_offset);
-        if (self.tx_sent_offset > 4096 and self.tx_sent_offset >= self.tx_buf.items.len / 2) {
-            const remaining = self.tx_buf.items.len - self.tx_sent_offset;
-            if (remaining > 0) {
-                std.mem.copyForwards(u8, self.tx_buf.items[0..remaining], self.tx_buf.items[self.tx_sent_offset..]);
+        if (self.tx_buf.items.len == 0) {
+            const avail = self.inline_tx_len - @min(self.tx_sent_offset, self.inline_tx_len);
+            self.tx_sent_offset += @min(bytes, avail);
+            if (self.tx_sent_offset >= self.inline_tx_len) {
+                self.tx_sent_offset = 0;
+                self.inline_tx_len = 0;
             }
-            self.tx_buf.items.len = remaining;
-            self.tx_sent_offset = 0;
+        } else {
+            self.tx_sent_offset += @min(bytes, self.tx_buf.items.len - self.tx_sent_offset);
+            if (self.tx_sent_offset > 4096 and self.tx_sent_offset >= self.tx_buf.items.len / 2) {
+                const remaining = self.tx_buf.items.len - self.tx_sent_offset;
+                if (remaining > 0) {
+                    std.mem.copyForwards(u8, self.tx_buf.items[0..remaining], self.tx_buf.items[self.tx_sent_offset..]);
+                }
+                self.tx_buf.items.len = remaining;
+                self.tx_sent_offset = 0;
+            }
         }
     }
 
@@ -294,7 +365,11 @@ pub const Stream = struct {
         self.buffered_chunks.clearRetainingCapacity();
         self.buffered_bytes = 0;
         self.rx_buf.clearRetainingCapacity();
+        self.inline_rx_len = 0;
+        self.rx_read_offset = 0;
         self.tx_buf.clearRetainingCapacity();
+        self.inline_tx_len = 0;
+        self.tx_sent_offset = 0;
     }
 };
 
@@ -410,3 +485,51 @@ test "Stream TX flow control and StreamBlocked" {
     const written2 = try stream.write("extra");
     try std.testing.expectEqual(@as(usize, 5), written2);
 }
+
+test "Stream hybrid inline buffer <= 256 bytes and > 256 bytes spillover" {
+    const allocator = std.testing.allocator;
+    const stream = try Stream.init(allocator, 0);
+    defer stream.deinit();
+
+    // 1. 小包写入 (<= 256 字节)：完全处于 inline_tx，rx_buf / tx_buf 无堆分配
+    const msg50 = [_]u8{'X'} ** 50;
+    _ = try stream.write(&msg50);
+    try std.testing.expectEqual(@as(usize, 0), stream.tx_buf.items.len);
+    try std.testing.expectEqual(@as(u16, 50), stream.inline_tx_len);
+    try std.testing.expectEqualStrings(&msg50, stream.getPendingTxData());
+
+    stream.consumePendingTx(50);
+    try std.testing.expectEqual(@as(usize, 0), stream.getPendingTxData().len);
+    try std.testing.expectEqual(@as(u16, 0), stream.inline_tx_len);
+
+    // 2. 小包接收 (<= 256 字节)：完全处于 inline_rx
+    const rx60 = [_]u8{'Y'} ** 60;
+    try stream.ingestRxData(&rx60, false);
+    try std.testing.expectEqual(@as(usize, 0), stream.rx_buf.items.len);
+    try std.testing.expectEqual(@as(u16, 60), stream.inline_rx_len);
+    try std.testing.expectEqualStrings(&rx60, stream.getRxData());
+
+    var rx_out: [100]u8 = undefined;
+    const n_read = stream.read(&rx_out);
+    try std.testing.expectEqual(@as(usize, 60), n_read);
+    try std.testing.expectEqualStrings(&rx60, rx_out[0..60]);
+    try std.testing.expectEqual(@as(u16, 0), stream.inline_rx_len);
+
+    // 3. 大包写入 (> 256 字节)：自动平滑溢出到 tx_buf
+    const big_tx = [_]u8{'Z'} ** 300;
+    _ = try stream.write(&big_tx);
+    try std.testing.expectEqual(@as(usize, 300), stream.tx_buf.items.len);
+    try std.testing.expectEqualStrings(&big_tx, stream.getPendingTxData());
+    stream.consumePendingTx(300);
+    try std.testing.expectEqual(@as(usize, 0), stream.getPendingTxData().len);
+
+    // 4. 大包接收 (> 256 字节)：自动平滑溢出到 rx_buf
+    const big_rx = [_]u8{'W'} ** 300;
+    try stream.ingestRxDataAtOffset(60, &big_rx, false);
+    try std.testing.expectEqual(@as(usize, 300), stream.rx_buf.items.len);
+    try std.testing.expectEqualStrings(&big_rx, stream.getRxData());
+    const n_read_big = stream.read(&rx_out);
+    try std.testing.expectEqual(@as(usize, 100), n_read_big);
+    try std.testing.expectEqualStrings(big_rx[0..100], rx_out[0..100]);
+}
+

@@ -643,11 +643,35 @@ pub const Ngtcp2Engine = struct {
 
     /// 驱动单个连接的 TX 发送队列
     pub fn driveConnectionTx(self: *Ngtcp2Engine, ctx: *ConnectionContext, sender: anytype) !usize {
+        // 清理已关闭且待发数据已清空的流，避免 qc.streams 持续膨胀导致 O(N) 性能退化
+        if (ctx.quic_conn) |qc| {
+            var to_prune: [32]i64 = undefined;
+            while (true) {
+                var prune_cnt: usize = 0;
+                var chk_iter = qc.streams.iterator();
+                while (chk_iter.next()) |entry| {
+                    const s = entry.value_ptr.*;
+                    if (s.state == .closed and s.getPendingTxData().len == 0) {
+                        if (qc.control_stream_id == null or s.id != qc.control_stream_id.?) {
+                            to_prune[prune_cnt] = s.id;
+                            prune_cnt += 1;
+                            if (prune_cnt == to_prune.len) break;
+                        }
+                    }
+                }
+                for (to_prune[0..prune_cnt]) |id| {
+                    qc.closeStream(id);
+                }
+                if (prune_cnt < to_prune.len) break;
+            }
+        }
+
         var pkt_buf: [1500]u8 = undefined;
         var count: usize = 0;
         const ts: c.ngtcp2_tstamp = nanoTimestamp();
         while (try self.writePacket(ctx, &pkt_buf)) |len| {
             _ = sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, pkt_buf[0..len]) catch |err| {
+                if (err == error.WouldBlock) break;
                 std.log.err("[QUIC_DRIVE_TX_ERR] sender.sendTo ip=0x{x} port={} len={} failed: {any}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, len, err });
                 return err;
             };
@@ -701,10 +725,11 @@ pub const Ngtcp2Engine = struct {
                     continue;
                 }
 
-                if (stream.user_data == null and stream.rx_buf.items.len > 0) {
+                const rx_data = stream.getRxData();
+                if (stream.user_data == null and rx_data.len > 0) {
                     var parse_buf: [2048]u8 = undefined;
                     var fba_parse = std.heap.FixedBufferAllocator.init(&parse_buf);
-                    var req = http3_server.parseRequest(stream.rx_buf.items, fba_parse.allocator()) catch |err| {
+                    var req = http3_server.parseRequest(rx_data, fba_parse.allocator()) catch |err| {
                         std.log.debug("[PROCESS_H3_PARSE_ERR] stream_id={} err={}", .{ stream.id, err });
                         continue;
                     };
