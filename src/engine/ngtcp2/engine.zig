@@ -305,7 +305,7 @@ pub const Ngtcp2Engine = struct {
         var params: c.ngtcp2_transport_params = undefined;
         c.ngtcp2_settings_default_versioned(c.NGTCP2_SETTINGS_VERSION, &settings);
         c.ngtcp2_transport_params_default_versioned(c.NGTCP2_TRANSPORT_PARAMS_VERSION, &params);
-        settings.log_printf = c.zlquic_ngtcp2_log_printf;
+        settings.log_printf = null;
         settings.initial_ts = nanoTimestamp();
         settings.handshake_timeout = 5 * std.time.ns_per_s;
 
@@ -479,7 +479,9 @@ pub const Ngtcp2Engine = struct {
     pub fn onPacketIngest(self: *Ngtcp2Engine, data: []const u8, addr: trait.RemoteAddr, sender: anytype) !void {
         const ctx = (try self.ingestPacket(data, addr)) orelse return;
         _ = self.processConnectionHttp3Streams(ctx) catch {};
-        _ = self.driveConnectionTx(ctx, sender) catch {};
+        _ = self.driveConnectionTx(ctx, sender) catch |err| {
+            std.log.err("[QUIC_DRIVE_TX_ERR] driveConnectionTx failed: {any}", .{err});
+        };
     }
 
     /// 为指定连接写出一个完整的待发送 UDP 数据包
@@ -640,9 +642,11 @@ pub const Ngtcp2Engine = struct {
         var count: usize = 0;
         const ts: c.ngtcp2_tstamp = nanoTimestamp();
         while (try self.writePacket(ctx, &pkt_buf)) |len| {
-            _ = try sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, pkt_buf[0..len]);
+            _ = sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, pkt_buf[0..len]) catch |err| {
+                std.log.err("[QUIC_DRIVE_TX_ERR] sender.sendTo ip=0x{x} port={} len={} failed: {any}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, len, err });
+                return err;
+            };
             count += 1;
-            std.log.debug("[QUIC_DRIVE_TX] sent packet {} len={}", .{ count, len });
             if (count >= 128) break;
         }
         if (count > 0) {
@@ -863,7 +867,6 @@ fn recvCryptoDataCallback(
         // 解码客户端 QUIC 传输参数并更新 ngtcp2 协商版本与对端状态
         if (flight.client_transport_params) |ctp| {
             const dec_rv = c.ngtcp2_conn_decode_remote_transport_params(conn.?, ctp.ptr, ctp.len);
-            std.log.err("[H3_HANDSHAKE] decode_remote_transport_params len={} rv={}", .{ ctp.len, dec_rv });
             if (dec_rv != 0) return dec_rv;
         } else {
             std.log.err("[H3_HANDSHAKE] warning: no client_transport_params found in ClientHello", .{});
