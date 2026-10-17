@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const binding = @import("binding.zig");
-const c = binding.c;
+pub const c = binding.c;
 const cp = @import("../../crypto_provider.zig");
 
 /// 全局 CryptoProvider 实例（由 zlcore 在引擎初始化时设置）

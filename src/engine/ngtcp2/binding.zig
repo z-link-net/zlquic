@@ -5,8 +5,13 @@
 // 所有加密操作通过 CryptoProvider 接口由 zlcore 注入。
 
 pub const c = @cImport({
+    @cInclude("sys/epoll.h");
     @cInclude("sys/socket.h");
     @cInclude("netinet/in.h");
+    @cInclude("arpa/inet.h");
+    @cInclude("fcntl.h");
+    @cInclude("unistd.h");
+    @cInclude("errno.h");
     @cInclude("ngtcp2/ngtcp2.h");
     @cInclude("stdio.h");
     @cInclude("log_helper.h");

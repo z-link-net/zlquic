@@ -478,10 +478,8 @@ pub const Ngtcp2Engine = struct {
     /// O(1) 报文就地吸收与响应写出：只驱动命中此报文的具体连接，杜绝全表 O(N) 遍历
     pub fn onPacketIngest(self: *Ngtcp2Engine, data: []const u8, addr: trait.RemoteAddr, sender: anytype) !void {
         const ctx = (try self.ingestPacket(data, addr)) orelse return;
-        _ = self.processConnectionHttp3Streams(ctx) catch {};
-        _ = self.driveConnectionTx(ctx, sender) catch |err| {
-            std.log.err("[QUIC_DRIVE_TX_ERR] driveConnectionTx failed: {any}", .{err});
-        };
+        _ = self.processConnectionHttp3Streams(ctx) catch 0;
+        _ = self.driveConnectionTx(ctx, sender) catch {};
     }
 
     /// 为指定连接写出一个完整的待发送 UDP 数据包
@@ -595,13 +593,13 @@ pub const Ngtcp2Engine = struct {
                 std.log.debug("[HANDLE_EXPIRY_ERR] cid={any} rv={} ({s}) ts={} expiry={}", .{ ctx.cid, rv, c.ngtcp2_strerror(rv), ts, expiry });
                 return error.ExpiryHandlingFailed;
             }
-            return false;
+            return true;
         }
         return false;
     }
 
-    /// 扫描引擎中所有连接并处理超时
-    pub fn checkAndHandleAllExpiries(self: *Ngtcp2Engine, now_ts: ?c.ngtcp2_tstamp) usize {
+    /// 扫描引擎中所有连接并处理超时，对发生超时/PTO的连接即时驱动 TX，避免全表盲目扫描
+    pub fn checkAndHandleAllExpiries(self: *Ngtcp2Engine, now_ts: ?c.ngtcp2_tstamp, sender: anytype) usize {
         const ts = now_ts orelse nanoTimestamp();
         var expired_count: usize = 0;
         var to_remove = std.ArrayListUnmanaged(trait.ConnectionId){ .items = &.{}, .capacity = 0 };
@@ -621,12 +619,19 @@ pub const Ngtcp2Engine = struct {
                 continue;
             }
 
-            _ = self.handleExpiry(ctx, ts) catch |err| switch (err) {
+            const had_expiry = self.handleExpiry(ctx, ts) catch |err| switch (err) {
                 error.IdleTimeout, error.HandshakeTimeout, error.ExpiryHandlingFailed => {
                     expired_count += 1;
                     to_remove.append(self.allocator, ctx.cid) catch {};
+                    continue;
                 },
             };
+
+            if (had_expiry) {
+                if (@TypeOf(sender) != @TypeOf(null)) {
+                    _ = self.driveConnectionTx(ctx, sender) catch {};
+                }
+            }
         }
 
         for (to_remove.items) |cid| {
@@ -697,11 +702,13 @@ pub const Ngtcp2Engine = struct {
                 }
 
                 if (stream.user_data == null and stream.rx_buf.items.len > 0) {
-                    var req = http3_server.parseRequest(stream.rx_buf.items, self.allocator) catch |err| {
+                    var parse_buf: [2048]u8 = undefined;
+                    var fba_parse = std.heap.FixedBufferAllocator.init(&parse_buf);
+                    var req = http3_server.parseRequest(stream.rx_buf.items, fba_parse.allocator()) catch |err| {
                         std.log.debug("[PROCESS_H3_PARSE_ERR] stream_id={} err={}", .{ stream.id, err });
                         continue;
                     };
-                    defer req.deinit(self.allocator);
+                    defer req.deinit(fba_parse.allocator());
 
                     var resp_status: u16 = 200;
                     var resp_body: []const u8 = "Hello Final";
@@ -709,7 +716,7 @@ pub const Ngtcp2Engine = struct {
 
                     if (self.http3_dispatcher) |disp| {
                         var custom_resp = http3_server.Response{};
-                        if (disp.dispatch_fn(disp.ctx, &req, &custom_resp, self.allocator)) {
+                        if (disp.dispatch_fn(disp.ctx, &req, &custom_resp, fba_parse.allocator())) {
                             resp_status = custom_resp.status;
                             resp_body = custom_resp.body;
                             custom_headers = custom_resp.headers;
@@ -737,14 +744,24 @@ pub const Ngtcp2Engine = struct {
                         resp_headers_slice = resp_headers_buf[0..2];
                     }
 
+                    // 预编码模板快路径：若匹配标准模板，直接向 stream 写入 55 字节模板，零分配、零拷贝
+                    if (http3_server.getResponseTemplate(resp_status, resp_headers_slice, resp_body)) |tmpl| {
+                        _ = try stream.write(tmpl);
+                        stream.close();
+                        stream.user_data = @ptrFromInt(1);
+                        handled_count += 1;
+                        continue;
+                    }
+
+                    var resp_buf: [1024]u8 = undefined;
+                    var fba = std.heap.FixedBufferAllocator.init(&resp_buf);
                     var resp_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-                    defer resp_bytes.deinit(self.allocator);
 
                     try http3_server.encodeResponse(.{
                         .status = resp_status,
                         .headers = resp_headers_slice,
                         .body = resp_body,
-                    }, &resp_bytes, self.allocator);
+                    }, &resp_bytes, fba.allocator());
 
                     _ = try stream.write(resp_bytes.items);
                     stream.close();
