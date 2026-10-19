@@ -428,6 +428,11 @@ pub const DefaultCryptoProvider = struct {
     fn aeadDestroy(ptr: *anyopaque, ctx: AeadCtx) void {
         const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
         const c_impl: *AeadCtxImpl = @ptrCast(@alignCast(ctx));
+        // 安全清零密钥材料，防止内存残留泄露
+        @memset(&c_impl.key, 0);
+        @memset(std.mem.asBytes(&c_impl.aes_128), 0);
+        @memset(&c_impl.ghash_h, 0);
+        c_impl.key_len = 0;
         self.allocator.destroy(c_impl);
     }
 
@@ -439,7 +444,12 @@ pub const DefaultCryptoProvider = struct {
                 @memcpy(out[0..32], &prk);
                 return 32;
             },
-            .sha384 => return error.UnsupportedAlgorithm,
+            .sha384 => {
+                const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+                const prk = HkdfSha384.extract(salt, ikm);
+                @memcpy(out[0..48], &prk);
+                return 48;
+            },
             .sha512 => {
                 const prk = std.crypto.kdf.hkdf.HkdfSha512.extract(salt, ikm);
                 @memcpy(out[0..64], &prk);
@@ -455,7 +465,11 @@ pub const DefaultCryptoProvider = struct {
                 std.crypto.kdf.hkdf.HkdfSha256.expand(out[0..len], info, prk[0..32].*);
                 return len;
             },
-            .sha384 => return error.UnsupportedAlgorithm,
+            .sha384 => {
+                const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+                HkdfSha384.expand(out[0..len], info, prk[0..48].*);
+                return len;
+            },
             .sha512 => {
                 std.crypto.kdf.hkdf.HkdfSha512.expand(out[0..len], info, prk[0..64].*);
                 return len;
@@ -487,6 +501,8 @@ pub const DefaultCryptoProvider = struct {
     fn hpDestroy(ptr: *anyopaque, ctx: HpCtx) void {
         const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
         const c_impl: *HpCtxImpl = @ptrCast(@alignCast(ctx));
+        // 安全清零 HP 密钥上下文
+        @memset(std.mem.asBytes(&c_impl.aes_ctx), 0);
         self.allocator.destroy(c_impl);
     }
 

@@ -19,6 +19,9 @@ pub const StaticEntry = struct {
     value: []const u8,
 };
 
+/// 静态表扫描区间
+const StaticRange = struct { start: usize, end: usize };
+
 /// RFC 9204 附录 A 完整静态表定义（0..98）
 pub const STATIC_TABLE = [_]StaticEntry{
     .{ .name = ":authority", .value = "" }, // 0
@@ -125,11 +128,59 @@ pub const STATIC_TABLE = [_]StaticEntry{
 /// 查询静态表：精确匹配 name 和 value 返回 exact_idx，或者仅匹配 name 返回 name_idx
 pub fn findStaticEntry(name: []const u8, value: []const u8) struct { exact: ?usize, name_only: ?usize } {
     var name_match: ?usize = null;
-    for (STATIC_TABLE, 0..) |entry, i| {
-        if (std.ascii.eqlIgnoreCase(entry.name, name)) {
-            if (name_match == null) name_match = i;
-            if (std.mem.eql(u8, entry.value, value)) {
-                return .{ .exact = i, .name_only = i };
+
+    // 首字符 switch 分发：将 99 项线性扫描缩减到首字符匹配的候选区间
+    const first = if (name.len > 0) std.ascii.toLower(name[0]) else 0;
+
+    // 返回需要扫描的 [start, end] 闭区间列表
+    const ranges: []const StaticRange = switch (first) {
+        ':' => &[_]StaticRange{
+            .{ .start = 0, .end = 1 }, // :authority, :path
+            .{ .start = 15, .end = 28 }, // :method, :scheme, :status
+        },
+        'a' => &[_]StaticRange{
+            .{ .start = 2, .end = 2 }, // age
+            .{ .start = 29, .end = 34 }, // accept* / access-control*
+        },
+        'c' => &[_]StaticRange{
+            .{ .start = 3, .end = 5 }, // content-disposition, content-length, cookie
+            .{ .start = 36, .end = 54 }, // cache-control / content-encoding / content-type
+        },
+        'd' => &[_]StaticRange{
+            .{ .start = 6, .end = 6 }, // date
+        },
+        'e' => &[_]StaticRange{
+            .{ .start = 7, .end = 7 }, // etag
+        },
+        'i' => &[_]StaticRange{
+            .{ .start = 8, .end = 9 }, // if-modified-since, if-none-match
+        },
+        'l' => &[_]StaticRange{
+            .{ .start = 10, .end = 12 }, // last-modified, link, location
+        },
+        'r' => &[_]StaticRange{
+            .{ .start = 13, .end = 13 }, // referer
+            .{ .start = 55, .end = 55 }, // range
+        },
+        's' => &[_]StaticRange{
+            .{ .start = 14, .end = 14 }, // set-cookie
+            .{ .start = 56, .end = 63 }, // strict-transport-security / server*
+        },
+        'x' => &[_]StaticRange{
+            .{ .start = 64, .end = 98 }, // x-* 系列
+        },
+        else => return .{ .exact = null, .name_only = null },
+    };
+
+    for (ranges) |range| {
+        var i = range.start;
+        while (i <= range.end) : (i += 1) {
+            const entry = STATIC_TABLE[i];
+            if (std.ascii.eqlIgnoreCase(entry.name, name)) {
+                if (name_match == null) name_match = i;
+                if (std.mem.eql(u8, entry.value, value)) {
+                    return .{ .exact = i, .name_only = i };
+                }
             }
         }
     }

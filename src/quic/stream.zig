@@ -133,34 +133,44 @@ pub const Stream = struct {
     }
 
     /// 尝试将暂存的乱序分段拼接入连续缓冲区
+    /// 排序后单次扫描，O(N log N) 替代 O(N²) swapRemove 循环
     fn drainContiguousBufferedChunks(self: *Stream) !void {
-        var made_progress = true;
-        while (made_progress) {
-            made_progress = false;
-            var i: usize = 0;
-            while (i < self.buffered_chunks.items.len) {
-                const chunk = &self.buffered_chunks.items[i];
-                if (chunk.offset <= self.rx_contiguous_offset) {
-                    if (chunk.offset + chunk.data.len > self.rx_contiguous_offset) {
-                        const delta: usize = @intCast(self.rx_contiguous_offset - chunk.offset);
-                        const slice = chunk.data[delta..];
-                        try self.appendRxSlice(slice);
-                        self.rx_contiguous_offset += slice.len;
-                        if (chunk.fin) {
-                            self.markFinReceived();
-                        }
-                    } else if (chunk.fin) {
+        if (self.buffered_chunks.items.len == 0) return;
+
+        // 按 offset 升序排序
+        std.mem.sort(ReassemblyChunk, self.buffered_chunks.items, {}, struct {
+            fn lt(_: void, a: ReassemblyChunk, b: ReassemblyChunk) bool {
+                return a.offset < b.offset;
+            }
+        }.lt);
+
+        // 单次扫描：消费所有 <= rx_contiguous_offset 的分段，前移保留其余分段
+        var write_idx: usize = 0;
+        for (self.buffered_chunks.items) |*chunk| {
+            if (chunk.offset <= self.rx_contiguous_offset) {
+                // 可消费
+                if (chunk.offset + chunk.data.len > self.rx_contiguous_offset) {
+                    const delta: usize = @intCast(self.rx_contiguous_offset - chunk.offset);
+                    const slice = chunk.data[delta..];
+                    try self.appendRxSlice(slice);
+                    self.rx_contiguous_offset += slice.len;
+                    if (chunk.fin) {
                         self.markFinReceived();
                     }
-                    self.buffered_bytes -= chunk.data.len;
-                    self.allocator.free(chunk.data);
-                    _ = self.buffered_chunks.swapRemove(i);
-                    made_progress = true;
-                } else {
-                    i += 1;
+                } else if (chunk.fin) {
+                    self.markFinReceived();
                 }
+                self.buffered_bytes -= chunk.data.len;
+                self.allocator.free(chunk.data);
+            } else {
+                // 保留：前移到 write_idx 位置
+                if (write_idx != @intFromPtr(chunk) - @intFromPtr(&self.buffered_chunks.items[0])) {
+                    self.buffered_chunks.items[write_idx] = chunk.*;
+                }
+                write_idx += 1;
             }
         }
+        self.buffered_chunks.items.len = write_idx;
     }
 
     /// 默认顺序接入（兼容历史调用）

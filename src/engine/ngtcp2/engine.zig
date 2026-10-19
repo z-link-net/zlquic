@@ -28,6 +28,7 @@ pub var global_initial_crypto_ctx: c.ngtcp2_crypto_ctx = blk: {
 };
 
 /// 全局 TLS 握手提供者（由 zlcore 在引擎初始化时设置）
+/// 保留声明以兼容外部引用，实际使用 engine.tls_handshake_provider 实例字段
 pub var global_tls_handshake_provider: ?tp.TlsHandshakeProvider = null;
 
 /// 临时诊断：TX 报文落盘计数
@@ -44,6 +45,13 @@ pub const KeyMaterial = struct {
             .iv = undefined,
             .key_len = 32,
         };
+    }
+
+    /// 安全清零密钥材料，防止内存残留泄露
+    pub fn secureClear(self: *KeyMaterial) void {
+        @memset(&self.key, 0);
+        @memset(&self.iv, 0);
+        self.key_len = 0;
     }
 };
 
@@ -126,6 +134,9 @@ pub const Ngtcp2Engine = struct {
     callbacks: c.ngtcp2_callbacks,
     config: @import("../../config.zig").QuicConfig,
 
+    // 活跃 TX 连接队列：仅包含有待发送数据的连接，避免全量扫描
+    tx_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
+
     // 加密提供者（由 zlcore 注入或内部默认提供）
     crypto_provider: cp.CryptoProvider,
     owned_crypto_provider: ?*cp.DefaultCryptoProvider = null,
@@ -143,7 +154,6 @@ pub const Ngtcp2Engine = struct {
 
     pub fn setTlsHandshakeProvider(self: *Ngtcp2Engine, provider: tp.TlsHandshakeProvider) void {
         self.tls_handshake_provider = provider;
-        global_tls_handshake_provider = provider;
     }
 
     pub fn setHttp3Dispatcher(self: *Ngtcp2Engine, dispatcher: Http3Dispatcher) void {
@@ -235,6 +245,9 @@ pub const Ngtcp2Engine = struct {
         var iter = self.connections.iterator();
         while (iter.next()) |entry| {
             const ctx = entry.value_ptr.*;
+            // 安全清零密钥材料，防止内存残留泄露
+            if (ctx.rx_key) |*km| km.secureClear();
+            if (ctx.tx_key) |*km| km.secureClear();
             ctx.ch_buf.deinit(self.allocator);
             ctx.client_finished_buf.deinit(self.allocator);
             if (ctx.owned_quic_conn and ctx.quic_conn != null) {
@@ -244,6 +257,7 @@ pub const Ngtcp2Engine = struct {
             self.allocator.destroy(ctx);
         }
         self.connections.deinit();
+        self.tx_pending_conns.deinit(self.allocator);
         if (self.owned_crypto_provider) |dp| {
             dp.destroy();
             self.owned_crypto_provider = null;
@@ -383,10 +397,13 @@ pub const Ngtcp2Engine = struct {
     pub fn closeConnection(self: *Ngtcp2Engine, conn_id: trait.ConnectionId) void {
         if (self.connections.fetchRemove(conn_id)) |entry| {
             const ctx = entry.value;
+            // 安全清零密钥材料，防止内存残留泄露
+            if (ctx.rx_key) |*km| km.secureClear();
+            if (ctx.tx_key) |*km| km.secureClear();
             ctx.ch_buf.deinit(self.allocator);
             ctx.client_finished_buf.deinit(self.allocator);
             if (ctx.handshake_state) |st| {
-                if (global_tls_handshake_provider) |prov| {
+                if (self.tls_handshake_provider) |prov| {
                     var flight = tp.ServerFlight{
                         .server_hello = &.{},
                         .handshake_flight = &.{},
@@ -687,11 +704,33 @@ pub const Ngtcp2Engine = struct {
     /// 驱动引擎中所有连接的 TX 发送队列
     pub fn driveAllTx(self: *Ngtcp2Engine, sender: anytype) !usize {
         var total: usize = 0;
-        var iter = self.connections.iterator();
-        while (iter.next()) |entry| {
-            total += try self.driveConnectionTx(entry.value_ptr.*, sender);
+        // 仅扫描活跃 TX 队列，避免全量连接扫描
+        if (self.tx_pending_conns.items.len == 0) return 0;
+
+        var i: usize = 0;
+        var write_idx: usize = 0;
+        while (i < self.tx_pending_conns.items.len) : (i += 1) {
+            const ctx = self.tx_pending_conns.items[i];
+            const sent = try self.driveConnectionTx(ctx, sender);
+            total += sent;
+            if (sent > 0) {
+                // 仍有待发送数据，保留在队列中
+                self.tx_pending_conns.items[write_idx] = ctx;
+                write_idx += 1;
+            }
+            // sent == 0 表示无更多数据，不保留（从队列移除）
         }
+        self.tx_pending_conns.items.len = write_idx;
         return total;
+    }
+
+    /// 标记连接有待发送数据，加入活跃 TX 队列
+    pub fn markTxBusy(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
+        // 避免重复入队
+        for (self.tx_pending_conns.items) |item| {
+            if (item == ctx) return;
+        }
+        self.tx_pending_conns.append(self.allocator, ctx) catch {};
     }
 
     /// 处理单个 QUIC 连接中的活跃 HTTP/3 流
@@ -727,13 +766,30 @@ pub const Ngtcp2Engine = struct {
 
                 const rx_data = stream.getRxData();
                 if (stream.user_data == null and rx_data.len > 0) {
-                    var parse_buf: [2048]u8 = undefined;
+                    // FBA 快路径：小请求（<=4096B）零堆分配；溢出时回退到引擎 allocator
+                    var parse_buf: [4096]u8 = undefined;
                     var fba_parse = std.heap.FixedBufferAllocator.init(&parse_buf);
-                    var req = http3_server.parseRequest(rx_data, fba_parse.allocator()) catch |err| {
-                        std.log.debug("[PROCESS_H3_PARSE_ERR] stream_id={} err={}", .{ stream.id, err });
-                        continue;
-                    };
-                    defer req.deinit(fba_parse.allocator());
+                    const parse_alloc = fba_parse.allocator();
+
+                    var req: http3_server.Request = undefined;
+                    var req_alloc: std.mem.Allocator = undefined;
+
+                    if (http3_server.parseRequest(rx_data, parse_alloc)) |parsed| {
+                        req = parsed;
+                        req_alloc = parse_alloc;
+                    } else |err| {
+                        if (err != error.OutOfMemory) {
+                            std.log.debug("[PROCESS_H3_PARSE_ERR] stream_id={} err={}", .{ stream.id, err });
+                            continue;
+                        }
+                        // FBA 溢出，回退到引擎 allocator 处理大请求
+                        req = http3_server.parseRequest(rx_data, self.allocator) catch |err2| {
+                            std.log.debug("[PROCESS_H3_PARSE_ERR_FALLBACK] stream_id={} err={}", .{ stream.id, err2 });
+                            continue;
+                        };
+                        req_alloc = self.allocator;
+                    }
+                    defer req.deinit(req_alloc);
 
                     var resp_status: u16 = 200;
                     var resp_body: []const u8 = "Hello Final";
@@ -741,7 +797,7 @@ pub const Ngtcp2Engine = struct {
 
                     if (self.http3_dispatcher) |disp| {
                         var custom_resp = http3_server.Response{};
-                        if (disp.dispatch_fn(disp.ctx, &req, &custom_resp, fba_parse.allocator())) {
+                        if (disp.dispatch_fn(disp.ctx, &req, &custom_resp, req_alloc)) {
                             resp_status = custom_resp.status;
                             resp_body = custom_resp.body;
                             custom_headers = custom_resp.headers;
@@ -778,19 +834,40 @@ pub const Ngtcp2Engine = struct {
                         continue;
                     }
 
-                    var resp_buf: [1024]u8 = undefined;
+                    // FBA 快路径：小响应（<=4096B）零堆分配；溢出时回退到引擎 allocator
+                    var resp_buf: [4096]u8 = undefined;
                     var fba = std.heap.FixedBufferAllocator.init(&resp_buf);
                     var resp_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-
-                    try http3_server.encodeResponse(.{
+                    var resp_used_fba = true;
+                    http3_server.encodeResponse(.{
                         .status = resp_status,
                         .headers = resp_headers_slice,
                         .body = resp_body,
-                    }, &resp_bytes, fba.allocator());
+                    }, &resp_bytes, fba.allocator()) catch |err| {
+                        if (err == error.OutOfMemory) {
+                            // FBA 溢出，回退到引擎 allocator
+                            resp_used_fba = false;
+                            resp_bytes = .{};
+                            http3_server.encodeResponse(.{
+                                .status = resp_status,
+                                .headers = resp_headers_slice,
+                                .body = resp_body,
+                            }, &resp_bytes, self.allocator) catch |err2| {
+                                std.log.debug("[PROCESS_H3_ENCODE_ERR_FALLBACK] stream_id={} err={}", .{ stream.id, err2 });
+                                continue;
+                            };
+                        } else {
+                            std.log.debug("[PROCESS_H3_ENCODE_ERR] stream_id={} err={}", .{ stream.id, err });
+                            continue;
+                        }
+                    };
+                    defer if (!resp_used_fba) resp_bytes.deinit(self.allocator);
 
                     _ = try stream.write(resp_bytes.items);
                     stream.close();
                     stream.user_data = @ptrFromInt(1);
+                    // 标记连接有待发送数据，加入活跃 TX 队列
+                    self.markTxBusy(ctx);
                     handled_count += 1;
                 }
             }
@@ -867,7 +944,7 @@ fn recvCryptoDataCallback(
     if (conn == null or data == null or datalen == 0) return c.NGTCP2_ERR_CRYPTO;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data orelse return c.NGTCP2_ERR_CRYPTO));
     const engine = ctx.engine;
-    const provider = global_tls_handshake_provider orelse {
+    const provider = engine.tls_handshake_provider orelse {
         std.log.err("[H3_HANDSHAKE] recv_crypto_data: no tls provider (level={} len={})", .{ @as(u32, encryption_level), datalen });
         return c.NGTCP2_ERR_CRYPTO;
     };

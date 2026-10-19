@@ -23,9 +23,10 @@ zlquic/
 │   │   ├── connection.zig         # QUIC 连接
 │   │   └── stream.zig             # QUIC 流
 │   └── http3/
-│       ├── server.zig             # HTTP/3 服务器（待实现）
-│       ├── client.zig             # HTTP/3 客户端（待实现）
-│       └── qpack.zig              # QPACK 编解码（待实现）
+│       ├── server.zig             # HTTP/3 服务器
+│       ├── client.zig             # HTTP/3 客户端
+│       ├── qpack.zig              # QPACK 编解码（99 项静态表 + 首字符分发）
+│       └── huffman.zig            # Comptime Huffman Trie 解码
 ```
 
 ## 加密边界
@@ -105,9 +106,9 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 | `engine/ngtcp2/crypto.zig` | ✅ 完成 | ngtcp2 加密回调通过 CryptoProvider 委托 |
 | `quic/connection.zig` | ✅ 完成 | QUIC 连接状态机 |
 | `quic/stream.zig` | ✅ 完成 | QUIC 流管理 |
-| `http3/server.zig` | 🔶 待实现 | HTTP/3 服务器 |
-| `http3/client.zig` | 🔶 待实现 | HTTP/3 客户端 |
-| `http3/qpack.zig` | 🔶 待实现 | QPACK 编解码 |
+| `http3/server.zig` | ✅ 完成 | HTTP/3 服务器（帧编解码 + 响应模板） |
+| `http3/client.zig` | ✅ 完成 | HTTP/3 客户端 |
+| `http3/qpack.zig` | ✅ 完成 | QPACK 编解码（99 项静态表 + 首字符分发 + Comptime Huffman Trie） |
 
 ## 设计原则
 
@@ -150,8 +151,9 @@ zig build test -Dengine=hybrid
 
 ```
 ┌──────────────────────────────┐
-│     HTTP/3 (待实现)          │
-│   server / client / qpack    │
+│     HTTP/3                      │
+│   server / client / qpack      │
+│   huffman / response template  │
 ├──────────────────────────────┤
 │     QUIC                     │
 │   connection / stream        │
