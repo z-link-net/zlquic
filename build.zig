@@ -33,7 +33,8 @@ pub fn build(b: *std.Build) void {
             .flags = &.{},
         });
     } else if (std.mem.eql(u8, engine_type, "native")) {
-        // native implementation
+        std.debug.print("ERROR: -Dengine=native (pure-Zig QUIC stack) is planned for future phases.\nCurrently only -Dengine=hybrid (ngtcp2) is supported.\n", .{});
+        @panic("engine=native is not yet implemented; use -Dengine=hybrid");
     } else {
         std.debug.print("engine must be 'hybrid' or 'native', got: {s}\n", .{engine_type});
         @panic("invalid engine option");
