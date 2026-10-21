@@ -345,11 +345,11 @@ pub const Ngtcp2Engine = struct {
 
         params.initial_max_streams_bidi = self.config.max_streams_bidi;
         params.initial_max_streams_uni = self.config.max_streams_uni;
-        params.initial_max_stream_data_bidi_local = 1024 * 1024;
-        params.initial_max_stream_data_bidi_remote = 1024 * 1024;
-        params.initial_max_stream_data_uni = 1024 * 1024;
+        params.initial_max_stream_data_bidi_local = self.config.initial_max_stream_data_bidi_local;
+        params.initial_max_stream_data_bidi_remote = self.config.initial_max_stream_data_bidi_remote;
+        params.initial_max_stream_data_uni = self.config.initial_max_stream_data_uni;
         params.max_idle_timeout = self.config.idle_timeout_ms * std.time.ns_per_ms;
-        params.initial_max_data = 1024 * 1024; // 1MB initial max data
+        params.initial_max_data = self.config.initial_max_data;
         params.active_connection_id_limit = 2;
         params.max_datagram_frame_size = 1500;
 
@@ -692,7 +692,11 @@ pub const Ngtcp2Engine = struct {
                 if (@TypeOf(sender) != @TypeOf(null)) {
                     _ = self.driveConnectionTx(ctx, sender) catch {};
                 }
-                // 仍有后续 expiry 需要检查，保留在队列中
+            }
+
+            const next_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
+            if (next_expiry != std.math.maxInt(u64)) {
+                // 仍有待处理的超时定时器（如 PTO/ACK/Idle），保留在队列中继续监测
                 self.expiry_pending_conns.items[write_idx] = ctx;
                 write_idx += 1;
             } else {
@@ -1234,7 +1238,6 @@ fn recvStreamDataCallback(
     user_data: ?*anyopaque,
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn;
     _ = stream_user_data;
     if (user_data == null) return 0;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
@@ -1243,6 +1246,10 @@ fn recvStreamDataCallback(
         const fin = (flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
         if (data != null and datalen > 0) {
             stream.ingestRxDataAtOffset(offset, data[0..datalen], fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            if (conn) |c_conn| {
+                c.ngtcp2_conn_extend_max_offset(c_conn, datalen);
+                _ = c.ngtcp2_conn_extend_max_stream_offset(c_conn, stream_id, datalen);
+            }
         } else if (fin) {
             stream.ingestRxDataAtOffset(offset, "", true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         }

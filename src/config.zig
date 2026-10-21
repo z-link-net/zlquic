@@ -2,12 +2,12 @@ const std = @import("std");
 
 pub const QuicConfig = struct {
     // 流控制
-    max_streams_bidi: u64 = 100,
-    max_streams_uni: u64 = 100,
-    initial_max_stream_data_bidi_local: u64 = 1024 * 1024,
-    initial_max_stream_data_bidi_remote: u64 = 1024 * 1024,
-    initial_max_stream_data_uni: u64 = 1024 * 1024,
-    initial_max_data: u64 = 1024 * 1024,
+    max_streams_bidi: u64 = 262144,
+    max_streams_uni: u64 = 262144,
+    initial_max_stream_data_bidi_local: u64 = 16 * 1024 * 1024,
+    initial_max_stream_data_bidi_remote: u64 = 16 * 1024 * 1024,
+    initial_max_stream_data_uni: u64 = 16 * 1024 * 1024,
+    initial_max_data: u64 = 1024 * 1024 * 1024, // 1GB
 
     // 连接参数
     max_connections: usize = 65536,
