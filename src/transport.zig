@@ -15,7 +15,13 @@ pub const UdpTransport = struct {
     provider: ?TransportProvider = null,
     udp_handle: UdpHandle = 0,
     local_port: u16 = 0,
-    recv_buf: [65536]u8 = undefined,
+    // L-6: recv_buf 改为堆分配指针，避免 64KB 栈溢出风险
+    // UdpTransport 结构体若在栈上创建，64KB 的 recv_buf 会导致栈溢出
+    // 改为指针按需分配，deinit 时释放
+    recv_buf: ?[]u8 = null,
+    allocator: std.mem.Allocator = std.heap.page_allocator,
+
+    const RECV_BUF_SIZE = 65536;
 
     pub fn initWithProvider(p: TransportProvider, port: u16) !UdpTransport {
         const handle = try p.open(port);
@@ -73,6 +79,19 @@ pub const UdpTransport = struct {
             _ = std.os.linux.close(@intCast(self.udp_handle));
             self.udp_handle = 0;
         }
+        // L-6: 释放堆分配的 recv_buf
+        if (self.recv_buf) |buf| {
+            self.allocator.free(buf);
+            self.recv_buf = null;
+        }
+    }
+
+    /// L-6: 按需分配 recv_buf（惰性分配，首次使用时创建）
+    fn ensureRecvBuf(self: *UdpTransport) ![]u8 {
+        if (self.recv_buf) |buf| return buf;
+        const buf = try self.allocator.alloc(u8, RECV_BUF_SIZE);
+        self.recv_buf = buf;
+        return buf;
     }
 
     pub fn sendTo(self: *UdpTransport, dst_ip: u32, dst_port: u16, data: []const u8) !usize {
@@ -129,13 +148,14 @@ pub const UdpTransport = struct {
     }
 
     pub fn recvDatagram(self: *UdpTransport) !UdpDatagramView {
+        const buf = try self.ensureRecvBuf();
         if (self.provider) |p| {
             if (p.vtable.recvDatagram) |rd| {
                 return rd(p.ptr, self.udp_handle);
             }
-            return p.recv(self.udp_handle, &self.recv_buf);
+            return p.recv(self.udp_handle, buf);
         }
-        return self.recv(&self.recv_buf);
+        return self.recv(buf);
     }
 
     pub inline fn recvFrom(self: *UdpTransport, out: []u8) !UdpDatagramView {

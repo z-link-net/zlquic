@@ -77,6 +77,7 @@ pub const Stream = struct {
     // FIN 状态
     fin_received: bool = false,
     fin_sent: bool = false,
+    fin_submitted: bool = false,
 
     // 用户上下文指针
     user_data: ?*anyopaque = null,
@@ -146,7 +147,7 @@ pub const Stream = struct {
 
         // 单次扫描：消费所有 <= rx_contiguous_offset 的分段，前移保留其余分段
         var write_idx: usize = 0;
-        for (self.buffered_chunks.items) |*chunk| {
+        for (self.buffered_chunks.items, 0..) |*chunk, i| {
             if (chunk.offset <= self.rx_contiguous_offset) {
                 // 可消费
                 if (chunk.offset + chunk.data.len > self.rx_contiguous_offset) {
@@ -164,7 +165,7 @@ pub const Stream = struct {
                 self.allocator.free(chunk.data);
             } else {
                 // 保留：前移到 write_idx 位置
-                if (write_idx != @intFromPtr(chunk) - @intFromPtr(&self.buffered_chunks.items[0])) {
+                if (write_idx != i) {
                     self.buffered_chunks.items[write_idx] = chunk.*;
                 }
                 write_idx += 1;
@@ -380,6 +381,8 @@ pub const Stream = struct {
         self.tx_buf.clearRetainingCapacity();
         self.inline_tx_len = 0;
         self.tx_sent_offset = 0;
+        self.fin_sent = false;
+        self.fin_submitted = false;
     }
 };
 

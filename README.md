@@ -107,7 +107,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 | `quic/connection.zig` | ✅ 完成 | QUIC 连接状态机 |
 | `quic/stream.zig` | ✅ 完成 | QUIC 流管理 |
 | `http3/server.zig` | ✅ 完成 | HTTP/3 服务器（帧编解码 + 响应模板） |
-| `http3/client.zig` | ✅ 完成 | HTTP/3 客户端 |
+| `http3/client.zig` | ✅ 完成 | HTTP/3 客户端（请求编码 + 响应解析 + 控制流/QPACK 流初始化） |
 | `http3/qpack.zig` | ✅ 完成 | QPACK 编解码（99 项静态表 + 首字符分发 + Comptime Huffman Trie） |
 
 ## 设计原则

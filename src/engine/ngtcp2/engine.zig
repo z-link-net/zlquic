@@ -27,13 +27,6 @@ pub var global_initial_crypto_ctx: c.ngtcp2_crypto_ctx = blk: {
     break :blk ctx;
 };
 
-/// 全局 TLS 握手提供者（由 zlcore 在引擎初始化时设置）
-/// 保留声明以兼容外部引用，实际使用 engine.tls_handshake_provider 实例字段
-pub var global_tls_handshake_provider: ?tp.TlsHandshakeProvider = null;
-
-/// 临时诊断：TX 报文落盘计数
-pub var count_pkt_log = std.atomic.Value(u64).init(0);
-
 pub const KeyMaterial = struct {
     key: [32]u8,
     iv: [12]u8,
@@ -78,10 +71,20 @@ pub const ConnectionContext = struct {
     handshake_state: ?*anyopaque = null,
     handshake_keys_installed: bool = false,
     handshake_complete: bool = false,
+    secondary_cids: std.ArrayListUnmanaged(trait.ConnectionId) = .{ .items = &.{}, .capacity = 0 },
 
     // 网络路径地址结构体缓存（避免悬空指针并确保 sa_family 为 AF_INET）
     local_sa: c.struct_sockaddr_in = undefined,
     remote_sa: c.struct_sockaddr_in = undefined,
+
+    last_ts: c.ngtcp2_tstamp = 0,
+
+    pub fn getMonotonicTs(self: *ConnectionContext) c.ngtcp2_tstamp {
+        const now = nanoTimestamp();
+        const ts = @max(now, self.last_ts);
+        self.last_ts = ts;
+        return ts;
+    }
 
     pub fn initPath(self: *ConnectionContext, path: *c.ngtcp2_path) void {
         initNgtcp2Path(
@@ -136,6 +139,16 @@ pub const Ngtcp2Engine = struct {
 
     // 活跃 TX 连接队列：仅包含有待发送数据的连接，避免全量扫描
     tx_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
+    tx_pending_set: std.AutoHashMapUnmanaged(*ConnectionContext, void) = .{},
+
+    // 活跃 H3 连接队列：仅包含有待处理 HTTP/3 流的连接，避免全量扫描
+    h3_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
+    h3_pending_set: std.AutoHashMapUnmanaged(*ConnectionContext, void) = .{},
+
+    // 待超时检查连接队列：仅包含需要 checkAndHandleAllExpiries 处理的连接
+    // 由 ingestPacket 在报文处理后将连接入队，避免全量遍历 connections HashMap
+    expiry_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
+    expiry_pending_set: std.AutoHashMapUnmanaged(*ConnectionContext, void) = .{},
 
     // 加密提供者（由 zlcore 注入或内部默认提供）
     crypto_provider: cp.CryptoProvider,
@@ -177,8 +190,8 @@ pub const Ngtcp2Engine = struct {
             .owned_crypto_provider = null,
         };
 
-        // 注册全局 CryptoProvider（供 ngtcp2 C 回调使用）
-        crypto.setCryptoProvider(crypto_provider);
+        // L-1: 不再设置全局 CryptoProvider；encrypt/decrypt/hp_mask 回调
+        // 通过 native_handle 中的 AeadCtxWrapper/HpCtxWrapper 获取 provider
 
         // Initialize ALL callbacks to avoid undefined behavior
         @memset(std.mem.asBytes(&self.callbacks), 0);
@@ -258,6 +271,11 @@ pub const Ngtcp2Engine = struct {
         }
         self.connections.deinit();
         self.tx_pending_conns.deinit(self.allocator);
+        self.tx_pending_set.deinit(self.allocator);
+        self.h3_pending_conns.deinit(self.allocator);
+        self.h3_pending_set.deinit(self.allocator);
+        self.expiry_pending_conns.deinit(self.allocator);
+        self.expiry_pending_set.deinit(self.allocator);
         if (self.owned_crypto_provider) |dp| {
             dp.destroy();
             self.owned_crypto_provider = null;
@@ -320,7 +338,9 @@ pub const Ngtcp2Engine = struct {
         c.ngtcp2_settings_default_versioned(c.NGTCP2_SETTINGS_VERSION, &settings);
         c.ngtcp2_transport_params_default_versioned(c.NGTCP2_TRANSPORT_PARAMS_VERSION, &params);
         settings.log_printf = null;
-        settings.initial_ts = nanoTimestamp();
+        const init_ts = nanoTimestamp();
+        ctx.last_ts = init_ts;
+        settings.initial_ts = init_ts;
         settings.handshake_timeout = 5 * std.time.ns_per_s;
 
         params.initial_max_streams_bidi = self.config.max_streams_bidi;
@@ -352,8 +372,11 @@ pub const Ngtcp2Engine = struct {
 
         // RFC 9000 §18.2: 服务端运输参数必须携带 original_destination_connection_id
         // （客户端首个 Initial 的 DCID）与 initial_source_connection_id（本端 SCID）。
+        // ngtcp2_conn_server_new 要求 params.initial_scid_present 传入 0（内部会根据 scid 自动填充并置 1）
         params.original_dcid = orig_dcid;
+        params.original_dcid_present = 1;
         params.initial_scid = scid;
+        params.initial_scid_present = 0;
 
         var path: c.ngtcp2_path = undefined;
         ctx.initPath(&path);
@@ -416,6 +439,10 @@ pub const Ngtcp2Engine = struct {
             if (ctx.owned_quic_conn and ctx.quic_conn != null) {
                 ctx.quic_conn.?.deinit();
             }
+            for (ctx.secondary_cids.items) |scid| {
+                _ = self.connections.remove(scid);
+            }
+            ctx.secondary_cids.deinit(self.allocator);
             c.ngtcp2_conn_del(ctx.conn);
             self.allocator.destroy(ctx);
         }
@@ -470,7 +497,7 @@ pub const Ngtcp2Engine = struct {
         ctx.initPath(&path);
 
         // Call ngtcp2 to ingest the packet
-        const ts: c.ngtcp2_tstamp = nanoTimestamp();
+        const ts: c.ngtcp2_tstamp = ctx.getMonotonicTs();
         const read_rv = c.ngtcp2_conn_read_pkt(ctx.conn, &path, null, data.ptr, data.len, ts);
         if (read_rv < 0) {
             if (read_rv == c.NGTCP2_ERR_DRAINING or read_rv == c.NGTCP2_ERR_CLOSING or read_rv == c.NGTCP2_ERR_DISCARD_PKT) {
@@ -497,29 +524,33 @@ pub const Ngtcp2Engine = struct {
         const ctx = (try self.ingestPacket(data, addr)) orelse return;
         _ = self.processConnectionHttp3Streams(ctx) catch 0;
         _ = self.driveConnectionTx(ctx, sender) catch {};
+        // 标记连接需要超时检查
+        self.markExpiryPending(ctx);
     }
 
     /// 为指定连接写出一个完整的待发送 UDP 数据包
     pub fn writePacket(self: *Ngtcp2Engine, ctx: *ConnectionContext, out_buf: []u8) !?usize {
         _ = self;
         if (out_buf.len < 1200) return error.BufferTooSmall;
-        if (c.ngtcp2_conn_is_in_closing_period(ctx.conn) != 0 or c.ngtcp2_conn_is_in_draining_period(ctx.conn) != 0) {
+        if (c.ngtcp2_conn_in_closing_period(ctx.conn) != 0 or c.ngtcp2_conn_in_draining_period(ctx.conn) != 0) {
             return null;
         }
 
-        const ts: c.ngtcp2_tstamp = nanoTimestamp();
+        const ts: c.ngtcp2_tstamp = ctx.getMonotonicTs();
         var path: c.ngtcp2_path = undefined;
         ctx.initPath(&path);
 
-        // 1. 如果有关联的 quic_conn 且存在待发流数据，优先调用 writev_stream
+        // 1. 如果有关联的 quic_conn，通过活跃 TX 流队列轮转调度待发流数据
         if (ctx.quic_conn) |qc| {
-            var iter = qc.streams.iterator();
-            while (iter.next()) |entry| {
-                const stream = entry.value_ptr.*;
+            var stream_attempts = qc.tx_pending_streams.items.len;
+            while (stream_attempts > 0) : (stream_attempts -= 1) {
+                const stream_id = qc.getNextTxStream() orelse break;
+                const stream = qc.getStream(stream_id) orelse continue;
                 const pending = stream.getPendingTxData();
-                if (pending.len > 0 or stream.fin_sent) {
+                const need_fin = stream.fin_sent and !stream.fin_submitted;
+                if (pending.len > 0 or need_fin) {
                     var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
-                    if (stream.fin_sent) {
+                    if (need_fin) {
                         flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
                     }
 
@@ -547,17 +578,25 @@ pub const Ngtcp2Engine = struct {
                         if (pdatalen > 0) {
                             stream.consumePendingTx(@intCast(pdatalen));
                         }
+                        if (need_fin and pdatalen >= 0 and (pdatalen == @as(c.ngtcp2_ssize, @intCast(pending.len)) or pending.len == 0)) {
+                            stream.fin_submitted = true;
+                        }
                         qc.packets_sent += 1;
                         qc.bytes_sent += @intCast(nwrite);
                         return @intCast(nwrite);
+                    } else if (nwrite == c.NGTCP2_ERR_STREAM_SHUT_WR or nwrite == c.NGTCP2_ERR_STREAM_NOT_FOUND) {
+                        // 流在底层 ngtcp2 已处于不可写状态，清理并移出待发队列
+                        stream.fin_submitted = true;
+                        qc.removeStreamFromTxPending(stream.id);
+                    } else if (nwrite == 0) {
+                        // 拥塞控制、抗放大限制或发送窗口耗尽，本轮无法写出更多流数据，终止流扫描
+                        break;
                     }
                 }
             }
         }
 
         // 2. 发送握手、ACK 或控制报文（ngtcp2_conn_write_pkt_versioned）
-
-        std.log.debug("[QUIC_TRACE] calling ngtcp2_conn_write_pkt_versioned", .{});
         const nwrite = c.ngtcp2_conn_write_pkt_versioned(
             ctx.conn,
             &path,
@@ -567,14 +606,12 @@ pub const Ngtcp2Engine = struct {
             out_buf.len,
             ts,
         );
-        std.log.debug("[QUIC_TRACE] ngtcp2_conn_write_pkt_versioned returned nwrite={}", .{nwrite});
 
         if (nwrite > 0) {
             if (ctx.quic_conn) |qc| {
                 qc.packets_sent += 1;
                 qc.bytes_sent += @intCast(nwrite);
             }
-            std.log.debug("[QUIC_PKT_TX] len={} first={any}", .{ nwrite, out_buf[0..@min(@as(usize, @intCast(nwrite)), 48)] });
             return @intCast(nwrite);
         } else {
             return null;
@@ -594,7 +631,8 @@ pub const Ngtcp2Engine = struct {
     /// 处理连接的超时事件
     pub fn handleExpiry(self: *Ngtcp2Engine, ctx: *ConnectionContext, now_ts: ?c.ngtcp2_tstamp) !bool {
         _ = self;
-        const ts = now_ts orelse nanoTimestamp();
+        const ts = if (now_ts) |nt| @max(nt, ctx.last_ts) else ctx.getMonotonicTs();
+        ctx.last_ts = ts;
         const expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         if (expiry != std.math.maxInt(u64) and ts >= expiry) {
             const rv = c.ngtcp2_conn_handle_expiry(ctx.conn, ts);
@@ -615,16 +653,20 @@ pub const Ngtcp2Engine = struct {
         return false;
     }
 
-    /// 扫描引擎中所有连接并处理超时，对发生超时/PTO的连接即时驱动 TX，避免全表盲目扫描
+    /// 扫描待超时检查的连接并处理超时，对发生超时/PTO的连接即时驱动 TX
+    /// 仅扫描 expiry_pending_conns 活跃队列，避免全量遍历 connections HashMap
     pub fn checkAndHandleAllExpiries(self: *Ngtcp2Engine, now_ts: ?c.ngtcp2_tstamp, sender: anytype) usize {
         const ts = now_ts orelse nanoTimestamp();
         var expired_count: usize = 0;
+        if (self.expiry_pending_conns.items.len == 0) return 0;
+
         var to_remove = std.ArrayListUnmanaged(trait.ConnectionId){ .items = &.{}, .capacity = 0 };
         defer to_remove.deinit(self.allocator);
 
-        var iter = self.connections.iterator();
-        while (iter.next()) |entry| {
-            const ctx = entry.value_ptr.*;
+        var i: usize = 0;
+        var write_idx: usize = 0;
+        while (i < self.expiry_pending_conns.items.len) : (i += 1) {
+            const ctx = self.expiry_pending_conns.items[i];
             var is_closed = false;
             if (ctx.quic_conn) |qc| {
                 if (qc.state == .closed) is_closed = true;
@@ -632,6 +674,7 @@ pub const Ngtcp2Engine = struct {
 
             if (is_closed) {
                 to_remove.append(self.allocator, ctx.cid) catch {};
+                _ = self.expiry_pending_set.remove(ctx);
                 expired_count += 1;
                 continue;
             }
@@ -640,6 +683,7 @@ pub const Ngtcp2Engine = struct {
                 error.IdleTimeout, error.HandshakeTimeout, error.ExpiryHandlingFailed => {
                     expired_count += 1;
                     to_remove.append(self.allocator, ctx.cid) catch {};
+                    _ = self.expiry_pending_set.remove(ctx);
                     continue;
                 },
             };
@@ -648,8 +692,15 @@ pub const Ngtcp2Engine = struct {
                 if (@TypeOf(sender) != @TypeOf(null)) {
                     _ = self.driveConnectionTx(ctx, sender) catch {};
                 }
+                // 仍有后续 expiry 需要检查，保留在队列中
+                self.expiry_pending_conns.items[write_idx] = ctx;
+                write_idx += 1;
+            } else {
+                // 无更多超时事件，从队列和 set 中移除
+                _ = self.expiry_pending_set.remove(ctx);
             }
         }
+        self.expiry_pending_conns.items.len = write_idx;
 
         for (to_remove.items) |cid| {
             self.closeConnection(cid);
@@ -660,32 +711,13 @@ pub const Ngtcp2Engine = struct {
 
     /// 驱动单个连接的 TX 发送队列
     pub fn driveConnectionTx(self: *Ngtcp2Engine, ctx: *ConnectionContext, sender: anytype) !usize {
-        // 清理已关闭且待发数据已清空的流，避免 qc.streams 持续膨胀导致 O(N) 性能退化
+        // 清理已关闭且待发数据已清空的流（从 closed_stream_ids 队列消费，O(closed) 而非 O(all)）
         if (ctx.quic_conn) |qc| {
-            var to_prune: [32]i64 = undefined;
-            while (true) {
-                var prune_cnt: usize = 0;
-                var chk_iter = qc.streams.iterator();
-                while (chk_iter.next()) |entry| {
-                    const s = entry.value_ptr.*;
-                    if (s.state == .closed and s.getPendingTxData().len == 0) {
-                        if (qc.control_stream_id == null or s.id != qc.control_stream_id.?) {
-                            to_prune[prune_cnt] = s.id;
-                            prune_cnt += 1;
-                            if (prune_cnt == to_prune.len) break;
-                        }
-                    }
-                }
-                for (to_prune[0..prune_cnt]) |id| {
-                    qc.closeStream(id);
-                }
-                if (prune_cnt < to_prune.len) break;
-            }
+            qc.drainClosedStreams();
         }
 
         var pkt_buf: [1500]u8 = undefined;
         var count: usize = 0;
-        const ts: c.ngtcp2_tstamp = nanoTimestamp();
         while (try self.writePacket(ctx, &pkt_buf)) |len| {
             _ = sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, pkt_buf[0..len]) catch |err| {
                 if (err == error.WouldBlock) break;
@@ -696,7 +728,7 @@ pub const Ngtcp2Engine = struct {
             if (count >= 128) break;
         }
         if (count > 0) {
-            c.ngtcp2_conn_update_pkt_tx_time(ctx.conn, ts);
+            c.ngtcp2_conn_update_pkt_tx_time(ctx.conn, ctx.getMonotonicTs());
         }
         return count;
     }
@@ -717,20 +749,34 @@ pub const Ngtcp2Engine = struct {
                 // 仍有待发送数据，保留在队列中
                 self.tx_pending_conns.items[write_idx] = ctx;
                 write_idx += 1;
+            } else {
+                // 无更多数据，从队列和 set 中移除
+                _ = self.tx_pending_set.remove(ctx);
             }
-            // sent == 0 表示无更多数据，不保留（从队列移除）
         }
         self.tx_pending_conns.items.len = write_idx;
         return total;
     }
 
-    /// 标记连接有待发送数据，加入活跃 TX 队列
+    /// 标记连接有待发送数据，加入活跃 TX 队列（O(1) 去重）
     pub fn markTxBusy(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
-        // 避免重复入队
-        for (self.tx_pending_conns.items) |item| {
-            if (item == ctx) return;
-        }
-        self.tx_pending_conns.append(self.allocator, ctx) catch {};
+        if (self.tx_pending_set.contains(ctx)) return;
+        self.tx_pending_conns.append(self.allocator, ctx) catch return;
+        self.tx_pending_set.put(self.allocator, ctx, {}) catch {};
+    }
+
+    /// 标记连接有待处理 HTTP/3 流，加入活跃 H3 队列（O(1) 去重）
+    pub fn markH3Pending(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
+        if (self.h3_pending_set.contains(ctx)) return;
+        self.h3_pending_conns.append(self.allocator, ctx) catch return;
+        self.h3_pending_set.put(self.allocator, ctx, {}) catch {};
+    }
+
+    /// 标记连接需要超时检查，加入待超时队列（O(1) 去重）
+    pub fn markExpiryPending(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
+        if (self.expiry_pending_set.contains(ctx)) return;
+        self.expiry_pending_conns.append(self.allocator, ctx) catch return;
+        self.expiry_pending_set.put(self.allocator, ctx, {}) catch {};
     }
 
     /// 处理单个 QUIC 连接中的活跃 HTTP/3 流
@@ -745,15 +791,23 @@ pub const Ngtcp2Engine = struct {
                         var ctrl_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
                         defer ctrl_bytes.deinit(self.allocator);
                         if (http3_server.encodeControlStreamInit(&ctrl_bytes, self.allocator)) {
-                            _ = ctrl_stream.write(ctrl_bytes.items) catch {};
-                        } else |_| {}
-                    } else |_| {}
+                            _ = ctrl_stream.write(ctrl_bytes.items) catch |err| {
+                                std.log.debug("[H3_CTRL_STREAM] write failed: {any}", .{err});
+                            };
+                            qc.markStreamTxPending(stream_id);
+                        } else |err| {
+                            std.log.debug("[H3_CTRL_STREAM] encodeControlStreamInit failed: {any}", .{err});
+                        }
+                    } else |err| {
+                        std.log.debug("[H3_CTRL_STREAM] initHttp3ControlStream failed: {any}", .{err});
+                    }
                 }
             }
 
-            var stream_iter = qc.streams.iterator();
-            while (stream_iter.next()) |s_entry| {
-                const stream = s_entry.value_ptr.*;
+            // L-4: 仅扫描 h3_pending_streams 活跃队列，避免全量遍历 streams HashMap
+            const pending_stream_ids = qc.drainH3PendingStreams();
+            for (pending_stream_ids) |sid| {
+                const stream = qc.getStream(sid) orelse continue;
                 // RFC 9000 §2.1 & RFC 9114 §4.1:
                 // HTTP/3 请求流必须是客户端发起的双向流 (stream.id & 0x03 == 0)
                 // 单向流 (stream.id & 0x02 != 0) 为 Control/QPACK 流，不作为请求解析
@@ -830,6 +884,8 @@ pub const Ngtcp2Engine = struct {
                         _ = try stream.write(tmpl);
                         stream.close();
                         stream.user_data = @ptrFromInt(1);
+                        self.markTxBusy(ctx);
+                        qc.markStreamTxPending(stream.id);
                         handled_count += 1;
                         continue;
                     }
@@ -847,7 +903,7 @@ pub const Ngtcp2Engine = struct {
                         if (err == error.OutOfMemory) {
                             // FBA 溢出，回退到引擎 allocator
                             resp_used_fba = false;
-                            resp_bytes = .{};
+                            resp_bytes = .{ .items = &.{}, .capacity = 0 };
                             http3_server.encodeResponse(.{
                                 .status = resp_status,
                                 .headers = resp_headers_slice,
@@ -868,6 +924,7 @@ pub const Ngtcp2Engine = struct {
                     stream.user_data = @ptrFromInt(1);
                     // 标记连接有待发送数据，加入活跃 TX 队列
                     self.markTxBusy(ctx);
+                    qc.markStreamTxPending(stream.id);
                     handled_count += 1;
                 }
             }
@@ -875,13 +932,27 @@ pub const Ngtcp2Engine = struct {
         return handled_count;
     }
 
-    /// 处理所有 QUIC 连接中的活跃 HTTP/3 流
+    /// 处理所有活跃 QUIC 连接中的 HTTP/3 流（仅扫描活跃 H3 队列）
     pub fn processHttp3Streams(self: *Ngtcp2Engine) !usize {
         var handled_count: usize = 0;
-        var iter = self.connections.iterator();
-        while (iter.next()) |entry| {
-            handled_count += try self.processConnectionHttp3Streams(entry.value_ptr.*);
+        if (self.h3_pending_conns.items.len == 0) return 0;
+
+        var i: usize = 0;
+        var write_idx: usize = 0;
+        while (i < self.h3_pending_conns.items.len) : (i += 1) {
+            const ctx = self.h3_pending_conns.items[i];
+            const handled = try self.processConnectionHttp3Streams(ctx);
+            handled_count += handled;
+            if (handled > 0) {
+                // 仍有待处理流，保留在队列中
+                self.h3_pending_conns.items[write_idx] = ctx;
+                write_idx += 1;
+            } else {
+                // 无更多流数据，从队列和 set 中移除
+                _ = self.h3_pending_set.remove(ctx);
+            }
         }
+        self.h3_pending_conns.items.len = write_idx;
         return handled_count;
     }
 
@@ -925,6 +996,37 @@ fn encodeTransportParams(conn: *c.ngtcp2_conn, out: []u8) !usize {
     return @intCast(n);
 }
 
+fn extractClientTransportParams(ch_data: []const u8) ?[]const u8 {
+    if (ch_data.len < 4) return null;
+    if (ch_data[0] != 0x01) return null; // ClientHello
+    var pos: usize = 4;
+    if (ch_data.len < pos + 2 + 32 + 1) return null;
+    pos += 2 + 32; // skip legacy_version + random
+    const sid_len = ch_data[pos];
+    pos += 1 + sid_len;
+    if (ch_data.len < pos + 2) return null;
+    const cs_len = std.mem.readInt(u16, ch_data[pos..][0..2], .big);
+    pos += 2 + cs_len;
+    if (ch_data.len < pos + 1) return null;
+    const comp_len = ch_data[pos];
+    pos += 1 + comp_len;
+    if (ch_data.len < pos + 2) return null;
+    const ext_total_len = std.mem.readInt(u16, ch_data[pos..][0..2], .big);
+    pos += 2;
+    const ext_end = @min(ch_data.len, pos + ext_total_len);
+    while (pos + 4 <= ext_end) {
+        const ext_type = std.mem.readInt(u16, ch_data[pos..][0..2], .big);
+        const ext_len = std.mem.readInt(u16, ch_data[pos + 2 ..][0..2], .big);
+        pos += 4;
+        if (pos + ext_len > ext_end) break;
+        if (ext_type == 0x0039 or ext_type == 0xffa5) {
+            return ch_data[pos .. pos + ext_len];
+        }
+        pos += ext_len;
+    }
+    return null;
+}
+
 /// recvCryptoDataCallback: 处理 TLS 握手加密数据
 ///
 /// QUIC TLS 1.3 握手流程（RFC 9001 §4.2 + RFC 8446）：
@@ -935,7 +1037,7 @@ fn encodeTransportParams(conn: *c.ngtcp2_conn, out: []u8) !usize {
 ///      安装应用密钥并标记握手完成。
 fn recvCryptoDataCallback(
     conn: ?*c.ngtcp2_conn,
-    encryption_level: c.ngtcp2_crypto_level,
+    encryption_level: c.ngtcp2_encryption_level,
     offset: u64,
     data: [*c]const u8,
     datalen: usize,
@@ -950,7 +1052,7 @@ fn recvCryptoDataCallback(
     };
     std.log.debug("[H3_HANDSHAKE] recv_crypto_data level={} offset={} len={}", .{ @as(u32, encryption_level), offset, datalen });
 
-    if (encryption_level == c.NGTCP2_CRYPTO_LEVEL_INITIAL) {
+    if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_INITIAL) {
         // 缓冲 ClientHello（按 offset 拼接）
         if (ctx.ch_received) return 0;
         const cur_len = ctx.ch_buf.items.len;
@@ -964,6 +1066,26 @@ fn recvCryptoDataCallback(
         if (ch_data.len < 4 + ch_len) return 0; // 等待完整 ClientHello
 
         ctx.ch_received = true;
+
+        // RFC 9000: 必须在 encodeTransportParams 之前将客户端传输参数传给 ngtcp2，
+        // 以便 ngtcp2 确定协商版本 (chosen_version) 并正确设置本端传输参数中的版本协商信息。
+        if (extractClientTransportParams(ch_data[0 .. 4 + ch_len])) |ctp| {
+            const dec_rv = c.ngtcp2_conn_decode_and_set_remote_transport_params(conn.?, ctp.ptr, ctp.len);
+            if (dec_rv != 0) {
+                std.log.err("[H3_HANDSHAKE] pre-decode client_transport_params failed: {}", .{dec_rv});
+            }
+        }
+
+        // 确保本端传输参数包含 initial_scid（RFC 9000 §18.2）
+        const local_params_ptr = c.ngtcp2_conn_get_local_transport_params2(conn.?);
+        var cur_params = local_params_ptr.*;
+        cur_params.initial_scid.datalen = ctx.cid.len;
+        @memcpy(cur_params.initial_scid.data[0..ctx.cid.len], ctx.cid.data[0..ctx.cid.len]);
+        cur_params.initial_scid_present = 1;
+        const set_tp_rv = c.ngtcp2_conn_set_local_transport_params(conn.?, &cur_params);
+        if (set_tp_rv != 0) {
+            std.log.err("[H3_HANDSHAKE] set_local_transport_params failed: {}", .{set_tp_rv});
+        }
 
         // 编码服务端 QUIC 传输参数（RFC 9000 §18.2）
         var tp_buf: [256]u8 = undefined;
@@ -983,19 +1105,16 @@ fn recvCryptoDataCallback(
         ctx.handshake_state = flight.state;
         flight.state = null; // Transfer ownership to ctx.handshake_state so defer freeFlight does not free it early
 
-        // 解码客户端 QUIC 传输参数并更新 ngtcp2 协商版本与对端状态
+        // 若前置未匹配到，再次尝试从 flight 解码客户端传输参数
         if (flight.client_transport_params) |ctp| {
-            const dec_rv = c.ngtcp2_conn_decode_remote_transport_params(conn.?, ctp.ptr, ctp.len);
-            if (dec_rv != 0) return dec_rv;
-        } else {
-            std.log.err("[H3_HANDSHAKE] warning: no client_transport_params found in ClientHello", .{});
+            _ = c.ngtcp2_conn_decode_and_set_remote_transport_params(conn.?, ctp.ptr, ctp.len);
         }
 
         // 提交 ServerHello 到 INITIAL 级 CRYPTO 流
         if (flight.server_hello.len > 0) {
             const rv = c.ngtcp2_conn_submit_crypto_data(
                 conn.?,
-                c.NGTCP2_CRYPTO_LEVEL_INITIAL,
+                c.NGTCP2_ENCRYPTION_LEVEL_INITIAL,
                 flight.server_hello.ptr,
                 flight.server_hello.len,
             );
@@ -1018,7 +1137,7 @@ fn recvCryptoDataCallback(
         if (flight.handshake_flight.len > 0) {
             const rv = c.ngtcp2_conn_submit_crypto_data(
                 conn.?,
-                c.NGTCP2_CRYPTO_LEVEL_HANDSHAKE,
+                c.NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE,
                 flight.handshake_flight.ptr,
                 flight.handshake_flight.len,
             );
@@ -1028,7 +1147,7 @@ fn recvCryptoDataCallback(
         return 0;
     }
 
-    if (encryption_level == c.NGTCP2_CRYPTO_LEVEL_HANDSHAKE) {
+    if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE) {
         // 缓冲客户端 Finished（应包含完整 0x14 消息）
         ctx.client_finished_buf.appendSlice(engine.allocator, data[0..datalen]) catch return c.NGTCP2_ERR_NOMEM;
         const fin = ctx.client_finished_buf.items;
@@ -1055,11 +1174,11 @@ fn recvCryptoDataCallback(
         if (ctx.quic_conn) |qc| {
             qc.state = .established;
         }
-        c.ngtcp2_conn_handshake_completed(conn.?);
+        c.ngtcp2_conn_tls_handshake_completed(conn.?);
         return 0;
     }
 
-    if (encryption_level == c.NGTCP2_CRYPTO_LEVEL_APPLICATION) {
+    if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_1RTT) {
         return c.NGTCP2_ERR_CRYPTO;
     }
 
@@ -1092,6 +1211,7 @@ fn streamCloseCallback(
     if (ctx.quic_conn) |qc| {
         if (qc.getStream(stream_id)) |s| {
             s.state = .closed;
+            qc.markStreamClosed(stream_id);
         }
     }
     if (conn) |c_conn| {
@@ -1126,6 +1246,13 @@ fn recvStreamDataCallback(
         } else if (fin) {
             stream.ingestRxDataAtOffset(offset, "", true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         }
+        // L-4: 标记特定流有待解析的 H3 请求数据，避免 processConnectionHttp3Streams 全量遍历
+        // 仅对客户端发起的双向流 (stream_id & 0x03 == 0) 标记，过滤控制流/QPACK 流
+        if ((stream_id & 0x03) == 0) {
+            qc.markH3StreamPending(stream_id);
+        }
+        // 标记连接有 HTTP/3 流数据待处理，加入活跃 H3 队列
+        ctx.engine.markH3Pending(ctx);
     }
     return 0;
 }
@@ -1147,10 +1274,16 @@ fn getNewConnectionIdCallback(
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     _ = conn;
-    _ = user_data;
     if (cid) |c_cid| {
-        c_cid.datalen = @intCast(cidlen);
-        getRandomBytes(c_cid.data[0..cidlen]);
+        const actual_len = @min(cidlen, 8);
+        c_cid.datalen = @intCast(actual_len);
+        getRandomBytes(c_cid.data[0..actual_len]);
+        if (user_data) |ud| {
+            const ctx: *ConnectionContext = @ptrCast(@alignCast(ud));
+            const new_conn_id = trait.ConnectionId.init(c_cid.data[0..actual_len]);
+            ctx.engine.connections.put(new_conn_id, ctx) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            ctx.secondary_cids.append(ctx.engine.allocator, new_conn_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        }
     }
     getRandomBytes(token[0..16]);
     return 0;
@@ -1207,8 +1340,9 @@ fn updateKeyCallback(
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     _ = conn;
-    _ = user_data;
-    const provider = crypto.global_crypto orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    // 通过 user_data 获取 engine 实例的 crypto_provider，避免依赖全局变量
+    const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data orelse return c.NGTCP2_ERR_CALLBACK_FAILURE));
+    const provider = ctx.engine.crypto_provider;
     if (rx_secret == null or tx_secret == null or current_rx_secret == null or current_tx_secret == null or secretlen != 32) {
         return c.NGTCP2_ERR_CALLBACK_FAILURE;
     }
@@ -1266,8 +1400,11 @@ fn removeConnectionIdCallback(
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     _ = conn;
-    _ = cid;
-    _ = user_data;
+    if (cid != null and user_data != null) {
+        const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data.?));
+        const rem_cid = trait.ConnectionId.init(cid.*.data[0..cid.*.datalen]);
+        _ = ctx.engine.connections.remove(rem_cid);
+    }
     return 0;
 }
 
@@ -1279,11 +1416,12 @@ fn recvClientInitialCallback(
     dcid: ?*const c.ngtcp2_cid,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = user_data;
     std.log.debug("[RECV_INITIAL_CALLBACK] enter conn={any} dcid={any}", .{ conn != null, dcid != null });
     if (conn == null or dcid == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
-    const provider = crypto.global_crypto orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    // 通过 user_data 获取 engine 实例的 crypto_provider，避免依赖全局变量
+    const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data orelse return c.NGTCP2_ERR_CALLBACK_FAILURE));
+    const provider = ctx.engine.crypto_provider;
     const cid_ptr = dcid.?;
     const cid_slice = cid_ptr.*.data[0..cid_ptr.*.datalen];
 

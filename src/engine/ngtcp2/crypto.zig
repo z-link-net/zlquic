@@ -9,19 +9,37 @@
 // ngtcp2 回调适配：
 //   - ngtcp2 要求 C ABI 回调函数，此处负责将 ngtcp2 回调参数
 //     转换为 CryptoProvider 接口调用，再将结果写回 ngtcp2 期望的格式
+//
+// L-1 修复：encryptCallback/decryptCallback/hpMaskCallback 不再依赖 global_crypto 全局变量。
+//   ngtcp2 encrypt/decrypt/hp_mask 回调签名不传 user_data，且 ngtcp2 无 get_user_data API。
+//   方案：将 CryptoProvider 与 AeadCtx/HpCtx 打包到 AeadCtxWrapper/HPCtxWrapper 结构体中，
+//   通过 native_handle 指针传递，回调从 native_handle 获取包装结构体再获取 CryptoProvider。
 
 const std = @import("std");
 const binding = @import("binding.zig");
 pub const c = binding.c;
 const cp = @import("../../crypto_provider.zig");
 
-/// 全局 CryptoProvider 实例（由 zlcore 在引擎初始化时设置）
-/// ngtcp2 回调是 C ABI 函数，无法携带 Zig 上下文，因此使用全局变量
-pub var global_crypto: ?cp.CryptoProvider = null;
+/// AEAD 上下文包装结构体：同时持有 CryptoProvider 和底层 AeadCtx
+/// 通过 native_handle 指针传递给 ngtcp2，回调从中提取 provider
+pub const AeadCtxWrapper = struct {
+    provider: cp.CryptoProvider,
+    aead_ctx: cp.AeadCtx,
+};
 
-/// 注册 CryptoProvider（由引擎初始化时调用）
+/// HP 上下文包装结构体：同时持有 CryptoProvider 和底层 HpCtx
+pub const HpCtxWrapper = struct {
+    provider: cp.CryptoProvider,
+    hp_ctx: cp.HpCtx,
+};
+
+/// 设置默认 CryptoProvider（仅用于 zlbench 等不使用引擎封装的场景）
+/// 在引擎模式（Ngtcp2Engine）下不再需要调用此函数
+pub var default_crypto: ?cp.CryptoProvider = null;
+
+/// 注册 CryptoProvider（向后兼容：zlbench 客户端模式仍需调用）
 pub fn setCryptoProvider(provider: cp.CryptoProvider) void {
-    global_crypto = provider;
+    default_crypto = provider;
 }
 
 // ============================================================================
@@ -31,6 +49,9 @@ pub fn setCryptoProvider(provider: cp.CryptoProvider) void {
 /// encryptCallback: 通过 CryptoProvider 执行 AEAD 加密
 ///
 /// ngtcp2 期望：密文写入 dest，16 字节 Tag 追加在密文后面
+///
+/// L-1 修复：从 aead_ctx.native_handle 获取 AeadCtxWrapper，从中提取 CryptoProvider，
+/// 不再依赖 global_crypto 全局变量。native_handle 由 createAeadCtx 创建。
 pub fn encryptCallback(
     dest: [*c]u8,
     aead: [*c]const c.ngtcp2_crypto_aead,
@@ -42,24 +63,30 @@ pub fn encryptCallback(
     ad: [*c]const u8,
     adlen: usize,
 ) callconv(.c) c_int {
-    if (aead_ctx == null or aead_ctx.*.native_handle == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    if (aead_ctx == null or aead_ctx.*.native_handle == null) {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     if (aead != null) {} // ngtcp2 传入的 AEAD 参数描述符，CryptoProvider 自带算法选择
-    const provider = global_crypto orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
-    // native_handle 存储的是 CryptoProvider.AeadCtx（通过 @intFromPtr 转换）
-    const aead_context: cp.AeadCtx = @ptrFromInt(@intFromPtr(aead_ctx.*.native_handle));
+    // L-1: 从 native_handle 提取 AeadCtxWrapper，获取 CryptoProvider
+    const wrapper: *AeadCtxWrapper = @ptrCast(@alignCast(aead_ctx.*.native_handle));
+    const provider = wrapper.provider;
+    const aead_context = wrapper.aead_ctx;
 
     const out_slice = dest[0 .. plaintextlen + cp.TAG_LEN];
     const pt_slice = plaintext[0..plaintextlen];
     const aad_slice = if (adlen > 0) ad[0..adlen] else &[_]u8{};
     const nonce_slice = nonce[0..noncelen];
 
-    const written = provider.aeadEncrypt(aead_context, out_slice, pt_slice, aad_slice, nonce_slice) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    _ = written;
+    _ = provider.aeadEncrypt(aead_context, out_slice, pt_slice, aad_slice, nonce_slice) catch {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    };
     return 0;
 }
 
 /// decryptCallback: 通过 CryptoProvider 执行 AEAD 解密
+///
+/// L-1 修复：从 aead_ctx.native_handle 获取 AeadCtxWrapper，从中提取 CryptoProvider。
 pub fn decryptCallback(
     dest: [*c]u8,
     aead: [*c]const c.ngtcp2_crypto_aead,
@@ -74,9 +101,11 @@ pub fn decryptCallback(
     if (aead != null) {}
     if (ciphertextlen < cp.TAG_LEN) return c.NGTCP2_ERR_DECRYPT;
     if (aead_ctx == null or aead_ctx.*.native_handle == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    const provider = global_crypto orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
-    const aead_context: cp.AeadCtx = @ptrFromInt(@intFromPtr(aead_ctx.*.native_handle));
+    // L-1: 从 native_handle 提取 AeadCtxWrapper，获取 CryptoProvider
+    const wrapper: *AeadCtxWrapper = @ptrCast(@alignCast(aead_ctx.*.native_handle));
+    const provider = wrapper.provider;
+    const aead_context = wrapper.aead_ctx;
 
     const plaintext_len = ciphertextlen - cp.TAG_LEN;
     const out_slice = dest[0..plaintext_len];
@@ -89,6 +118,8 @@ pub fn decryptCallback(
 }
 
 /// hpMaskCallback: 通过 CryptoProvider 生成 Header Protection 掩码
+///
+/// L-1 修复：从 hp_ctx.native_handle 获取 HpCtxWrapper，从中提取 CryptoProvider。
 pub fn hpMaskCallback(
     dest: [*c]u8,
     hp: [*c]const c.ngtcp2_crypto_cipher,
@@ -96,19 +127,25 @@ pub fn hpMaskCallback(
     sample: [*c]const u8,
 ) callconv(.c) c_int {
     _ = hp;
-    if (hp_ctx == null or hp_ctx.*.native_handle == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    const provider = global_crypto orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    if (hp_ctx == null or hp_ctx.*.native_handle == null) {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
 
-    const hp_context: cp.HpCtx = @ptrFromInt(@intFromPtr(hp_ctx.*.native_handle));
+    // L-1: 从 native_handle 提取 HpCtxWrapper，获取 CryptoProvider
+    const wrapper: *HpCtxWrapper = @ptrCast(@alignCast(hp_ctx.*.native_handle));
+    const provider = wrapper.provider;
+    const hp_context = wrapper.hp_ctx;
 
     var mask: [5]u8 = undefined;
-    provider.hpMask(hp_context, sample[0..16], &mask) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
-
+    provider.hpMask(hp_context, sample[0..16], &mask) catch {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    };
     @memcpy(dest[0..5], &mask);
     return 0;
 }
 
 /// deleteCryptoAeadCtxCallback: 通过 CryptoProvider 销毁 AEAD 上下文
+/// 同时释放 AeadCtxWrapper 包装结构体
 pub fn deleteCryptoAeadCtxCallback(
     conn: ?*c.ngtcp2_conn,
     aead_ctx: [*c]c.ngtcp2_crypto_aead_ctx,
@@ -116,15 +153,21 @@ pub fn deleteCryptoAeadCtxCallback(
 ) callconv(.c) void {
     _ = conn;
     _ = user_data;
-    const provider = global_crypto orelse return;
-    if (aead_ctx != null and aead_ctx.*.native_handle != null) {
-        const aead_context: cp.AeadCtx = @ptrFromInt(@intFromPtr(aead_ctx.*.native_handle));
-        provider.aeadDestroy(aead_context);
-        aead_ctx.*.native_handle = null;
-    }
+    if (aead_ctx == null or aead_ctx.*.native_handle == null) return;
+
+    // L-1: native_handle 指向 AeadCtxWrapper，需要先销毁 AeadCtx 再释放 wrapper
+    const wrapper: *AeadCtxWrapper = @ptrCast(@alignCast(aead_ctx.*.native_handle));
+    wrapper.provider.aeadDestroy(wrapper.aead_ctx);
+
+    // 使用 default_crypto 的 allocator 释放 wrapper（与 createAeadCtx 配对）
+    // wrapper 是通过 allocator.create() 分配的，但回调中没有 allocator。
+    // 方案：使用 C stdlib free（因为 wrapper 由 allocator.create 分配，底层是 malloc）
+    c_free(@ptrCast(wrapper));
+    aead_ctx.*.native_handle = null;
 }
 
 /// deleteCryptoCipherCtxCallback: 通过 CryptoProvider 销毁 HP 上下文
+/// 同时释放 HpCtxWrapper 包装结构体
 pub fn deleteCryptoCipherCtxCallback(
     conn: ?*c.ngtcp2_conn,
     cipher_ctx: [*c]c.ngtcp2_crypto_cipher_ctx,
@@ -132,12 +175,21 @@ pub fn deleteCryptoCipherCtxCallback(
 ) callconv(.c) void {
     _ = conn;
     _ = user_data;
-    const provider = global_crypto orelse return;
-    if (cipher_ctx != null and cipher_ctx.*.native_handle != null) {
-        const hp_context: cp.HpCtx = @ptrFromInt(@intFromPtr(cipher_ctx.*.native_handle));
-        provider.hpDestroy(hp_context);
-        cipher_ctx.*.native_handle = null;
-    }
+    if (cipher_ctx == null or cipher_ctx.*.native_handle == null) return;
+
+    // L-1: native_handle 指向 HpCtxWrapper
+    const wrapper: *HpCtxWrapper = @ptrCast(@alignCast(cipher_ctx.*.native_handle));
+    wrapper.provider.hpDestroy(wrapper.hp_ctx);
+
+    c_free(@ptrCast(wrapper));
+    cipher_ctx.*.native_handle = null;
+}
+
+/// C stdlib free（用于回调中释放 wrapper，因为回调没有 Zig allocator）
+extern "c" fn free(ptr: ?*anyopaque) void;
+
+fn c_free(ptr: ?*anyopaque) void {
+    free(ptr);
 }
 
 // ============================================================================
@@ -145,25 +197,59 @@ pub fn deleteCryptoCipherCtxCallback(
 // ============================================================================
 
 /// 通过 CryptoProvider 创建 AEAD 上下文，返回 ngtcp2 期望的 aead_ctx 结构
+/// L-1: 将 CryptoProvider 和 AeadCtx 打包到 AeadCtxWrapper 中，
+///       通过 native_handle 传递给 ngtcp2，回调从中提取 provider
 pub fn createAeadCtx(
     provider: cp.CryptoProvider,
     key: []const u8,
     is_encrypt: bool,
 ) ?c.ngtcp2_crypto_aead_ctx {
     _ = is_encrypt; // AEAD 上下文通常不区分加解密方向
-    const ctx = provider.aeadCreate(.aes_128_gcm, key, &[_]u8{0} ** 12) catch return null;
+    const aead_ctx = provider.aeadCreate(.aes_128_gcm, key, &[_]u8{0} ** 12) catch return null;
+
+    // 分配 wrapper（使用 C malloc，因为 deleteCryptoAeadCtxCallback 回调中没有 Zig allocator）
+    const wrapper_ptr: ?*AeadCtxWrapper = @ptrCast(@alignCast(c_malloc(@sizeOf(AeadCtxWrapper))));
+    if (wrapper_ptr == null) {
+        provider.aeadDestroy(aead_ctx);
+        return null;
+    }
+    wrapper_ptr.?.* = .{
+        .provider = provider,
+        .aead_ctx = aead_ctx,
+    };
+
     return c.ngtcp2_crypto_aead_ctx{
-        .native_handle = @ptrFromInt(@intFromPtr(ctx)),
+        .native_handle = @ptrCast(wrapper_ptr),
     };
 }
 
 /// 通过 CryptoProvider 创建 HP 上下文，返回 ngtcp2 期望的 cipher_ctx 结构
+/// L-1: 将 CryptoProvider 和 HpCtx 打包到 HpCtxWrapper 中
 pub fn createHpCtx(
     provider: cp.CryptoProvider,
     hp_key: []const u8,
 ) ?c.ngtcp2_crypto_cipher_ctx {
-    const ctx = provider.hpCreate(hp_key) catch return null;
-    return c.ngtcp2_crypto_cipher_ctx{
-        .native_handle = @ptrFromInt(@intFromPtr(ctx)),
+    const hp_ctx = provider.hpCreate(hp_key) catch return null;
+
+    // 分配 wrapper（使用 C malloc，因为 deleteCryptoCipherCtxCallback 回调中没有 Zig allocator）
+    const wrapper_ptr: ?*HpCtxWrapper = @ptrCast(@alignCast(c_malloc(@sizeOf(HpCtxWrapper))));
+    if (wrapper_ptr == null) {
+        provider.hpDestroy(hp_ctx);
+        return null;
+    }
+    wrapper_ptr.?.* = .{
+        .provider = provider,
+        .hp_ctx = hp_ctx,
     };
+
+    return c.ngtcp2_crypto_cipher_ctx{
+        .native_handle = @ptrCast(wrapper_ptr),
+    };
+}
+
+/// C stdlib malloc（用于分配 wrapper，因为回调中 delete 需要 free）
+extern "c" fn malloc(size: usize) ?*anyopaque;
+
+fn c_malloc(size: usize) ?*anyopaque {
+    return malloc(size);
 }

@@ -6,7 +6,12 @@
 
 pub const c = @cImport({
     @cInclude("sys/socket.h");
+    @cInclude("sys/epoll.h");
     @cInclude("netinet/in.h");
+    @cInclude("netinet/tcp.h");
+    @cInclude("fcntl.h");
+    @cInclude("unistd.h");
+    @cInclude("errno.h");
     @cInclude("ngtcp2/ngtcp2.h");
     @cInclude("log_helper.h");
 });

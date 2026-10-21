@@ -41,6 +41,7 @@ test {
     _ = @import("quic/connection_table.zig");
     _ = @import("http3/qpack.zig");
     _ = @import("http3/server.zig");
+    _ = @import("http3/client.zig");
     _ = @import("http3/huffman.zig");
     _ = @import("tls_provider.zig");
 }
