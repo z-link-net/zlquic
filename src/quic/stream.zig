@@ -79,6 +79,11 @@ pub const Stream = struct {
     fin_sent: bool = false,
     fin_submitted: bool = false,
 
+    // 活跃队列去重标志位（O(1) 判定，消除集合分配与线性扫描）
+    is_tx_pending: bool = false,
+    is_h3_pending: bool = false,
+    is_closed_queued: bool = false,
+
     // 用户上下文指针
     user_data: ?*anyopaque = null,
 

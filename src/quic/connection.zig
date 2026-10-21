@@ -107,7 +107,6 @@ pub const Connection = struct {
 
     // 活跃 H3 请求流 ID 队列：仅包含有待解析 HTTP/3 请求的流 ID，避免全量遍历 streams
     h3_pending_streams: std.ArrayListUnmanaged(i64) = .{ .items = &.{}, .capacity = 0 },
-    h3_pending_streams_set: std.AutoHashMapUnmanaged(i64, void) = .{},
 
     // 活跃 TX 流队列：仅包含有待发数据的流 ID，writePacket 仅扫描此队列替代全量遍历
     // tx_stream_rotate_idx 实现轮转调度（round-robin），避免低 ID 流饥饿
@@ -142,7 +141,6 @@ pub const Connection = struct {
         self.streams.deinit();
         self.closed_stream_ids.deinit(self.allocator);
         self.h3_pending_streams.deinit(self.allocator);
-        self.h3_pending_streams_set.deinit(self.allocator);
         self.tx_pending_streams.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -183,9 +181,9 @@ pub const Connection = struct {
 
     /// 标记流已关闭，加入待清理队列（由 streamCloseCallback 或 Stream.close 调用）
     pub fn markStreamClosed(self: *Connection, stream_id: i64) void {
-        // 避免重复入队
-        for (self.closed_stream_ids.items) |id| {
-            if (id == stream_id) return;
+        if (self.getStream(stream_id)) |s| {
+            if (s.is_closed_queued) return;
+            s.is_closed_queued = true;
         }
         self.closed_stream_ids.append(self.allocator, stream_id) catch {};
     }
@@ -220,26 +218,33 @@ pub const Connection = struct {
         }
     }
 
-    /// 标记流有待发数据，加入活跃 TX 流队列
+    /// 标记流有待发数据，加入活跃 TX 流队列（O(1) 标志位去重）
     pub fn markStreamTxPending(self: *Connection, stream_id: i64) void {
-        for (self.tx_pending_streams.items) |id| {
-            if (id == stream_id) return;
+        if (self.getStream(stream_id)) |s| {
+            if (s.is_tx_pending) return;
+            s.is_tx_pending = true;
         }
         self.tx_pending_streams.append(self.allocator, stream_id) catch {};
     }
 
-    /// 标记流有待解析的 HTTP/3 请求数据，加入活跃 H3 流队列（O(1) 去重）
+    /// 标记流有待解析的 HTTP/3 请求数据，加入活跃 H3 流队列（O(1) 标志位去重）
     pub fn markH3StreamPending(self: *Connection, stream_id: i64) void {
-        if (self.h3_pending_streams_set.contains(stream_id)) return;
+        if (self.getStream(stream_id)) |s| {
+            if (s.is_h3_pending) return;
+            s.is_h3_pending = true;
+        }
         self.h3_pending_streams.append(self.allocator, stream_id) catch return;
-        self.h3_pending_streams_set.put(self.allocator, stream_id, {}) catch {};
     }
 
-    /// 消费并清空活跃 H3 流队列（处理后调用，重置队列和 set）
+    /// 消费并清空活跃 H3 流队列（处理后调用，重置队列并清除标志位）
     pub fn drainH3PendingStreams(self: *Connection) []const i64 {
         const items = self.h3_pending_streams.items;
+        for (items) |sid| {
+            if (self.getStream(sid)) |s| {
+                s.is_h3_pending = false;
+            }
+        }
         self.h3_pending_streams = .{ .items = &.{}, .capacity = 0 };
-        self.h3_pending_streams_set.clearRetainingCapacity();
         return items;
     }
 
@@ -260,6 +265,7 @@ pub const Connection = struct {
                 if (pending.len > 0 or need_fin) {
                     return stream_id;
                 }
+                s.is_tx_pending = false;
             }
 
             // 流已无待发数据或已被移除，从队列中删除（swapRemove + 调整 rotate_idx）
@@ -278,6 +284,9 @@ pub const Connection = struct {
 
     /// 显式将流移出活跃 TX 队列（用于流关闭或底层报错不可写时）
     pub fn removeStreamFromTxPending(self: *Connection, stream_id: i64) void {
+        if (self.getStream(stream_id)) |s| {
+            s.is_tx_pending = false;
+        }
         for (self.tx_pending_streams.items, 0..) |id, i| {
             if (id == stream_id) {
                 self.tx_pending_streams.items[i] = self.tx_pending_streams.items[self.tx_pending_streams.items.len - 1];

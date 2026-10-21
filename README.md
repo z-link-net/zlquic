@@ -125,20 +125,28 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 - **不依赖 OpenSSL**: 加密通过 CryptoProvider 由 zlcore 注入
 - **不依赖 zlcore**: 依赖方向已反转，zlcore 引用 zlquic
 
+## 验证与门禁
+
+```bash
+# 本地 fail-closed 门禁（改动必跑：静态检查 + 全量回归 + 99项QPACK覆盖 + Huffman填充校验 + 边界审计）
+./scripts/ci_gate.sh
+
+# 运行全量单元与协议测试 (36 tests)
+zig build test
+
+# 按关键词过滤测试
+zig build test -Dtest-filter="QPACK"
+zig build test -Dtest-filter="Huffman"
+```
+
 ## 构建
 
 ```bash
-# Hybrid 模式（ngtcp2）
-zig build -Dengine=hybrid
-
-# 原生模式（自研引擎占位）
-zig build -Dengine=native
+# 默认构建（hybrid 模式，链接 ngtcp2）
+zig build
 
 # 发布模式
-zig build -Dengine=hybrid -Doptimize=ReleaseFast
-
-# 运行测试
-zig build test -Dengine=hybrid
+zig build -Doptimize=ReleaseFast
 ```
 
 ## 构建选项
@@ -146,6 +154,7 @@ zig build test -Dengine=hybrid
 | 选项 | 默认值 | 说明 |
 |------|--------|------|
 | `-Dengine=hybrid\|native` | `hybrid` | QUIC 引擎实现 |
+| `-Dtest-filter="<keyword>"` | `""` | 仅运行名称匹配关键词的测试 |
 
 ## 协议栈
 

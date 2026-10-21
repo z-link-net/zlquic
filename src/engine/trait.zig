@@ -112,3 +112,26 @@ pub const QuicEngine = struct {
         return self.vtable.getConnectionStats(self.ptr, conn_id);
     }
 };
+
+test "ConnectionId init, slice, eql, and hash" {
+    const raw = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const cid1 = ConnectionId.init(&raw);
+    try std.testing.expectEqual(@as(u8, 8), cid1.len);
+    try std.testing.expectEqualSlices(u8, &raw, cid1.slice());
+
+    const cid2 = ConnectionId.init(&raw);
+    try std.testing.expect(cid1.eql(cid2));
+    try std.testing.expectEqual(cid1.hash(), cid2.hash());
+
+    const raw_diff = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 9 };
+    const cid3 = ConnectionId.init(&raw_diff);
+    try std.testing.expect(!cid1.eql(cid3));
+
+    var cid4: ConnectionId = .{};
+    cid4.copy(&raw);
+    try std.testing.expect(cid1.eql(cid4));
+
+    const ctx = ConnectionIdContext{};
+    try std.testing.expect(ctx.eql(cid1, cid2));
+    try std.testing.expectEqual(ctx.hash(cid1), ctx.hash(cid2));
+}

@@ -137,26 +137,40 @@ pub fn findStaticEntry(name: []const u8, value: []const u8) struct { exact: ?usi
         ':' => &[_]StaticRange{
             .{ .start = 0, .end = 1 }, // :authority, :path
             .{ .start = 15, .end = 28 }, // :method, :scheme, :status
+            .{ .start = 63, .end = 71 }, // :status (100, 204, 206, 302, 400, 403, 421, 425, 500)
         },
         'a' => &[_]StaticRange{
             .{ .start = 2, .end = 2 }, // age
-            .{ .start = 29, .end = 34 }, // accept* / access-control*
+            .{ .start = 29, .end = 35 }, // accept* / access-control*
+            .{ .start = 72, .end = 84 }, // accept-language, access-control-*, alt-svc, authorization
         },
         'c' => &[_]StaticRange{
             .{ .start = 3, .end = 5 }, // content-disposition, content-length, cookie
             .{ .start = 36, .end = 54 }, // cache-control / content-encoding / content-type
+            .{ .start = 85, .end = 85 }, // content-security-policy
         },
         'd' => &[_]StaticRange{
             .{ .start = 6, .end = 6 }, // date
         },
         'e' => &[_]StaticRange{
             .{ .start = 7, .end = 7 }, // etag
+            .{ .start = 86, .end = 87 }, // early-data, expect-ct
+        },
+        'f' => &[_]StaticRange{
+            .{ .start = 88, .end = 88 }, // forwarded
         },
         'i' => &[_]StaticRange{
             .{ .start = 8, .end = 9 }, // if-modified-since, if-none-match
+            .{ .start = 89, .end = 89 }, // if-range
         },
         'l' => &[_]StaticRange{
             .{ .start = 10, .end = 12 }, // last-modified, link, location
+        },
+        'o' => &[_]StaticRange{
+            .{ .start = 90, .end = 90 }, // origin
+        },
+        'p' => &[_]StaticRange{
+            .{ .start = 91, .end = 91 }, // purpose
         },
         'r' => &[_]StaticRange{
             .{ .start = 13, .end = 13 }, // referer
@@ -164,10 +178,21 @@ pub fn findStaticEntry(name: []const u8, value: []const u8) struct { exact: ?usi
         },
         's' => &[_]StaticRange{
             .{ .start = 14, .end = 14 }, // set-cookie
-            .{ .start = 56, .end = 63 }, // strict-transport-security / server*
+            .{ .start = 56, .end = 58 }, // strict-transport-security
+            .{ .start = 92, .end = 92 }, // server
+        },
+        't' => &[_]StaticRange{
+            .{ .start = 93, .end = 93 }, // timing-allow-origin
+        },
+        'u' => &[_]StaticRange{
+            .{ .start = 94, .end = 95 }, // upgrade-insecure-requests, user-agent
+        },
+        'v' => &[_]StaticRange{
+            .{ .start = 59, .end = 60 }, // vary
         },
         'x' => &[_]StaticRange{
-            .{ .start = 64, .end = 98 }, // x-* 系列
+            .{ .start = 61, .end = 62 }, // x-content-type-options, x-xss-protection
+            .{ .start = 96, .end = 98 }, // x-forwarded-for, x-frame-options
         },
         else => return .{ .exact = null, .name_only = null },
     };
@@ -281,8 +306,7 @@ pub fn decodeHeaders(
                 .value = val_res.str,
             });
         } else {
-            // 跳过未知指令
-            offset += 1;
+            return error.InvalidQpackInstruction;
         }
     }
 }
@@ -378,6 +402,7 @@ test "QPACK encode and decode roundtrip" {
         .{ .name = ":scheme", .value = "https" },
         .{ .name = ":status", .value = "200" },
         .{ .name = "content-type", .value = "text/plain" },
+        .{ .name = "user-agent", .value = "zlquic-client/1.0" },
         .{ .name = "x-custom-header", .value = "custom-value-12345" },
     };
 
@@ -397,4 +422,56 @@ test "QPACK encode and decode roundtrip" {
         try std.testing.expectEqualStrings(expected.name, decoded.items[i].name);
         try std.testing.expectEqualStrings(expected.value, decoded.items[i].value);
     }
+}
+
+test "QPACK static table all 99 entries full coverage" {
+    for (STATIC_TABLE, 0..) |entry, idx| {
+        const res = findStaticEntry(entry.name, entry.value);
+        try std.testing.expect(res.name_only != null);
+        try std.testing.expectEqualStrings(entry.name, STATIC_TABLE[res.name_only.?].name);
+        if (entry.value.len > 0) {
+            try std.testing.expect(res.exact != null);
+            try std.testing.expectEqual(idx, res.exact.?);
+        }
+    }
+}
+
+test "QPACK findStaticEntry critical entries and newly mapped prefixes" {
+    // 验证先前缺失的前缀与关键条目
+    const ua = findStaticEntry("user-agent", "");
+    try std.testing.expectEqual(@as(?usize, 95), ua.name_only);
+
+    const s500 = findStaticEntry(":status", "500");
+    try std.testing.expectEqual(@as(?usize, 71), s500.exact);
+
+    const s204 = findStaticEntry(":status", "204");
+    try std.testing.expectEqual(@as(?usize, 64), s204.exact);
+
+    const al = findStaticEntry("accept-language", "");
+    try std.testing.expectEqual(@as(?usize, 72), al.name_only);
+
+    const csp = findStaticEntry("content-security-policy", "");
+    try std.testing.expectEqual(@as(?usize, 85), csp.name_only);
+
+    const fwd = findStaticEntry("forwarded", "");
+    try std.testing.expectEqual(@as(?usize, 88), fwd.name_only);
+
+    const srv = findStaticEntry("server", "");
+    try std.testing.expectEqual(@as(?usize, 92), srv.name_only);
+
+    const vary = findStaticEntry("vary", "origin");
+    try std.testing.expectEqual(@as(?usize, 60), vary.exact);
+
+    const xfo = findStaticEntry("x-frame-options", "deny");
+    try std.testing.expectEqual(@as(?usize, 97), xfo.exact);
+}
+
+test "QPACK decodeHeaders rejects invalid instruction fail-closed" {
+    const allocator = std.testing.allocator;
+    var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer decoded.deinit(allocator);
+
+    // 0x00 0x00 (前缀) + 0x10 (未定义的 0001xxxx 指令)
+    const invalid_data = [_]u8{ 0x00, 0x00, 0x10 };
+    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeaders(&invalid_data, &decoded, null, allocator));
 }

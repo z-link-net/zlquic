@@ -46,11 +46,22 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(lib);
 
+    const test_filter = b.option([]const u8, "test-filter", "Skip tests that do not match filter");
+    var filters_buf: [1][]const u8 = undefined;
+    const filters: []const []const u8 = if (test_filter) |f| blk: {
+        filters_buf[0] = f;
+        break :blk filters_buf[0..1];
+    } else &.{};
+
     const main_tests = b.addTest(.{
         .root_module = lib_mod,
+        .filters = filters,
     });
 
     const run_main_tests = b.addRunArtifact(main_tests);
+    if (b.args) |args| {
+        run_main_tests.addArgs(args);
+    }
     const test_step = b.step("test", "Run library tests");
     test_step.dependOn(&run_main_tests.step);
 }

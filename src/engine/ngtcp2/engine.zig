@@ -73,6 +73,11 @@ pub const ConnectionContext = struct {
     handshake_complete: bool = false,
     secondary_cids: std.ArrayListUnmanaged(trait.ConnectionId) = .{ .items = &.{}, .capacity = 0 },
 
+    // 活跃队列去重标志位（O(1) 判定，消除集合分配与哈希开销）
+    is_tx_pending: bool = false,
+    is_h3_pending: bool = false,
+    is_expiry_pending: bool = false,
+
     // 网络路径地址结构体缓存（避免悬空指针并确保 sa_family 为 AF_INET）
     local_sa: c.struct_sockaddr_in = undefined,
     remote_sa: c.struct_sockaddr_in = undefined,
@@ -139,16 +144,13 @@ pub const Ngtcp2Engine = struct {
 
     // 活跃 TX 连接队列：仅包含有待发送数据的连接，避免全量扫描
     tx_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
-    tx_pending_set: std.AutoHashMapUnmanaged(*ConnectionContext, void) = .{},
 
     // 活跃 H3 连接队列：仅包含有待处理 HTTP/3 流的连接，避免全量扫描
     h3_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
-    h3_pending_set: std.AutoHashMapUnmanaged(*ConnectionContext, void) = .{},
 
     // 待超时检查连接队列：仅包含需要 checkAndHandleAllExpiries 处理的连接
     // 由 ingestPacket 在报文处理后将连接入队，避免全量遍历 connections HashMap
     expiry_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
-    expiry_pending_set: std.AutoHashMapUnmanaged(*ConnectionContext, void) = .{},
 
     // 加密提供者（由 zlcore 注入或内部默认提供）
     crypto_provider: cp.CryptoProvider,
@@ -271,11 +273,8 @@ pub const Ngtcp2Engine = struct {
         }
         self.connections.deinit();
         self.tx_pending_conns.deinit(self.allocator);
-        self.tx_pending_set.deinit(self.allocator);
         self.h3_pending_conns.deinit(self.allocator);
-        self.h3_pending_set.deinit(self.allocator);
         self.expiry_pending_conns.deinit(self.allocator);
-        self.expiry_pending_set.deinit(self.allocator);
         if (self.owned_crypto_provider) |dp| {
             dp.destroy();
             self.owned_crypto_provider = null;
@@ -420,6 +419,36 @@ pub const Ngtcp2Engine = struct {
     pub fn closeConnection(self: *Ngtcp2Engine, conn_id: trait.ConnectionId) void {
         if (self.connections.fetchRemove(conn_id)) |entry| {
             const ctx = entry.value;
+
+            // 从活跃队列中脱钩并清除标志位，防止悬空指针
+            if (ctx.is_tx_pending) {
+                ctx.is_tx_pending = false;
+                for (self.tx_pending_conns.items, 0..) |c_ptr, idx| {
+                    if (c_ptr == ctx) {
+                        _ = self.tx_pending_conns.swapRemove(idx);
+                        break;
+                    }
+                }
+            }
+            if (ctx.is_h3_pending) {
+                ctx.is_h3_pending = false;
+                for (self.h3_pending_conns.items, 0..) |c_ptr, idx| {
+                    if (c_ptr == ctx) {
+                        _ = self.h3_pending_conns.swapRemove(idx);
+                        break;
+                    }
+                }
+            }
+            if (ctx.is_expiry_pending) {
+                ctx.is_expiry_pending = false;
+                for (self.expiry_pending_conns.items, 0..) |c_ptr, idx| {
+                    if (c_ptr == ctx) {
+                        _ = self.expiry_pending_conns.swapRemove(idx);
+                        break;
+                    }
+                }
+            }
+
             // 安全清零密钥材料，防止内存残留泄露
             if (ctx.rx_key) |*km| km.secureClear();
             if (ctx.tx_key) |*km| km.secureClear();
@@ -673,17 +702,17 @@ pub const Ngtcp2Engine = struct {
             }
 
             if (is_closed) {
+                ctx.is_expiry_pending = false;
                 to_remove.append(self.allocator, ctx.cid) catch {};
-                _ = self.expiry_pending_set.remove(ctx);
                 expired_count += 1;
                 continue;
             }
 
             const had_expiry = self.handleExpiry(ctx, ts) catch |err| switch (err) {
                 error.IdleTimeout, error.HandshakeTimeout, error.ExpiryHandlingFailed => {
+                    ctx.is_expiry_pending = false;
                     expired_count += 1;
                     to_remove.append(self.allocator, ctx.cid) catch {};
-                    _ = self.expiry_pending_set.remove(ctx);
                     continue;
                 },
             };
@@ -700,8 +729,7 @@ pub const Ngtcp2Engine = struct {
                 self.expiry_pending_conns.items[write_idx] = ctx;
                 write_idx += 1;
             } else {
-                // 无更多超时事件，从队列和 set 中移除
-                _ = self.expiry_pending_set.remove(ctx);
+                ctx.is_expiry_pending = false;
             }
         }
         self.expiry_pending_conns.items.len = write_idx;
@@ -754,33 +782,32 @@ pub const Ngtcp2Engine = struct {
                 self.tx_pending_conns.items[write_idx] = ctx;
                 write_idx += 1;
             } else {
-                // 无更多数据，从队列和 set 中移除
-                _ = self.tx_pending_set.remove(ctx);
+                ctx.is_tx_pending = false;
             }
         }
         self.tx_pending_conns.items.len = write_idx;
         return total;
     }
 
-    /// 标记连接有待发送数据，加入活跃 TX 队列（O(1) 去重）
+    /// 标记连接有待发送数据，加入活跃 TX 队列（O(1) 标志位去重）
     pub fn markTxBusy(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
-        if (self.tx_pending_set.contains(ctx)) return;
+        if (ctx.is_tx_pending) return;
         self.tx_pending_conns.append(self.allocator, ctx) catch return;
-        self.tx_pending_set.put(self.allocator, ctx, {}) catch {};
+        ctx.is_tx_pending = true;
     }
 
-    /// 标记连接有待处理 HTTP/3 流，加入活跃 H3 队列（O(1) 去重）
+    /// 标记连接有待处理 HTTP/3 流，加入活跃 H3 队列（O(1) 标志位去重）
     pub fn markH3Pending(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
-        if (self.h3_pending_set.contains(ctx)) return;
+        if (ctx.is_h3_pending) return;
         self.h3_pending_conns.append(self.allocator, ctx) catch return;
-        self.h3_pending_set.put(self.allocator, ctx, {}) catch {};
+        ctx.is_h3_pending = true;
     }
 
-    /// 标记连接需要超时检查，加入待超时队列（O(1) 去重）
+    /// 标记连接需要超时检查，加入待超时队列（O(1) 标志位去重）
     pub fn markExpiryPending(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
-        if (self.expiry_pending_set.contains(ctx)) return;
+        if (ctx.is_expiry_pending) return;
         self.expiry_pending_conns.append(self.allocator, ctx) catch return;
-        self.expiry_pending_set.put(self.allocator, ctx, {}) catch {};
+        ctx.is_expiry_pending = true;
     }
 
     /// 处理单个 QUIC 连接中的活跃 HTTP/3 流
@@ -877,9 +904,14 @@ pub const Ngtcp2Engine = struct {
 
                     var resp_headers_buf: [4]http3_server.Header = undefined;
                     var resp_headers_slice: []const http3_server.Header = custom_headers;
+                    var alt_svc_buf: [48]u8 = undefined;
                     if (resp_headers_slice.len == 0) {
+                        const alt_svc_val = if (self.config.local_port == 8443)
+                            "h3=\":8443\"; ma=86400; persist=1"
+                        else
+                            std.fmt.bufPrint(&alt_svc_buf, "h3=\":{d}\"; ma=86400; persist=1", .{self.config.local_port}) catch "h3=\":8443\"; ma=86400; persist=1";
                         resp_headers_buf[0] = .{ .name = "content-type", .value = "text/plain" };
-                        resp_headers_buf[1] = .{ .name = "alt-svc", .value = "h3=\":8443\"; ma=86400; persist=1" };
+                        resp_headers_buf[1] = .{ .name = "alt-svc", .value = alt_svc_val };
                         resp_headers_slice = resp_headers_buf[0..2];
                     }
 
@@ -952,8 +984,7 @@ pub const Ngtcp2Engine = struct {
                 self.h3_pending_conns.items[write_idx] = ctx;
                 write_idx += 1;
             } else {
-                // 无更多流数据，从队列和 set 中移除
-                _ = self.h3_pending_set.remove(ctx);
+                ctx.is_h3_pending = false;
             }
         }
         self.h3_pending_conns.items.len = write_idx;

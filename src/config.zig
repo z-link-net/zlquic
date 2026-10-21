@@ -59,3 +59,34 @@ pub const QuicConfig = struct {
         }
     }
 };
+
+test "QuicConfig validate default passes" {
+    const cfg = QuicConfig{};
+    try cfg.validate();
+}
+
+test "QuicConfig validate invalid idle timeout" {
+    var cfg = QuicConfig{};
+    cfg.idle_timeout_ms = 130000;
+    cfg.max_idle_timeout_ms = 120000;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}
+
+test "QuicConfig validate invalid congestion window" {
+    var cfg = QuicConfig{};
+    cfg.initial_congestion_window = 1000;
+    cfg.min_congestion_window = 2400;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}
+
+test "QuicConfig validate active connection id limit" {
+    var cfg = QuicConfig{};
+    cfg.active_connection_id_limit = 1;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}
+
+test "QuicConfig validate ack delay exponent" {
+    var cfg = QuicConfig{};
+    cfg.ack_delay_exponent = 9;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}

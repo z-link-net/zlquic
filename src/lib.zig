@@ -34,6 +34,9 @@ pub const @"error" = @import("error.zig");
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("config.zig");
+    _ = @import("crypto_provider.zig");
+    _ = @import("engine/trait.zig");
     _ = @import("engine/ngtcp2/crypto.zig");
     _ = @import("engine/ngtcp2/engine.zig");
     _ = @import("quic/stream.zig");

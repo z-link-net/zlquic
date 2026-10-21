@@ -185,6 +185,18 @@ pub fn buildTrie() TrieTable {
 
 pub const TRIE: TrieTable = buildTrie();
 
+/// RFC 7541 §5.2: 校验尾部填充节点是否属于合法的 EOS 前缀路径（全 1 且长度 <= 7 位）
+pub fn isValidPaddingNode(node: u16) bool {
+    var n: u16 = 0;
+    var i: usize = 0;
+    while (i < 7) : (i += 1) {
+        n = TRIE.nodes[n].children[1];
+        if (n == 0) break;
+        if (n == node) return true;
+    }
+    return false;
+}
+
 /// 将 RFC 7541 / RFC 9204 Huffman 编码字节流解码为 UTF-8 字符串
 pub fn decodeHuffman(src: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
     var curr: u16 = 0;
@@ -209,10 +221,11 @@ pub fn decodeHuffman(src: []const u8, out: *std.ArrayListUnmanaged(u8), allocato
     }
 
     // RFC 7541 §5.2: 检查尾部填充（Padding）
-    // 如果 curr != 0，说明有剩余 bits 未闭合。此时这些剩余 bits 必须对应 EOS 的最高位前缀
+    // 如果 curr != 0，说明有剩余 bits 未闭合。此时这些剩余 bits 必须对应 EOS 的最高位前缀（全 1 且 <= 7 bits）
     if (curr != 0) {
-        // 在 TRIE 中，EOS 对应的路径全为 1（0xFFFFFFFC）
-        // 允许未闭合，但不能是任何已经闭合的非法状态
+        if (!isValidPaddingNode(curr)) {
+            return error.InvalidPadding;
+        }
     }
 }
 
@@ -234,4 +247,16 @@ test "Huffman trie build and decode" {
 
     try decodeHuffman(&encoded, &out, allocator);
     try std.testing.expectEqualStrings("/api/status", out.items);
+}
+
+test "Huffman decode rejects invalid padding with zeroes" {
+    const allocator = std.testing.allocator;
+
+    // 原始 "/api/status" 最后一个字节是 0x1f (0001 1111)，后 5 位是全 1 的有效 padding
+    // 如果将最后一位改成 0 (0x1e -> 0001 1110)，padding 含有 0，必须报错 InvalidPadding
+    const invalid_padded = [_]u8{ 0x60, 0x75, 0x99, 0x84, 0x24, 0x69, 0xb5, 0x1e };
+    var out: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer out.deinit(allocator);
+
+    try std.testing.expectError(error.InvalidPadding, decodeHuffman(&invalid_padded, &out, allocator));
 }
