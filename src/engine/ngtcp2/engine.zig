@@ -82,6 +82,9 @@ pub const ConnectionContext = struct {
     local_sa: c.struct_sockaddr_in = undefined,
     remote_sa: c.struct_sockaddr_in = undefined,
 
+    // 缓存下次超时时间戳，消除高频毫秒级全量 C FFI 调用开销
+    cached_expiry: c.ngtcp2_tstamp = 0,
+
     last_ts: c.ngtcp2_tstamp = 0,
 
     pub fn getMonotonicTs(self: *ConnectionContext) c.ngtcp2_tstamp {
@@ -401,6 +404,7 @@ pub const Ngtcp2Engine = struct {
         }
 
         ctx.conn = conn.?;
+        ctx.cached_expiry = c.ngtcp2_conn_get_expiry(conn.?);
         c.ngtcp2_conn_set_initial_crypto_ctx(conn.?, &global_initial_crypto_ctx);
         c.ngtcp2_conn_set_crypto_ctx(conn.?, &global_initial_crypto_ctx);
         if (quic_conn) |qc| {
@@ -553,6 +557,7 @@ pub const Ngtcp2Engine = struct {
         const ctx = (try self.ingestPacket(data, addr)) orelse return;
         _ = self.processConnectionHttp3Streams(ctx) catch 0;
         _ = self.driveConnectionTx(ctx, sender) catch {};
+        ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         // 标记连接需要超时检查
         self.markExpiryPending(ctx);
     }
@@ -708,6 +713,13 @@ pub const Ngtcp2Engine = struct {
                 continue;
             }
 
+            // 快速路径：若缓存的超时时间远在未来（ts < ctx.cached_expiry），直接跳过昂贵的 C FFI 判定与超时处理
+            if (ctx.cached_expiry != 0 and ctx.cached_expiry != std.math.maxInt(u64) and ts < ctx.cached_expiry) {
+                self.expiry_pending_conns.items[write_idx] = ctx;
+                write_idx += 1;
+                continue;
+            }
+
             const had_expiry = self.handleExpiry(ctx, ts) catch |err| switch (err) {
                 error.IdleTimeout, error.HandshakeTimeout, error.ExpiryHandlingFailed => {
                     ctx.is_expiry_pending = false;
@@ -724,6 +736,7 @@ pub const Ngtcp2Engine = struct {
             }
 
             const next_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
+            ctx.cached_expiry = next_expiry;
             if (next_expiry != std.math.maxInt(u64)) {
                 // 仍有待处理的超时定时器（如 PTO/ACK/Idle），保留在队列中继续监测
                 self.expiry_pending_conns.items[write_idx] = ctx;
@@ -762,6 +775,7 @@ pub const Ngtcp2Engine = struct {
         if (count > 0) {
             c.ngtcp2_conn_update_pkt_tx_time(ctx.conn, ctx.getMonotonicTs());
         }
+        ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         return count;
     }
 
@@ -805,6 +819,7 @@ pub const Ngtcp2Engine = struct {
 
     /// 标记连接需要超时检查，加入待超时队列（O(1) 标志位去重）
     pub fn markExpiryPending(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
+        ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         if (ctx.is_expiry_pending) return;
         self.expiry_pending_conns.append(self.allocator, ctx) catch return;
         ctx.is_expiry_pending = true;
