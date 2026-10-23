@@ -226,7 +226,9 @@ pub fn encodeHeaders(headers: []const Header, out: *std.ArrayListUnmanaged(u8), 
         if (match.exact) |idx| {
             // 1. 完全命中静态表：Indexed Field Line - Static (11xxxxxx)
             // 首位 1，T=1 (Static)，6-bit Index
-            if (idx < 64) {
+            // RFC 9204 §4.5.2 Indexed Field Line Section Prefix (6 bits)
+            // 6 位前缀可表达 0..62；63 = 续接变量整数标记，必须走 0xff + varint。
+            if (idx < 63) {
                 try out.append(allocator, @as(u8, @intCast(0xc0 | idx)));
             } else {
                 try out.append(allocator, 0xff);
@@ -269,8 +271,15 @@ pub fn decodeHeaders(
         const b = data[offset];
         if ((b & 0xc0) == 0xc0) {
             // 1. Indexed Field Line - Static (11xxxxxx)
+            // 前缀 6 位：0..62 单字节；63 = 0xff 续接 varint，真实 index = 63 + varint。
+            var idx: usize = b & 0x3f;
             offset += 1;
-            const idx: usize = b & 0x3f;
+            if (idx == 0x3f) {
+                const extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
+                const extra_val: usize = extra.val;
+                offset += extra.len;
+                idx += extra_val;
+            }
             if (idx >= STATIC_TABLE.len) return error.InvalidStaticIndex;
             try out_headers.append(allocator, .{
                 .name = STATIC_TABLE[idx].name,
@@ -464,6 +473,99 @@ test "QPACK findStaticEntry critical entries and newly mapped prefixes" {
 
     const xfo = findStaticEntry("x-frame-options", "deny");
     try std.testing.expectEqual(@as(?usize, 97), xfo.exact);
+}
+
+test "QPACK full 99-entry encode/decode roundtrip (wire format)" {
+    // 覆盖静态表每一项，验证 6-bit prefix 边界 62/63 与 varint 续接分支
+    // 都对称可逆；P1 bug 曾在此处漏测（idx 63+ 编码溢出后解码不消费续字节）。
+    const allocator = std.testing.allocator;
+    for (STATIC_TABLE, 0..) |entry, idx| {
+        if (entry.value.len == 0) continue; // 空值条目（如 :authority）语义上无 roundtrip 意义
+        var hdrs_buf: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer hdrs_buf.deinit(allocator);
+        try hdrs_buf.append(allocator, .{ .name = entry.name, .value = entry.value });
+
+        var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer wire.deinit(allocator);
+        try encodeHeaders(hdrs_buf.items, &wire, allocator);
+
+        var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer decoded.deinit(allocator);
+        try decodeHeaders(wire.items, &decoded, null, allocator);
+
+        try std.testing.expectEqual(@as(usize, 1), decoded.items.len);
+        try std.testing.expectEqualStrings(entry.name, decoded.items[0].name);
+        try std.testing.expectEqualStrings(entry.value, decoded.items[0].value);
+        // idx 断言：解码后必须回到原静态索引对应的条目
+        try std.testing.expectEqual(idx, findStaticEntry(decoded.items[0].name, decoded.items[0].value).exact.?);
+    }
+}
+
+test "QPACK 6-bit prefix boundary idx=62/63/64 wire bytes" {
+    // 明确锚定 RFC 9204 §4.5.2 的溢出边界：
+    //   idx < 63  → 单字节 0xC0 | idx
+    //   idx == 63 → 0xFF 0x00 (varint 0)
+    //   idx == 64 → 0xFF 0x01 (varint 1)
+    const allocator = std.testing.allocator;
+
+    // idx 62 = "age: 0" (前缀单字节)
+    {
+        var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer wire.deinit(allocator);
+        var hdrs_buf: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer hdrs_buf.deinit(allocator);
+        try hdrs_buf.append(allocator, .{ .name = STATIC_TABLE[62].name, .value = STATIC_TABLE[62].value });
+        try encodeHeaders(hdrs_buf.items, &wire, allocator);
+        // 前置 2 字节 Section Prefix + 1 字节索引
+        try std.testing.expectEqual(@as(usize, 3), wire.items.len);
+        try std.testing.expectEqual(@as(u8, 0xfe), wire.items[2]);
+    }
+
+    // idx 63 = "authorization: " (0xFF 0x00 触发 varint 但值为 0)
+    {
+        var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer wire.deinit(allocator);
+        var hdrs_buf: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer hdrs_buf.deinit(allocator);
+        try hdrs_buf.append(allocator, .{ .name = STATIC_TABLE[63].name, .value = STATIC_TABLE[63].value });
+        try encodeHeaders(hdrs_buf.items, &wire, allocator);
+        try std.testing.expectEqual(@as(usize, 4), wire.items.len);
+        try std.testing.expectEqual(@as(u8, 0xff), wire.items[2]);
+        try std.testing.expectEqual(@as(u8, 0x00), wire.items[3]);
+
+        var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer decoded.deinit(allocator);
+        try decodeHeaders(wire.items, &decoded, null, allocator);
+        try std.testing.expectEqualStrings(STATIC_TABLE[63].name, decoded.items[0].name);
+    }
+
+    // idx 64 = "content-length: 0" (0xFF 0x01)
+    {
+        var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer wire.deinit(allocator);
+        var hdrs_buf: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer hdrs_buf.deinit(allocator);
+        try hdrs_buf.append(allocator, .{ .name = STATIC_TABLE[64].name, .value = STATIC_TABLE[64].value });
+        try encodeHeaders(hdrs_buf.items, &wire, allocator);
+        try std.testing.expectEqual(@as(usize, 4), wire.items.len);
+        try std.testing.expectEqual(@as(u8, 0xff), wire.items[2]);
+        try std.testing.expectEqual(@as(u8, 0x01), wire.items[3]);
+
+        var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer decoded.deinit(allocator);
+        try decodeHeaders(wire.items, &decoded, null, allocator);
+        try std.testing.expectEqualStrings(STATIC_TABLE[64].name, decoded.items[0].name);
+        try std.testing.expectEqualStrings(STATIC_TABLE[64].value, decoded.items[0].value);
+    }
+}
+
+test "QPACK decodeHeaders rejects over-large static index (idx >= 99)" {
+    const allocator = std.testing.allocator;
+    var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer decoded.deinit(allocator);
+    // Section Prefix (0x00 0x00) + 0xff + varint(1000) → idx = 63 + 1000 = 1063 越界
+    const bad = [_]u8{ 0x00, 0x00, 0xff, 0x3e, 0xe8 };
+    try std.testing.expectError(error.InvalidStaticIndex, decodeHeaders(&bad, &decoded, null, allocator));
 }
 
 test "QPACK decodeHeaders rejects invalid instruction fail-closed" {

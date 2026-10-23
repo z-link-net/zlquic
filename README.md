@@ -95,7 +95,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 
 | 模块 | 状态 | 说明 |
 |------|------|------|
-| `config.zig` | ✅ 完成 | 25 个配置参数，含 validate() 校验 |
+| `config.zig` | ✅ 完成 | 27 个配置参数，含 validate() 校验；`handshake_timeout_ms` / `initial_rtt_ms` / `congestion_control` 已接线到 ngtcp2 settings |
 | `error.zig` | ✅ 完成 | 13 个错误码 |
 | `crypto_provider.zig` | ✅ 完成 | CryptoProvider VTable 接口 |
 | `transport_provider.zig` | ✅ 完成 | TransportProvider VTable 接口 |
@@ -108,7 +108,17 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 | `quic/stream.zig` | ✅ 完成 | QUIC 流管理 |
 | `http3/server.zig` | ✅ 完成 | HTTP/3 服务器（帧编解码 + 响应模板） |
 | `http3/client.zig` | ✅ 完成 | HTTP/3 客户端（请求编码 + 响应解析 + 控制流/QPACK 流初始化） |
-| `http3/qpack.zig` | ✅ 完成 | QPACK 编解码（99 项静态表 + 首字符分发 + Comptime Huffman Trie） |
+| `http3/qpack.zig` | ✅ 完成 | QPACK 编解码（99 项静态表 + 6-bit prefix 溢出对合 + 首字符分发 + Comptime Huffman Trie；不支持动态表，peer 侧发 0x80~0xbf 视为协议错误） |
+
+## 当前限制（CURRENT）
+
+| 项 | 现状 | 说明 |
+|----|------|------|
+| 引擎 | 只有 hybrid (ngtcp2 1.25.0) | `-Dengine=native` 构建期 fail-closed，`build.zig` 直接 @panic；native 路径未落地 |
+| AEAD 数据面 | AES-128-GCM | `createAeadCtx` 当前按 16 字节密钥建 AES-128；AES-256/ChaCha20-Poly1305 需要 zlcore TLS 层先协商并派生 32B key 才能端到端生效 |
+| 传输地址族 | IPv4 only | `engine.zig` sockaddr_in；RemoteAddr.ip 为 u32。IPv6 需要 trait/tls/transport 三处协同扩宽 |
+| QPACK 动态表 | 未实现 | 宣告 `qpack_max_table_capacity=0`；`decodeHeaders` 收到 0x80~0xbf 直接 fail-closed |
+| 精确重传计数 | ngtcp2 conn_info 未暴露 | `Stats.retransmissions` 为 `bytes_in_flight / MTU` 上界近似 |
 
 ## 设计原则
 
@@ -131,7 +141,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 # 本地 fail-closed 门禁（改动必跑：静态检查 + 全量回归 + 99项QPACK覆盖 + Huffman填充校验 + 边界审计）
 ./scripts/ci_gate.sh
 
-# 运行全量单元与协议测试 (36 tests)
+# 运行全量单元与协议测试 (47 tests：QPACK 99 项全表 roundtrip + 6-bit 边界 + 手工 AES-128-GCM NIST/FIPS KAT + std.crypto 差分 + config 边界)
 zig build test
 
 # 按关键词过滤测试

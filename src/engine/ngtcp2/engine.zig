@@ -343,7 +343,18 @@ pub const Ngtcp2Engine = struct {
         const init_ts = nanoTimestamp();
         ctx.last_ts = init_ts;
         settings.initial_ts = init_ts;
-        settings.handshake_timeout = 5 * std.time.ns_per_s;
+        // ---- QuicConfig → ngtcp2 settings（此前硬编码或未接线的参数在此统一驱动）----
+        settings.handshake_timeout = self.config.handshake_timeout_ms * std.time.ns_per_ms;
+        settings.initial_rtt = self.config.initial_rtt_ms * std.time.ns_per_ms;
+        settings.ack_thresh = self.config.ack_frequency;
+        settings.max_window = self.config.initial_max_data;
+        settings.max_stream_window = self.config.initial_max_stream_data_bidi_remote;
+        settings.max_tx_udp_payload_size = self.config.initial_ptu;
+        settings.cc_algo = switch (self.config.congestion_control) {
+            .cubic => c.NGTCP2_CC_ALGO_CUBIC,
+            .reno => c.NGTCP2_CC_ALGO_RENO,
+            .bbr => c.NGTCP2_CC_ALGO_BBR,
+        };
 
         params.initial_max_streams_bidi = self.config.max_streams_bidi;
         params.initial_max_streams_uni = self.config.max_streams_uni;
@@ -352,8 +363,9 @@ pub const Ngtcp2Engine = struct {
         params.initial_max_stream_data_uni = self.config.initial_max_stream_data_uni;
         params.max_idle_timeout = self.config.idle_timeout_ms * std.time.ns_per_ms;
         params.initial_max_data = self.config.initial_max_data;
-        params.active_connection_id_limit = 2;
-        params.max_datagram_frame_size = 1500;
+        // RFC 9000 §18.2：active_connection_id_limit 最小 2；validate 已保证。
+        params.active_connection_id_limit = self.config.active_connection_id_limit;
+        params.max_datagram_frame_size = self.config.max_datagram_frame_size;
 
         var dcid: c.ngtcp2_cid = undefined;
         if (client_scid) |cscid| {
@@ -1009,26 +1021,28 @@ pub const Ngtcp2Engine = struct {
     fn getConnectionStats(ptr: *anyopaque, conn_id: trait.ConnectionId) ?trait.Stats {
         const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
         const ctx = self.connections.get(conn_id) orelse return null;
-        if (ctx.quic_conn) |qc| {
-            return trait.Stats{
-                .bytes_sent = qc.bytes_sent,
-                .bytes_recv = qc.bytes_recv,
-                .packets_sent = qc.packets_sent,
-                .packets_recv = qc.packets_recv,
-                .retransmissions = 0,
-                .min_rtt = 0,
-                .smoothed_rtt = 0,
-            };
-        }
+
+        // 从 ngtcp2 拉真实拥塞/RTT 数据（v1 结构含 latest_rtt/min_rtt/smoothed_rtt/rttvar/cwnd/ssthresh/bytes_in_flight）
+        var info: c.ngtcp2_conn_info = std.mem.zeroes(c.ngtcp2_conn_info);
+        c.ngtcp2_conn_get_conn_info_versioned(ctx.conn, c.NGTCP2_CONN_INFO_VERSION, &info);
+
+        const qc = ctx.quic_conn;
+        const bytes_sent = if (qc) |q| q.bytes_sent else 0;
+        const bytes_recv = if (qc) |q| q.bytes_recv else 0;
+        const packets_sent = if (qc) |q| q.packets_sent else 0;
+        const packets_recv = if (qc) |q| q.packets_recv else 0;
 
         return trait.Stats{
-            .bytes_sent = 0,
-            .bytes_recv = 0,
-            .packets_sent = 0,
-            .packets_recv = 0,
-            .retransmissions = 0,
-            .min_rtt = 0,
-            .smoothed_rtt = 0,
+            .bytes_sent = bytes_sent,
+            .bytes_recv = bytes_recv,
+            .packets_sent = packets_sent,
+            .packets_recv = packets_recv,
+            // ngtcp2 conn_info 未暴露精确重传计数；以 bytes_in_flight 折算
+            // "未确认包数" 作为近似上界（每 MTU 一片）。真正的 RFC 9002 §A.8
+            // PTO 事件计数需要接入 lost/pk 事件回调，留作 native 引擎特性。
+            .retransmissions = @intCast(std.math.divCeil(usize, info.bytes_in_flight, 1200) catch 0),
+            .min_rtt = info.min_rtt,
+            .smoothed_rtt = info.smoothed_rtt,
         };
     }
 };

@@ -14,8 +14,16 @@ pub const QuicConfig = struct {
     idle_timeout_ms: u64 = 30000,
     max_idle_timeout_ms: u64 = 120000,
     keep_alive_interval_ms: ?u64 = null,
+    /// RFC 9000 §10.4：握手在多大时间内必须完成，超时视为失败。
+    /// 通过 ngtcp2_settings.handshake_timeout 接线到状态机。
+    handshake_timeout_ms: u64 = 5000,
+    /// RFC 9002 §6.2.1：初始 RTT 猜测（ngtcp2_settings.initial_rtt），
+    /// 影响 PTO 与首包拥塞窗口时间演化。默认 333ms 与 ngtcp2 内置值一致。
+    initial_rtt_ms: u64 = 333,
 
     // 拥塞控制
+    /// ngtcp2 支持的拥塞控制算法；通过 ngtcp2_settings.cc_algo 接线。
+    congestion_control: CongestionControl = .cubic,
     initial_congestion_window: u64 = 10 * 1200,
     max_congestion_window: u64 = 1024 * 1200,
     min_congestion_window: u64 = 2 * 1200,
@@ -44,6 +52,13 @@ pub const QuicConfig = struct {
     key_path: ?[]const u8 = null,
     local_port: u16 = 4433,
 
+    /// 拥塞控制算法枚举（对齐 ngtcp2_cc_algo）
+    pub const CongestionControl = enum {
+        cubic,
+        reno,
+        bbr,
+    };
+
     pub fn validate(self: *const QuicConfig) !void {
         if (self.idle_timeout_ms > self.max_idle_timeout_ms) {
             return error.InvalidConfig;
@@ -51,6 +66,22 @@ pub const QuicConfig = struct {
         if (self.initial_congestion_window < self.min_congestion_window) {
             return error.InvalidConfig;
         }
+        // RFC 9002 §6.1.1：Initial RTT 猜测必须 > 0；0 会让 PTO 计算退化
+        if (self.initial_rtt_ms == 0 or self.handshake_timeout_ms == 0) {
+            return error.InvalidConfig;
+        }
+        // RFC 9000 §18.2：max_ack_delay 不得超过 2^21-1 ms；ack_frequency 至少 1
+        if (self.ack_frequency == 0) return error.InvalidConfig;
+        // MTU 边界（RFC 9000 §14.1 首包最小 1200；理论最大 65527）
+        if (self.initial_ptu < 1200 or self.max_ptu < self.initial_ptu or self.max_ptu > 65527) {
+            return error.InvalidConfig;
+        }
+        // 拥塞窗口单调：min <= initial <= max（若违反，CC 会立即振荡）
+        if (self.min_congestion_window > self.initial_congestion_window or
+            self.initial_congestion_window > self.max_congestion_window) {
+            return error.InvalidConfig;
+        }
+        // RFC 9000 §18.2：active_connection_id_limit 最小为 2
         if (self.active_connection_id_limit < 2) {
             return error.InvalidConfig;
         }
@@ -88,5 +119,37 @@ test "QuicConfig validate active connection id limit" {
 test "QuicConfig validate ack delay exponent" {
     var cfg = QuicConfig{};
     cfg.ack_delay_exponent = 9;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}
+
+test "QuicConfig validate rejects zero handshake/initial_rtt/ack_frequency" {
+    var cfg = QuicConfig{};
+    cfg.handshake_timeout_ms = 0;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+    cfg = QuicConfig{};
+    cfg.initial_rtt_ms = 0;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+    cfg = QuicConfig{};
+    cfg.ack_frequency = 0;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}
+
+test "QuicConfig validate MTU 边界（>=1200 且 max >= initial 且 <=65527）" {
+    var cfg = QuicConfig{};
+    cfg.initial_ptu = 1199;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+    cfg = QuicConfig{};
+    cfg.initial_ptu = 9000; // max_ptu 仍 9000，但 initial > max → 触发另一分支
+    cfg.max_ptu = 8000;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+    cfg = QuicConfig{};
+    cfg.max_ptu = 65528;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}
+
+test "QuicConfig validate congestion window 单调（min <= initial <= max）" {
+    var cfg = QuicConfig{};
+    cfg.initial_congestion_window = 20000;
+    cfg.max_congestion_window = 10000;
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
 }

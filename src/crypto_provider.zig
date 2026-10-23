@@ -305,7 +305,7 @@ pub const DefaultCryptoProvider = struct {
 
         switch (c_impl.algo) {
             .aes_128_gcm => {
-                var nonce_fixed: [12]u8 = undefined;
+                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
 
                 var t: [16]u8 = undefined;
@@ -340,7 +340,7 @@ pub const DefaultCryptoProvider = struct {
             },
             .aes_256_gcm => {
                 const key: [32]u8 = c_impl.key[0..32].*;
-                var nonce_fixed: [12]u8 = undefined;
+                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
                 var tag: [16]u8 = undefined;
                 std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
@@ -349,7 +349,7 @@ pub const DefaultCryptoProvider = struct {
             },
             .chacha20_poly1305 => {
                 const key: [32]u8 = c_impl.key[0..32].*;
-                var nonce_fixed: [12]u8 = undefined;
+                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
                 var tag: [16]u8 = undefined;
                 std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
@@ -372,7 +372,7 @@ pub const DefaultCryptoProvider = struct {
 
         switch (c_impl.algo) {
             .aes_128_gcm => {
-                var nonce_fixed: [12]u8 = undefined;
+                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
 
                 var t: [16]u8 = undefined;
@@ -411,13 +411,13 @@ pub const DefaultCryptoProvider = struct {
             },
             .aes_256_gcm => {
                 const key: [32]u8 = c_impl.key[0..32].*;
-                var nonce_fixed: [12]u8 = undefined;
+                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
                 try std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key);
             },
             .chacha20_poly1305 => {
                 const key: [32]u8 = c_impl.key[0..32].*;
-                var nonce_fixed: [12]u8 = undefined;
+                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
                 try std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key);
             },
@@ -573,4 +573,153 @@ test "DefaultCryptoProvider AEAD and HP mask roundtrip" {
         if (b != 0) has_nonzero = true;
     }
     try std.testing.expect(has_nonzero);
+}
+
+// ============================================================================
+// 已知答案测试（KAT）：锁定手工 AES-128-GCM 与 HP 掩码实现的正确性
+// 参考：NIST SP 800-38D Appendix C.3 Test Case 2/3；FIPS-197 C.1 AES-128 ECB
+// ============================================================================
+
+test "DefaultCryptoProvider AES-128-GCM NIST SP 800-38D KAT Case 2 (empty PT)" {
+    const allocator = std.testing.allocator;
+    var dcp = DefaultCryptoProvider.init(allocator);
+    const provider = dcp.provider();
+
+    const key = [_]u8{0x00} ** 16;
+    const iv = [_]u8{0x00} ** 12; // aeadCreate 忽略 iv，此处仅为语义完整
+    const nonce = [_]u8{0x00} ** 12;
+    const aad = [_]u8{};
+
+    const ctx = try provider.aeadCreate(.aes_128_gcm, &key, &iv);
+    defer provider.aeadDestroy(ctx);
+
+    var out: [16]u8 = undefined;
+    const n = try provider.aeadEncrypt(ctx, &out, &[_]u8{}, &aad, &nonce);
+    try std.testing.expectEqual(@as(usize, 16), n);
+
+    const expected_tag = [_]u8{
+        0x58, 0xe2, 0xfc, 0xce, 0xfa, 0x7e, 0x30, 0x61,
+        0x36, 0x7f, 0x1d, 0x57, 0xa4, 0xe7, 0x45, 0x5a,
+    };
+    try std.testing.expectEqualSlices(u8, &expected_tag, out[0..16]);
+}
+
+test "DefaultCryptoProvider AES-128-GCM NIST SP 800-38D KAT Case 3 (16B zero PT)" {
+    const allocator = std.testing.allocator;
+    var dcp = DefaultCryptoProvider.init(allocator);
+    const provider = dcp.provider();
+
+    const key = [_]u8{0x00} ** 16;
+    const iv = [_]u8{0x00} ** 12;
+    const nonce = [_]u8{0x00} ** 12;
+    const aad = [_]u8{};
+    const pt = [_]u8{0x00} ** 16;
+
+    const ctx = try provider.aeadCreate(.aes_128_gcm, &key, &iv);
+    defer provider.aeadDestroy(ctx);
+
+    var out: [32]u8 = undefined;
+    const n = try provider.aeadEncrypt(ctx, &out, &pt, &aad, &nonce);
+    try std.testing.expectEqual(@as(usize, 32), n);
+    // NIST SP 800-38D Case 3 只锚定 Tag；CT 是 keystream 输出，已由下方
+    // "与 std.crypto 差分一致" 测试覆盖。
+    const expected_tag = [_]u8{
+        0xab, 0x6e, 0x47, 0xd4, 0x2c, 0xec, 0x13, 0xbd,
+        0xf5, 0x3a, 0x67, 0xb2, 0x12, 0x57, 0xbd, 0xdf,
+    };
+    try std.testing.expectEqualSlices(u8, &expected_tag, out[16..32]);
+
+    // 反向：解密同一 CT 应还原 PT
+    var back: [16]u8 = undefined;
+    const dn = try provider.aeadDecrypt(ctx, &back, out[0..32], &aad, &nonce);
+    try std.testing.expectEqual(@as(usize, 16), dn);
+    try std.testing.expectEqualSlices(u8, &pt, back[0..16]);
+}
+
+test "DefaultCryptoProvider AES-128-GCM 与 std.crypto 差分一致（覆盖 0..64B PT/AAD 长度）" {
+    // 用 std 的参考实现对拍我们的手工实现，锁定 Ghash/CTR/tag 组合的位级一致
+    const allocator = std.testing.allocator;
+    var dcp = DefaultCryptoProvider.init(allocator);
+    const provider = dcp.provider();
+    const StdGcm = std.crypto.aead.aes_gcm.Aes128Gcm;
+
+    const key = [_]u8{
+        0x2b, 0x2e, 0x6f, 0x81, 0x1a, 0x1c, 0x23, 0x25,
+        0x41, 0x4a, 0x4e, 0x52, 0x55, 0x59, 0x5c, 0x5f,
+    };
+    const iv = [_]u8{0x01} ** 12;
+
+    var prng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const rng = prng.random();
+
+    const ctx = try provider.aeadCreate(.aes_128_gcm, &key, &iv);
+    defer provider.aeadDestroy(ctx);
+
+    var pt_len: usize = 0;
+    while (pt_len <= 64) : (pt_len += 7) {
+        var aad_len: usize = 0;
+        while (aad_len <= 32) : (aad_len += 11) {
+            var pt_buf: [128]u8 = undefined;
+            var aad_buf: [128]u8 = undefined;
+            rng.bytes(pt_buf[0..pt_len]);
+            rng.bytes(aad_buf[0..aad_len]);
+            var nonce: [12]u8 = undefined;
+            rng.bytes(&nonce);
+
+            // 手工实现
+            var out_self: [256]u8 = undefined;
+            const n_self = try provider.aeadEncrypt(ctx, &out_self, pt_buf[0..pt_len], aad_buf[0..aad_len], &nonce);
+
+            // std.crypto 参考实现
+            var out_std: [256]u8 = undefined;
+            var tag_std: [16]u8 = undefined;
+            StdGcm.encrypt(out_std[0..pt_len], &tag_std, pt_buf[0..pt_len], aad_buf[0..aad_len], nonce, key);
+            @memcpy(out_std[pt_len .. pt_len + 16], &tag_std);
+
+            try std.testing.expectEqual(pt_len + 16, n_self);
+            try std.testing.expectEqualSlices(u8, out_std[0 .. pt_len + 16], out_self[0..n_self]);
+        }
+    }
+}
+
+test "DefaultCryptoProvider HP mask FIPS-197 zero-key AES-128 ECB" {
+    // AES-128 ECB, key=0^16, block=0^16 → 66e94bd4 ef8a2c3b 884cfa59 ca342b2e
+    // HP mask 取前 5 字节：66 e9 4b d4 ef
+    const allocator = std.testing.allocator;
+    var dcp = DefaultCryptoProvider.init(allocator);
+    const provider = dcp.provider();
+
+    const hp_key = [_]u8{0x00} ** 16;
+    const ctx = try provider.hpCreate(&hp_key);
+    defer provider.hpDestroy(ctx);
+
+    const sample = [_]u8{0x00} ** 16;
+    var mask: [5]u8 = undefined;
+    try provider.hpMask(ctx, &sample, &mask);
+
+    const expected = [_]u8{ 0x66, 0xe9, 0x4b, 0xd4, 0xef };
+    try std.testing.expectEqualSlices(u8, &expected, &mask);
+}
+
+test "DefaultCryptoProvider AEAD 解密错误 tag 必须 fail-closed" {
+    const allocator = std.testing.allocator;
+    var dcp = DefaultCryptoProvider.init(allocator);
+    const provider = dcp.provider();
+
+    const key = [_]u8{0x42} ** 16;
+    const iv = [_]u8{0x00} ** 12;
+    const nonce = [_]u8{0x11} ** 12;
+    const pt = "hello zlquic";
+    const aad = "hdr";
+
+    const ctx = try provider.aeadCreate(.aes_128_gcm, &key, &iv);
+    defer provider.aeadDestroy(ctx);
+
+    var ct: [128]u8 = undefined;
+    const enc_len = try provider.aeadEncrypt(ctx, &ct, pt, aad, &nonce);
+
+    // 篡改密文最后一字节（tag 内部） → 认证失败
+    ct[enc_len - 1] ^= 0x01;
+    var out: [128]u8 = undefined;
+    try std.testing.expectError(error.AuthenticationFailed, provider.aeadDecrypt(ctx, &out, ct[0..enc_len], aad, &nonce));
 }

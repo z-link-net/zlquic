@@ -78,6 +78,9 @@ pub const Stream = struct {
     fin_received: bool = false,
     fin_sent: bool = false,
     fin_submitted: bool = false,
+    /// HTTP/3 引擎侧哨兵：本流是否已生成并写出响应，防止重复响应。
+    /// 取代此前 `user_data = @ptrFromInt(1)` 的类型不安全 hack。
+    response_sent: bool = false,
 
     // 活跃队列去重标志位（O(1) 判定，消除集合分配与线性扫描）
     is_tx_pending: bool = false,
