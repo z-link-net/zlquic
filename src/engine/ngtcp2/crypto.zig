@@ -199,13 +199,32 @@ fn c_free(ptr: ?*anyopaque) void {
 /// 通过 CryptoProvider 创建 AEAD 上下文，返回 ngtcp2 期望的 aead_ctx 结构
 /// L-1: 将 CryptoProvider 和 AeadCtx 打包到 AeadCtxWrapper 中，
 ///       通过 native_handle 传递给 ngtcp2，回调从中提取 provider
+/// 3-arg 兼容 shim：默认 AES-128-GCM（RFC 9001 §5.2 Initial 密钥固定）
+/// 保留 zlbench 等下游按旧签名调用；新代码应使用 createAeadCtxAlgo。
 pub fn createAeadCtx(
     provider: cp.CryptoProvider,
     key: []const u8,
     is_encrypt: bool,
 ) ?c.ngtcp2_crypto_aead_ctx {
+    return createAeadCtxAlgo(provider, key, is_encrypt, .aes_128_gcm);
+}
+
+/// 4-arg 主 API：显式指定 AEAD 算法；严格按 key.len 与 algo 校验，不匹配 fail-closed。
+pub fn createAeadCtxAlgo(
+    provider: cp.CryptoProvider,
+    key: []const u8,
+    is_encrypt: bool,
+    algo: cp.AeadAlgorithm,
+) ?c.ngtcp2_crypto_aead_ctx {
     _ = is_encrypt; // AEAD 上下文通常不区分加解密方向
-    const aead_ctx = provider.aeadCreate(.aes_128_gcm, key, &[_]u8{0} ** 12) catch return null;
+    // 严格校验算法与密钥长度配对；不匹配直接 fail-closed，防止协商出 AES-256 却用 16B key
+    const expect_len: usize = switch (algo) {
+        .aes_128_gcm => 16,
+        .aes_256_gcm => 32,
+        .chacha20_poly1305 => 32,
+    };
+    if (key.len != expect_len) return null;
+    const aead_ctx = provider.aeadCreate(algo, key, &[_]u8{0} ** 12) catch return null;
 
     // 分配 wrapper（使用 C malloc，因为 deleteCryptoAeadCtxCallback 回调中没有 Zig allocator）
     const wrapper_ptr: ?*AeadCtxWrapper = @ptrCast(@alignCast(c_malloc(@sizeOf(AeadCtxWrapper))));
@@ -252,4 +271,81 @@ extern "c" fn malloc(size: usize) ?*anyopaque;
 
 fn c_malloc(size: usize) ?*anyopaque {
     return malloc(size);
+}
+
+// ============================================================================
+// 单元测试：createAeadCtx shim + createAeadCtxAlgo 严格长度校验
+// ============================================================================
+
+test "createAeadCtxAlgo fails closed on key length mismatch" {
+    var provider_buf: [1]u8 = .{0};
+    // 仅覆盖 createAeadCtxAlgo 走到的 vtable 槽位：aeadCreate + aeadDestroy；
+    // 其余槽位保持 dummy（不会被调用；测试路径里 key 长度不匹配会在 aeadCreate 前直接 return null）。
+    const provider = cp.CryptoProvider{
+        .ptr = @ptrCast(&provider_buf),
+        .vtable = &cp.CryptoProvider.VTable{
+            .aeadCreate = struct {
+                fn f(p: *anyopaque, _: cp.AeadAlgorithm, _: []const u8, _: []const u8) anyerror!cp.AeadCtx {
+                    return p; // AeadCtx = *anyopaque；测试路径只要求非空
+                }
+            }.f,
+            .aeadDestroy = struct {
+                fn f(_: *anyopaque, _: cp.AeadCtx) void {}
+            }.f,
+            .aeadEncrypt = struct {
+                fn f(_: *anyopaque, _: cp.AeadCtx, _: []u8, _: []const u8, _: []const u8, _: []const u8) anyerror!usize {
+                    return error.NotImplemented;
+                }
+            }.f,
+            .aeadDecrypt = struct {
+                fn f(_: *anyopaque, _: cp.AeadCtx, _: []u8, _: []const u8, _: []const u8, _: []const u8) anyerror!usize {
+                    return error.NotImplemented;
+                }
+            }.f,
+            .hkdfExtract = struct {
+                fn f(_: *anyopaque, _: cp.HashAlgorithm, _: []u8, _: []const u8, _: []const u8) anyerror!usize {
+                    return error.NotImplemented;
+                }
+            }.f,
+            .hkdfExpand = struct {
+                fn f(_: *anyopaque, _: cp.HashAlgorithm, _: []u8, _: []const u8, _: []const u8, _: usize) anyerror!usize {
+                    return error.NotImplemented;
+                }
+            }.f,
+            .hpCreate = struct {
+                fn f(p: *anyopaque, _: []const u8) anyerror!cp.HpCtx {
+                    return p; // HpCtx = *anyopaque
+                }
+            }.f,
+            .hpMask = struct {
+                fn f(_: *anyopaque, _: cp.HpCtx, _: []const u8, _: *[5]u8) anyerror!void {}
+            }.f,
+            .hpDestroy = struct {
+                fn f(_: *anyopaque, _: cp.HpCtx) void {}
+            }.f,
+            .randomBytes = struct {
+                fn f(_: *anyopaque, _: []u8) void {}
+            }.f,
+        },
+    };
+
+    // 32B key + aes_256_gcm → 应通过
+    const k32 = [_]u8{0x42} ** 32;
+    const ok = createAeadCtxAlgo(provider, &k32, true, .aes_256_gcm);
+    try std.testing.expect(ok != null);
+
+    // 16B key + aes_256_gcm → 应 fail-closed
+    const k16 = [_]u8{0x11} ** 16;
+    const bad = createAeadCtxAlgo(provider, &k16, true, .aes_256_gcm);
+    try std.testing.expect(bad == null);
+
+    // 16B key + aes_128_gcm → 通过（shim 也走同一入口）
+    const ok128 = createAeadCtxAlgo(provider, &k16, true, .aes_128_gcm);
+    try std.testing.expect(ok128 != null);
+    const shim = createAeadCtx(provider, &k16, true);
+    try std.testing.expect(shim != null);
+
+    // 32B key + aes_128_gcm → 应 fail-closed
+    const bad128 = createAeadCtxAlgo(provider, &k32, true, .aes_128_gcm);
+    try std.testing.expect(bad128 == null);
 }

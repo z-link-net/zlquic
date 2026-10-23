@@ -168,13 +168,26 @@ pub const InitialSecrets = struct {
 
 /// RFC 8446 §7.1 / RFC 9001 §5.1: HKDF-Expand-Label
 ///
-/// 通过 CryptoProvider 接口执行 HKDF-Expand-Label。
+/// 5-arg 兼容 API：SHA-256（RFC 9001 §5.2 Initial Secrets 固定用 SHA-256）
+/// 现有所有调用点无需修改；SHA-384 变体走 hkdfExpandLabelWithHash。
 pub fn hkdfExpandLabel(
     provider: CryptoProvider,
     out: []u8,
     secret: []const u8,
     label: []const u8,
     context: []const u8,
+) !void {
+    return hkdfExpandLabelWithHash(provider, out, secret, label, context, .sha256);
+}
+
+/// 通过 CryptoProvider 接口执行 HKDF-Expand-Label，允许指定 HKDF 哈希。
+pub fn hkdfExpandLabelWithHash(
+    provider: CryptoProvider,
+    out: []u8,
+    secret: []const u8,
+    label: []const u8,
+    context: []const u8,
+    hash: HashAlgorithm,
 ) !void {
     var hkdf_label: [512]u8 = undefined;
     std.mem.writeInt(u16, hkdf_label[0..2], @intCast(out.len), .big);
@@ -191,7 +204,7 @@ pub fn hkdfExpandLabel(
     }
 
     const info = hkdf_label[0 .. ctx_offset + 1 + context.len];
-    _ = try provider.hkdfExpand(.sha256, out, secret, info, out.len);
+    _ = try provider.hkdfExpand(hash, out, secret, info, out.len);
 }
 
 /// RFC 9001 §5.2: 派生 Initial 报文保护密钥套件
@@ -238,8 +251,12 @@ pub const DefaultCryptoProvider = struct {
         ghash_h: [16]u8 = undefined,
     };
 
+    pub const HpAlgo = enum { aes_128_ecb, aes_256_ecb };
+    pub const Aes256Enc = std.crypto.core.aes.AesEncryptCtx(std.crypto.core.aes.Aes256);
     pub const HpCtxImpl = struct {
-        aes_ctx: Aes128Enc,
+        algo: HpAlgo,
+        aes_ctx: Aes128Enc = undefined,
+        aes256_ctx: Aes256Enc = undefined,
     };
 
     pub fn init(allocator: std.mem.Allocator) DefaultCryptoProvider {
@@ -480,11 +497,27 @@ pub const DefaultCryptoProvider = struct {
     fn hpCreate(ptr: *anyopaque, hp_key: []const u8) anyerror!HpCtx {
         const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
         const ctx = try self.allocator.create(HpCtxImpl);
-        var k: [16]u8 = undefined;
-        @memcpy(&k, hp_key[0..@min(hp_key.len, 16)]);
-        ctx.* = .{
-            .aes_ctx = std.crypto.core.aes.Aes128.initEnc(k),
-        };
+        // RFC 9001 §5.4.3：HP 密钥长度 = AEAD 密钥长度（AES-128 或 AES-256）；
+        // ChaCha20-Poly1305 HP 走 ChaCha20 keystream，本 provider 暂不支持，交由外部 provider 处理。
+        switch (hp_key.len) {
+            16 => {
+                var k: [16]u8 = [_]u8{0} ** 16;
+                @memcpy(&k, hp_key);
+                ctx.* = .{
+                    .algo = .aes_128_ecb,
+                    .aes_ctx = std.crypto.core.aes.Aes128.initEnc(k),
+                };
+            },
+            32 => {
+                var k: [32]u8 = [_]u8{0} ** 32;
+                @memcpy(&k, hp_key);
+                ctx.* = .{
+                    .algo = .aes_256_ecb,
+                    .aes256_ctx = std.crypto.core.aes.Aes256.initEnc(k),
+                };
+            },
+            else => return error.InvalidKeyLength,
+        }
         return @ptrCast(ctx);
     }
 
@@ -494,15 +527,19 @@ pub const DefaultCryptoProvider = struct {
         if (sample.len < 16) return error.SampleTooShort;
         var encrypted: [16]u8 = undefined;
         const s_arr: *const [16]u8 = sample[0..16];
-        c_impl.aes_ctx.encrypt(&encrypted, s_arr);
+        switch (c_impl.algo) {
+            .aes_128_ecb => c_impl.aes_ctx.encrypt(&encrypted, s_arr),
+            .aes_256_ecb => c_impl.aes256_ctx.encrypt(&encrypted, s_arr),
+        }
         @memcpy(out, encrypted[0..5]);
     }
 
     fn hpDestroy(ptr: *anyopaque, ctx: HpCtx) void {
         const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
         const c_impl: *HpCtxImpl = @ptrCast(@alignCast(ctx));
-        // 安全清零 HP 密钥上下文
+        // 安全清零 HP 密钥上下文（AES 轮密钥展开驻留在结构中，两块都覆盖）
         @memset(std.mem.asBytes(&c_impl.aes_ctx), 0);
+        @memset(std.mem.asBytes(&c_impl.aes256_ctx), 0);
         self.allocator.destroy(c_impl);
     }
 

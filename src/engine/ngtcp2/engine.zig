@@ -10,6 +10,12 @@ const std = @import("std");
 const trait = @import("../trait.zig");
 const binding = @import("binding.zig");
 const c = binding.c;
+
+/// Linux sockaddr_storage 等价物：128 字节 / align(usize)；容纳 sockaddr_in + sockaddr_in6。
+/// Zig 0.16 std 未直接暴露 sockaddr_storage，此处手写以保持 ngtcp2_addr.addr 的可寻址与 ABI 尺寸。
+pub const SockRaw = extern struct {
+    storage: [128]u8 align(@alignOf(usize)) = [_]u8{0} ** 128,
+};
 const crypto = @import("crypto.zig");
 const cp = @import("../../crypto_provider.zig");
 const tp = @import("../../tls_provider.zig");
@@ -73,14 +79,23 @@ pub const ConnectionContext = struct {
     handshake_complete: bool = false,
     secondary_cids: std.ArrayListUnmanaged(trait.ConnectionId) = .{ .items = &.{}, .capacity = 0 },
 
+    /// 协商得到的 TLS 套件（决定 AEAD 算法 / HKDF 哈希 / 密钥长度）。
+    /// 由 installHandshakeKey / installAppKey 安装密钥时回填，供 updateKeyCallback 使用。
+    /// 默认 AES-128-GCM 保证与 Initial 密钥（RFC 9001 §5.2）以及未握手连接的旧行为一致。
+    cipher_suite: tp.CipherSuite = .aes_128_gcm,
+
     // 活跃队列去重标志位（O(1) 判定，消除集合分配与哈希开销）
     is_tx_pending: bool = false,
     is_h3_pending: bool = false,
     is_expiry_pending: bool = false,
 
-    // 网络路径地址结构体缓存（避免悬空指针并确保 sa_family 为 AF_INET）
-    local_sa: c.struct_sockaddr_in = undefined,
-    remote_sa: c.struct_sockaddr_in = undefined,
+    // 网络路径地址结构体缓存（避免悬空指针）：
+    // SockRaw (128B) 容纳 sockaddr_in / sockaddr_in6，实际写入长度记录在 *_sa_len，
+    // 交给 ngtcp2_addr.addrlen。默认 IPv4 sockaddr_in 长度，initPath 按 remote_addr.family 分派重写。
+    local_sa: SockRaw = .{},
+    remote_sa: SockRaw = .{},
+    local_sa_len: usize = @sizeOf(std.posix.sockaddr.in),
+    remote_sa_len: usize = @sizeOf(std.posix.sockaddr.in),
 
     // 缓存下次超时时间戳，消除高频毫秒级全量 C FFI 调用开销
     cached_expiry: c.ngtcp2_tstamp = 0,
@@ -99,39 +114,71 @@ pub const ConnectionContext = struct {
             path,
             &self.local_sa,
             &self.remote_sa,
+            &self.local_sa_len,
+            &self.remote_sa_len,
             self.engine.config.local_port,
-            self.remote_addr.ip,
-            self.remote_addr.port,
+            self.remote_addr,
         );
     }
 };
 
+/// 依据 RemoteAddr.family 填充 sockaddr_storage（v4/v6），并写出实际长度供 ngtcp2 使用。
+/// 双栈监听场景下 local 用 sockaddr_in6 ::0；单栈 v4 场景仍填 sockaddr_in（保持既有观测）。
 pub fn initNgtcp2Path(
     path: *c.ngtcp2_path,
-    local_sa: *c.struct_sockaddr_in,
-    remote_sa: *c.struct_sockaddr_in,
+    local_sa: *SockRaw,
+    remote_sa: *SockRaw,
+    local_sa_len: *usize,
+    remote_sa_len: *usize,
     local_port: u16,
-    remote_ip: u32,
-    remote_port: u16,
+    remote: trait.RemoteAddr,
 ) void {
-    @memset(std.mem.asBytes(local_sa), 0);
-    local_sa.sin_family = c.AF_INET;
-    local_sa.sin_port = std.mem.nativeToBig(u16, local_port);
-    local_sa.sin_addr.s_addr = 0; // INADDR_ANY
+    // local：跟随 remote family，避免 v6 remote + v4 local 混配；
+    // 单栈 v4 socket 场景下 remote 只会是 v4，仍然安全。
+    @memset(&local_sa.storage, 0);
+    @memset(&remote_sa.storage, 0);
+    switch (remote.family) {
+        .ipv4 => {
+            const l4: *std.posix.sockaddr.in = @ptrCast(local_sa);
+            l4.family = std.posix.AF.INET;
+            l4.port = std.mem.nativeToBig(u16, local_port);
+            l4.addr = 0; // INADDR_ANY
+            local_sa_len.* = @sizeOf(std.posix.sockaddr.in);
 
-    @memset(std.mem.asBytes(remote_sa), 0);
-    remote_sa.sin_family = c.AF_INET;
-    remote_sa.sin_port = std.mem.nativeToBig(u16, remote_port);
-    remote_sa.sin_addr.s_addr = std.mem.nativeToBig(u32, remote_ip);
+            const r4: *std.posix.sockaddr.in = @ptrCast(remote_sa);
+            r4.family = std.posix.AF.INET;
+            r4.port = std.mem.nativeToBig(u16, remote.port);
+            r4.addr = std.mem.nativeToBig(u32, remote.ip);
+            remote_sa_len.* = @sizeOf(std.posix.sockaddr.in);
+        },
+        .ipv6 => {
+            const l6: *std.posix.sockaddr.in6 = @ptrCast(local_sa);
+            l6.family = std.posix.AF.INET6;
+            l6.port = std.mem.nativeToBig(u16, local_port);
+            l6.addr = [_]u8{0} ** 16;
+            l6.flowinfo = 0;
+            l6.scope_id = 0;
+            local_sa_len.* = @sizeOf(std.posix.sockaddr.in6);
 
+            const r6: *std.posix.sockaddr.in6 = @ptrCast(remote_sa);
+            r6.family = std.posix.AF.INET6;
+            r6.port = std.mem.nativeToBig(u16, remote.port);
+            r6.addr = remote.ip6;
+            r6.flowinfo = 0;
+            r6.scope_id = 0;
+            remote_sa_len.* = @sizeOf(std.posix.sockaddr.in6);
+        },
+    }
+
+    // ngtcp2_addr.addrlen 为 c_uint，usize→c_uint 需显式 @intCast
     path.* = .{
         .local = .{
             .addr = @ptrCast(local_sa),
-            .addrlen = @sizeOf(c.struct_sockaddr_in),
+            .addrlen = @intCast(local_sa_len.*),
         },
         .remote = .{
             .addr = @ptrCast(remote_sa),
-            .addrlen = @sizeOf(c.struct_sockaddr_in),
+            .addrlen = @intCast(remote_sa_len.*),
         },
         .user_data = null,
     };
@@ -775,10 +822,20 @@ pub const Ngtcp2Engine = struct {
 
         var pkt_buf: [1500]u8 = undefined;
         var count: usize = 0;
+        // 编译期探测 sender 是否支持 sendToAddr（RemoteAddr 分发，v4/v6 通用）；
+        // 老 sender 只有 sendTo(ip,port,data) 时保留 v4 兼容路径。
+        // 注意：sender 常为指针（*UdpTransport），@hasDecl 只识别 struct，需先剥指针。
+        const SenderT = @TypeOf(sender);
+        const SenderStruct = if (@typeInfo(SenderT) == .pointer) @typeInfo(SenderT).pointer.child else SenderT;
+        const sender_has_addr = @hasDecl(SenderStruct, "sendToAddr");
         while (try self.writePacket(ctx, &pkt_buf)) |len| {
-            _ = sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, pkt_buf[0..len]) catch |err| {
+            const send_res = if (sender_has_addr)
+                sender.sendToAddr(ctx.remote_addr, pkt_buf[0..len])
+            else
+                sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, pkt_buf[0..len]);
+            _ = send_res catch |err| {
                 if (err == error.WouldBlock) break;
-                std.log.err("[QUIC_DRIVE_TX_ERR] sender.sendTo ip=0x{x} port={} len={} failed: {any}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, len, err });
+                std.log.err("[QUIC_DRIVE_TX_ERR] sender.send ip=0x{x} port={} family={any} len={} failed: {any}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, ctx.remote_addr.family, len, err });
                 return err;
             };
             count += 1;
@@ -1186,10 +1243,16 @@ fn recvCryptoDataCallback(
         }
 
         // 安装握手密钥（rx=客户端方向 c hs traffic，tx=服务端方向 s hs traffic）
-        const rx_aead = crypto.createAeadCtx(engine.crypto_provider, &flight.hs_rx_key, false) orelse return c.NGTCP2_ERR_CRYPTO;
-        const rx_hp = crypto.createHpCtx(engine.crypto_provider, &flight.hs_rx_hp) orelse return c.NGTCP2_ERR_CRYPTO;
-        const tx_aead = crypto.createAeadCtx(engine.crypto_provider, &flight.hs_tx_key, true) orelse return c.NGTCP2_ERR_CRYPTO;
-        const tx_hp = crypto.createHpCtx(engine.crypto_provider, &flight.hs_tx_hp) orelse return c.NGTCP2_ERR_CRYPTO;
+        // 按 flight.cipher_suite 分派 AEAD 算法与密钥/HP 有效长度；数组容量固定 32B，
+        // 有效字节数由套件决定（AES-128 → 16B，AES-256/ChaCha20 → 32B）。
+        const hs_key_len = flight.cipher_suite.keyLen();
+        const hs_hp_len = flight.cipher_suite.hpKeyLen();
+        const hs_algo = flight.cipher_suite.aeadAlgorithm();
+        const rx_aead = crypto.createAeadCtxAlgo(engine.crypto_provider, flight.hs_rx_key[0..hs_key_len], false, hs_algo) orelse return c.NGTCP2_ERR_CRYPTO;
+        const rx_hp = crypto.createHpCtx(engine.crypto_provider, flight.hs_rx_hp[0..hs_hp_len]) orelse return c.NGTCP2_ERR_CRYPTO;
+        const tx_aead = crypto.createAeadCtxAlgo(engine.crypto_provider, flight.hs_tx_key[0..hs_key_len], true, hs_algo) orelse return c.NGTCP2_ERR_CRYPTO;
+        const tx_hp = crypto.createHpCtx(engine.crypto_provider, flight.hs_tx_hp[0..hs_hp_len]) orelse return c.NGTCP2_ERR_CRYPTO;
+        ctx.cipher_suite = flight.cipher_suite;
 
         const rv1 = c.ngtcp2_conn_install_rx_handshake_key(conn.?, &rx_aead, &flight.hs_rx_iv, flight.hs_rx_iv.len, &rx_hp);
         if (rv1 != 0) return rv1;
@@ -1223,11 +1286,15 @@ fn recvCryptoDataCallback(
         var secrets = provider.processClientFinished(engine.allocator, state, fin[0 .. 4 + fin_len]) catch return c.NGTCP2_ERR_CRYPTO;
         defer provider.freeSecrets(engine.allocator, &secrets);
 
-        // 安装 1-RTT 应用密钥
-        const rx_aead = crypto.createAeadCtx(engine.crypto_provider, &secrets.app_rx_key, false) orelse return c.NGTCP2_ERR_CRYPTO;
-        const rx_hp = crypto.createHpCtx(engine.crypto_provider, &secrets.app_rx_hp) orelse return c.NGTCP2_ERR_CRYPTO;
-        const tx_aead = crypto.createAeadCtx(engine.crypto_provider, &secrets.app_tx_key, true) orelse return c.NGTCP2_ERR_CRYPTO;
-        const tx_hp = crypto.createHpCtx(engine.crypto_provider, &secrets.app_tx_hp) orelse return c.NGTCP2_ERR_CRYPTO;
+        // 安装 1-RTT 应用密钥（按 secrets.cipher_suite 分派；数组容量 32B，有效长度按套件切）
+        const ap_key_len = secrets.cipher_suite.keyLen();
+        const ap_hp_len = secrets.cipher_suite.hpKeyLen();
+        const ap_algo = secrets.cipher_suite.aeadAlgorithm();
+        const rx_aead = crypto.createAeadCtxAlgo(engine.crypto_provider, secrets.app_rx_key[0..ap_key_len], false, ap_algo) orelse return c.NGTCP2_ERR_CRYPTO;
+        const rx_hp = crypto.createHpCtx(engine.crypto_provider, secrets.app_rx_hp[0..ap_hp_len]) orelse return c.NGTCP2_ERR_CRYPTO;
+        const tx_aead = crypto.createAeadCtxAlgo(engine.crypto_provider, secrets.app_tx_key[0..ap_key_len], true, ap_algo) orelse return c.NGTCP2_ERR_CRYPTO;
+        const tx_hp = crypto.createHpCtx(engine.crypto_provider, secrets.app_tx_hp[0..ap_hp_len]) orelse return c.NGTCP2_ERR_CRYPTO;
+        ctx.cipher_suite = secrets.cipher_suite;
 
         const rv1 = c.ngtcp2_conn_install_rx_key(conn.?, &secrets.app_rx_secret, secrets.app_rx_secret.len, &rx_aead, &secrets.app_rx_iv, secrets.app_rx_iv.len, &rx_hp);
         if (rv1 != 0) return rv1;
@@ -1410,38 +1477,50 @@ fn updateKeyCallback(
     // 通过 user_data 获取 engine 实例的 crypto_provider，避免依赖全局变量
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data orelse return c.NGTCP2_ERR_CALLBACK_FAILURE));
     const provider = ctx.engine.crypto_provider;
-    if (rx_secret == null or tx_secret == null or current_rx_secret == null or current_tx_secret == null or secretlen != 32) {
+    // secretlen 允许 {32, 48}：SHA-256 套件（AES-128-GCM/ChaCha20-Poly1305）= 32，SHA-384 套件（AES-256-GCM）= 48。
+    // 数组容量按最大长度 48B 预留；实际使用切片 [0..secretlen] 与 ctx.cipher_suite.secretLen() 对齐。
+    if (rx_secret == null or tx_secret == null or current_rx_secret == null or current_tx_secret == null) {
         return c.NGTCP2_ERR_CALLBACK_FAILURE;
     }
+    if (secretlen != 32 and secretlen != 48) {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    if (secretlen != ctx.cipher_suite.secretLen()) {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+
+    const suite = ctx.cipher_suite;
+    const hash = suite.hashAlgorithm();
+    const key_len = suite.keyLen();
 
     const cur_rx_sec = current_rx_secret[0..secretlen];
     const cur_tx_sec = current_tx_secret[0..secretlen];
     const new_rx_sec = rx_secret[0..secretlen];
     const new_tx_sec = tx_secret[0..secretlen];
 
-    // RFC 9001 §6.1: Next Secrets = HKDF-Expand-Label(secret, "quic ku", "", secretlen)
-    cp.hkdfExpandLabel(provider, new_rx_sec, cur_rx_sec, "quic ku", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    cp.hkdfExpandLabel(provider, new_tx_sec, cur_tx_sec, "quic ku", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    // RFC 9001 §6.1: Next Secrets = HKDF-Expand-Label(secret, "quic ku", "", Hash.length)
+    cp.hkdfExpandLabelWithHash(provider, new_rx_sec, cur_rx_sec, "quic ku", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    cp.hkdfExpandLabelWithHash(provider, new_tx_sec, cur_tx_sec, "quic ku", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
-    // 派生新的 Key 与 IV
-    var new_rx_key: [16]u8 = undefined;
-    var new_tx_key: [16]u8 = undefined;
-    cp.hkdfExpandLabel(provider, &new_rx_key, new_rx_sec, "quic key", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    cp.hkdfExpandLabel(provider, &new_tx_key, new_tx_sec, "quic key", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    // 派生新的 Key 与 IV（数组容量 32B 覆盖最长 key；实际按 key_len 切片写入）
+    var new_rx_key: [32]u8 = undefined;
+    var new_tx_key: [32]u8 = undefined;
+    cp.hkdfExpandLabelWithHash(provider, new_rx_key[0..key_len], new_rx_sec, "quic key", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    cp.hkdfExpandLabelWithHash(provider, new_tx_key[0..key_len], new_tx_sec, "quic key", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
     if (rx_iv != null) {
-        cp.hkdfExpandLabel(provider, rx_iv[0..cp.IV_LEN], new_rx_sec, "quic iv", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        cp.hkdfExpandLabelWithHash(provider, rx_iv[0..cp.IV_LEN], new_rx_sec, "quic iv", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
     }
     if (tx_iv != null) {
-        cp.hkdfExpandLabel(provider, tx_iv[0..cp.IV_LEN], new_tx_sec, "quic iv", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        cp.hkdfExpandLabelWithHash(provider, tx_iv[0..cp.IV_LEN], new_tx_sec, "quic iv", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
     if (rx_aead_ctx != null) {
-        const wrap = crypto.createAeadCtx(provider, &new_rx_key, false) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        const wrap = crypto.createAeadCtxAlgo(provider, new_rx_key[0..key_len], false, suite.aeadAlgorithm()) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
         rx_aead_ctx.* = wrap;
     }
     if (tx_aead_ctx != null) {
-        const wrap = crypto.createAeadCtx(provider, &new_tx_key, true) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        const wrap = crypto.createAeadCtxAlgo(provider, new_tx_key[0..key_len], true, suite.aeadAlgorithm()) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
         tx_aead_ctx.* = wrap;
     }
 

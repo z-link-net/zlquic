@@ -10,6 +10,20 @@ const transport_provider = @import("transport_provider.zig");
 pub const UdpDatagramView = transport_provider.UdpDatagram;
 pub const TransportProvider = transport_provider.TransportProvider;
 pub const UdpHandle = transport_provider.UdpHandle;
+pub const RemoteAddr = transport_provider.RemoteAddr;
+pub const AddrFamily = transport_provider.AddrFamily;
+
+/// Linux sockaddr_storage 等价物：128 字节日志对齐到 usize，容纳 sockaddr_in / sockaddr_in6。
+/// Zig 0.16 std 未直接暴露 sockaddr_storage，此处手写以保持 recvfrom 输出缓冲可寻址。
+const SockRaw = extern struct {
+    storage: [128]u8 align(@alignOf(usize)) = [_]u8{0} ** 128,
+
+    pub inline fn family(self: *const SockRaw) u16 {
+        return @as(*align(1) const u16, @ptrCast(&self.storage)).*;
+    }
+};
+const AF_INET_LOCAL: u16 = 2; // Linux AF_INET
+const AF_INET6_LOCAL: u16 = 10; // Linux AF_INET6
 
 pub const UdpTransport = struct {
     provider: ?TransportProvider = null,
@@ -33,14 +47,25 @@ pub const UdpTransport = struct {
     }
 
     pub fn init(port: u16) !UdpTransport {
-        const rc = std.os.linux.socket(
-            std.posix.AF.INET,
-            std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
-            0,
-        );
-        const err = std.os.linux.errno(rc);
-        if (err != .SUCCESS) return error.SystemResources;
-        const fd: i32 = @intCast(rc);
+        // 双栈监听：AF_INET6 + IPV6_V6ONLY=0 → 单 socket 同时接收 IPv4/IPv6 UDP。
+        // 若内核未启用 IPv6（返回 EAFNOSUPPORT），回退到原有 AF_INET 单栈路径。
+        const proto = std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC;
+        var fd: i32 = undefined;
+        var use_v6 = true;
+        {
+            const rc6 = std.os.linux.socket(std.posix.AF.INET6, proto, 0);
+            const err6 = std.os.linux.errno(rc6);
+            if (err6 == .SUCCESS) {
+                fd = @intCast(rc6);
+            } else {
+                // 内核不支持 IPv6 socket，回退到 IPv4 单栈
+                const rc4 = std.os.linux.socket(std.posix.AF.INET, proto, 0);
+                const err4 = std.os.linux.errno(rc4);
+                if (err4 != .SUCCESS) return error.SystemResources;
+                fd = @intCast(rc4);
+                use_v6 = false;
+            }
+        }
         errdefer _ = std.os.linux.close(fd);
 
         // Multi-worker HTTP/3: every worker calls init() on the same UDP port.
@@ -55,15 +80,40 @@ pub const UdpTransport = struct {
             @sizeOf(c_int),
         );
 
-        var sa = std.posix.sockaddr.in{
-            .family = std.posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, port),
-            .addr = 0,
-            .zero = [_]u8{0} ** 8,
-        };
-        const bind_rc = std.os.linux.bind(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in));
-        const bind_err = std.os.linux.errno(bind_rc);
-        if (bind_err != .SUCCESS) return error.AddressInUse;
+        if (use_v6) {
+            // IPV6_V6ONLY=0 → 双栈：v4 报文以 v4-mapped 形式在 sockaddr_in6 中呈现。
+            const zero: c_int = 0;
+            _ = std.os.linux.setsockopt(
+                fd,
+                std.os.linux.SOL.IPV6,
+                0x21, // IPV6_V6ONLY (linux/in6.h)
+                std.mem.asBytes(&zero),
+                @sizeOf(c_int),
+            );
+            var sa6 = std.posix.sockaddr.in6{
+                .family = std.posix.AF.INET6,
+                .port = std.mem.nativeToBig(u16, port),
+                .flowinfo = 0,
+                .addr = [_]u8{0} ** 16, // in6addr_any
+                .scope_id = 0,
+            };
+            const bind_rc = std.os.linux.bind(fd, @ptrCast(&sa6), @sizeOf(std.posix.sockaddr.in6));
+            const bind_err = std.os.linux.errno(bind_rc);
+            if (bind_err != .SUCCESS) {
+                // 双栈 bind 失败时不轻易回退（可能端口已占用），直接返回错误，让运维感知
+                return error.AddressInUse;
+            }
+        } else {
+            var sa = std.posix.sockaddr.in{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = 0,
+                .zero = [_]u8{0} ** 8,
+            };
+            const bind_rc = std.os.linux.bind(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in));
+            const bind_err = std.os.linux.errno(bind_rc);
+            if (bind_err != .SUCCESS) return error.AddressInUse;
+        }
 
         return .{
             .provider = null,
@@ -94,44 +144,82 @@ pub const UdpTransport = struct {
         return buf;
     }
 
+    /// 兼容 API：v4-only 发送；IPv6 provider 场景下依然会转成 RemoteAddr 分发。
     pub fn sendTo(self: *UdpTransport, dst_ip: u32, dst_port: u16, data: []const u8) !usize {
+        return self.sendToAddr(.{ .ip = dst_ip, .port = dst_port, .family = .ipv4 }, data);
+    }
+
+    /// 主 API：按 RemoteAddr.family 分派 sockaddr_in / sockaddr_in6。
+    /// - provider 若实现 vtable.sendToAddr → 转发；
+    /// - 否则内建 POSIX 路径直接构造对应 sockaddr 发送。
+    pub fn sendToAddr(self: *UdpTransport, dst: RemoteAddr, data: []const u8) !usize {
         if (self.provider) |p| {
-            return p.sendTo(self.udp_handle, dst_ip, dst_port, data);
+            return p.sendToAddr(self.udp_handle, dst, data);
         }
-        var sa = std.posix.sockaddr.in{
-            .family = std.posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, dst_port),
-            .addr = dst_ip,
-            .zero = [_]u8{0} ** 8,
-        };
-        const rc = std.os.linux.sendto(
-            @intCast(self.udp_handle),
-            data.ptr,
-            data.len,
-            std.os.linux.MSG.NOSIGNAL,
-            @ptrCast(&sa),
-            @sizeOf(std.posix.sockaddr.in),
-        );
-        const err = std.os.linux.errno(rc);
-        if (err != .SUCCESS) return switch (err) {
-            .AGAIN => error.WouldBlock,
-            else => error.SystemResources,
-        };
-        return rc;
+        const fd: i32 = @intCast(self.udp_handle);
+        switch (dst.family) {
+            .ipv4 => {
+                var sa = std.posix.sockaddr.in{
+                    .family = std.posix.AF.INET,
+                    .port = std.mem.nativeToBig(u16, dst.port),
+                    .addr = std.mem.nativeToBig(u32, dst.ip),
+                    .zero = [_]u8{0} ** 8,
+                };
+                const rc = std.os.linux.sendto(
+                    fd,
+                    data.ptr,
+                    data.len,
+                    std.os.linux.MSG.NOSIGNAL,
+                    @ptrCast(&sa),
+                    @sizeOf(std.posix.sockaddr.in),
+                );
+                const err = std.os.linux.errno(rc);
+                if (err != .SUCCESS) return switch (err) {
+                    .AGAIN => error.WouldBlock,
+                    else => error.SystemResources,
+                };
+                return rc;
+            },
+            .ipv6 => {
+                var sa6 = std.posix.sockaddr.in6{
+                    .family = std.posix.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, dst.port),
+                    .flowinfo = 0,
+                    .addr = dst.ip6,
+                    .scope_id = 0,
+                };
+                const rc = std.os.linux.sendto(
+                    fd,
+                    data.ptr,
+                    data.len,
+                    std.os.linux.MSG.NOSIGNAL,
+                    @ptrCast(&sa6),
+                    @sizeOf(std.posix.sockaddr.in6),
+                );
+                const err = std.os.linux.errno(rc);
+                if (err != .SUCCESS) return switch (err) {
+                    .AGAIN => error.WouldBlock,
+                    else => error.SystemResources,
+                };
+                return rc;
+            },
+        }
     }
 
     pub fn recv(self: *UdpTransport, out: []u8) !UdpDatagramView {
         if (self.provider) |p| {
             return p.recv(self.udp_handle, out);
         }
-        var src_addr: std.posix.sockaddr.in = undefined;
-        var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+        // 用 SockRaw (128B, sockaddr_storage 等价) 承接，按 sa_family 分派 v4/v6；
+        // 双栈 socket 上 v4 报文呈现为 v4-mapped。
+        var ss: SockRaw = .{};
+        var addr_len: std.posix.socklen_t = @sizeOf(SockRaw);
         const rc = std.os.linux.recvfrom(
             @intCast(self.udp_handle),
             out.ptr,
             out.len,
             0,
-            @ptrCast(&src_addr),
+            @ptrCast(&ss),
             &addr_len,
         );
         const err = std.os.linux.errno(rc);
@@ -139,12 +227,47 @@ pub const UdpTransport = struct {
             .AGAIN => error.WouldBlock,
             else => error.SystemResources,
         };
-        return .{
-            .data = out[0..rc],
-            .remote_ip = src_addr.addr,
-            .remote_port = std.mem.bigToNative(u16, src_addr.port),
-            .local_port = self.local_port,
-        };
+        const fam = ss.family();
+        if (fam == AF_INET_LOCAL) {
+            const sa: *const std.posix.sockaddr.in = @ptrCast(&ss);
+            return .{
+                .data = out[0..rc],
+                .remote_ip = sa.addr,
+                .remote_port = std.mem.bigToNative(u16, sa.port),
+                .local_port = self.local_port,
+                .remote_family = .ipv4,
+            };
+        }
+        if (fam == AF_INET6_LOCAL) {
+            const sa6: *const std.posix.sockaddr.in6 = @ptrCast(&ss);
+            const bytes = sa6.addr; // [16]u8 直接（Zig 0.16 sockaddr.in6.addr）
+            // v4-mapped (::ffff:a.b.c.d) → 抽出 v4 填 remote_ip，保持上游 v4-only 逻辑无感
+            const is_v4_mapped =
+                bytes[0] == 0 and bytes[1] == 0 and bytes[2] == 0 and bytes[3] == 0 and
+                bytes[4] == 0 and bytes[5] == 0 and bytes[6] == 0 and bytes[7] == 0 and
+                bytes[8] == 0 and bytes[9] == 0 and bytes[10] == 0xff and bytes[11] == 0xff;
+            if (is_v4_mapped) {
+                // 网络字节序 4 字节 → host-order u32（沿用既有 remote_ip 约定）
+                const n: u32 = (@as(u32, bytes[12]) << 24) | (@as(u32, bytes[13]) << 16) |
+                    (@as(u32, bytes[14]) << 8) | @as(u32, bytes[15]);
+                return .{
+                    .data = out[0..rc],
+                    .remote_ip = std.mem.bigToNative(u32, n),
+                    .remote_port = std.mem.bigToNative(u16, sa6.port),
+                    .local_port = self.local_port,
+                    .remote_family = .ipv4,
+                };
+            }
+            return .{
+                .data = out[0..rc],
+                .remote_ip = 0,
+                .remote_port = std.mem.bigToNative(u16, sa6.port),
+                .local_port = self.local_port,
+                .remote_family = .ipv6,
+                .remote_ip6 = bytes,
+            };
+        }
+        return error.AddressFamilyNotSupported;
     }
 
     pub fn recvDatagram(self: *UdpTransport) !UdpDatagramView {

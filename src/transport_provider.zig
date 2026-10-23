@@ -10,9 +10,14 @@
 //   zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 TransportProvider 实现）
 
 const std = @import("std");
+const trait_mod = @import("engine/trait.zig");
 
 /// UDP 句柄（u64 数值，与 posix fd 及 zlstack handle 统一）
 pub const UdpHandle = u64;
+
+/// 地址族别名（与 trait.AddrFamily 同一 enum，供 UdpDatagram/RemoteAddr 共用）
+pub const AddrFamily = trait_mod.AddrFamily;
+pub const RemoteAddr = trait_mod.RemoteAddr;
 
 /// 接收到的数据报视图
 pub const UdpDatagram = struct {
@@ -23,6 +28,14 @@ pub const UdpDatagram = struct {
     lease_handle: ?*anyopaque = null,
     gso_size: u16 = 0,
     release_fn: ?*const fn (?*anyopaque) void = null,
+    /// IPv6 支持：新增字段带默认值，老 v4 provider 无需修改；
+    /// remote_family 默认 .ipv4 表示沿用 remote_ip（host-order u32）路径。
+    remote_family: AddrFamily = .ipv4,
+    /// 网络字节序 16 字节 IPv6 地址（仅 remote_family==.ipv6 有效）
+    remote_ip6: [16]u8 = [_]u8{0} ** 16,
+    /// 对端完整地址（provider 若在 recv 中一次性构造，engine 可直接引用；
+    /// 若为 null，engine 依据 remote_family/remote_ip/remote_ip6/remote_port 组装）
+    remote_addr: ?RemoteAddr = null,
 
     // 字段别名以向后兼容
     pub inline fn src_ip(self: UdpDatagram) u32 {
@@ -30,6 +43,25 @@ pub const UdpDatagram = struct {
     }
     pub inline fn src_port(self: UdpDatagram) u16 {
         return self.remote_port;
+    }
+
+    /// 组装为 RemoteAddr：优先使用 provider 已填好的 remote_addr；
+    /// 否则按 remote_family + ip/ip6 + port 合成（IPv4 沿用 host-order u32 约定）。
+    pub fn toRemoteAddr(self: UdpDatagram) RemoteAddr {
+        if (self.remote_addr) |a| return a;
+        return switch (self.remote_family) {
+            .ipv4 => .{
+                .ip = self.remote_ip,
+                .port = self.remote_port,
+                .family = .ipv4,
+            },
+            .ipv6 => .{
+                .ip = 0,
+                .port = self.remote_port,
+                .family = .ipv6,
+                .ip6 = self.remote_ip6,
+            },
+        };
     }
 
     pub inline fn isZeroCopy(self: UdpDatagram) bool {
@@ -71,6 +103,11 @@ pub const TransportProvider = struct {
 
         /// 零拷贝直接接收数据报（可选）
         recvDatagram: ?*const fn (*anyopaque, UdpHandle) anyerror!UdpDatagram = null,
+
+        /// 面向 RemoteAddr 的发送（可选）。
+        /// 若实现则 engine 会优先使用此入口，支持 IPv4/IPv6 分发；
+        /// 若未实现（null），engine 回退到 sendTo(dst_ip, dst_port, data)（v4-only 兼容路径）。
+        sendToAddr: ?*const fn (*anyopaque, UdpHandle, RemoteAddr, []const u8) anyerror!usize = null,
     };
 
     pub fn open(self: TransportProvider, local_port: u16) !UdpHandle {
@@ -91,5 +128,16 @@ pub const TransportProvider = struct {
 
     pub fn release(self: TransportProvider, dgram: *UdpDatagram) void {
         self.vtable.release(self.ptr, dgram);
+    }
+
+    /// 面向 RemoteAddr 的发送。
+    /// - 若 provider 实现 sendToAddr，直接调用；
+    /// - 否则回退到 v4 sendTo（要求 addr.family==.ipv4；IPv6 走此路径视为不支持）。
+    pub fn sendToAddr(self: TransportProvider, handle: UdpHandle, addr: RemoteAddr, data: []const u8) !usize {
+        if (self.vtable.sendToAddr) |f| {
+            return f(self.ptr, handle, addr, data);
+        }
+        if (addr.family != .ipv4) return error.AddressFamilyNotSupported;
+        return self.vtable.sendTo(self.ptr, handle, addr.ip, addr.port, data);
     }
 };

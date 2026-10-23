@@ -54,9 +54,42 @@ pub const ConnectionIdContext = struct {
     }
 };
 
+/// 地址族：ipv4 / ipv6。RemoteAddr 默认 ipv4，保证既有 `.ip = .., .port = ..` 字面量兼容。
+pub const AddrFamily = enum(u8) {
+    ipv4,
+    ipv6,
+};
+
+/// 对端地址。
+/// - ipv4：`ip` 为**主机字节序** u32（沿用历史约定），`ip6` 未使用；
+/// - ipv6：`ip6` 为 16 字节**网络字节序**数组（`in6_addr` 原样），`ip` 通常留 0 或填 v4-mapped 前缀（不参与发送路径）。
+/// 新增字段带默认值，既有 v4-only 字面量无需修改即可编译。
 pub const RemoteAddr = struct {
-    ip: u32,
-    port: u16,
+    ip: u32 = 0,
+    port: u16 = 0,
+    family: AddrFamily = .ipv4,
+    ip6: [16]u8 = [_]u8{0} ** 16,
+
+    /// 主机字节序 u32（IPv4）；对端为 IPv6 时返回 0（调用方应通过 `ip6` 取地址）。
+    pub fn ipv4Host(self: RemoteAddr) u32 {
+        return if (self.family == .ipv4) self.ip else 0;
+    }
+
+    /// IPv4 网络字节序 u32（socket 直接使用）；IPv6 返回 0。
+    pub fn ipv4Net(self: RemoteAddr) u32 {
+        if (self.family != .ipv4) return 0;
+        return std.mem.nativeToBig(u32, self.ip);
+    }
+
+    /// 判定同一地址（按 family 分支比较）。
+    pub fn eql(l: RemoteAddr, r: RemoteAddr) bool {
+        if (l.family != r.family) return false;
+        if (l.port != r.port) return false;
+        return switch (l.family) {
+            .ipv4 => l.ip == r.ip,
+            .ipv6 => std.mem.eql(u8, &l.ip6, &r.ip6),
+        };
+    }
 };
 
 pub const Stats = struct {
@@ -134,4 +167,25 @@ test "ConnectionId init, slice, eql, and hash" {
     const ctx = ConnectionIdContext{};
     try std.testing.expect(ctx.eql(cid1, cid2));
     try std.testing.expectEqual(ctx.hash(cid1), ctx.hash(cid2));
+}
+
+test "RemoteAddr default v4 backward-compat literal + family/ip6 eql dispatch" {
+    // 兼容旧字面量：只填 ip/port，family/ip6 走默认值
+    const v4_a = RemoteAddr{ .ip = 0x7F000001, .port = 8443 };
+    try std.testing.expectEqual(AddrFamily.ipv4, v4_a.family);
+    try std.testing.expectEqual(@as(u32, 0x7F000001), v4_a.ip);
+    try std.testing.expectEqual(@as(usize, 16), v4_a.ip6.len);
+
+    const v4_b = RemoteAddr{ .ip = 0x7F000001, .port = 8443 };
+    try std.testing.expect(v4_a.eql(v4_b));
+
+    // v6 字面量：family + ip6 网络序 16B；与同地址 v6 相等，与 v4 不等
+    var ip6: [16]u8 = [_]u8{0} ** 16;
+    ip6[0] = 0x20; ip6[1] = 0x01; ip6[15] = 0x01; // 2001::1
+    const v6_a = RemoteAddr{ .port = 443, .family = .ipv6, .ip6 = ip6 };
+    const v6_b = RemoteAddr{ .port = 443, .family = .ipv6, .ip6 = ip6 };
+    try std.testing.expect(v6_a.eql(v6_b));
+    try std.testing.expect(!v6_a.eql(v4_a));
+    // ipv4Host helper 在 v6 场景返回 0
+    try std.testing.expectEqual(@as(u32, 0), v6_a.ipv4Host());
 }
