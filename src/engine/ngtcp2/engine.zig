@@ -614,8 +614,8 @@ pub const Ngtcp2Engine = struct {
     /// O(1) 报文就地吸收与响应写出：只驱动命中此报文的具体连接，杜绝全表 O(N) 遍历
     pub fn onPacketIngest(self: *Ngtcp2Engine, data: []const u8, addr: trait.RemoteAddr, sender: anytype) !void {
         const ctx = (try self.ingestPacket(data, addr)) orelse return;
-        _ = self.processConnectionHttp3Streams(ctx) catch 0;
-        _ = self.driveConnectionTx(ctx, sender) catch {};
+        _ = try self.processConnectionHttp3Streams(ctx);
+        _ = try self.driveConnectionTx(ctx, sender);
         ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         // 标记连接需要超时检查
         self.markExpiryPending(ctx);
@@ -892,6 +892,22 @@ pub const Ngtcp2Engine = struct {
         if (ctx.is_expiry_pending) return;
         self.expiry_pending_conns.append(self.allocator, ctx) catch return;
         ctx.is_expiry_pending = true;
+    }
+
+    /// 获取待超时队列中所有活跃连接的最早到期时间戳（纳秒）
+    /// 用于动态驱动 Worker 事件循环超时时间，消除硬编码定时器引起的重传长尾延迟
+    pub fn getEarliestExpiry(self: *const Ngtcp2Engine) ?u64 {
+        if (self.expiry_pending_conns.items.len == 0) return null;
+        var earliest: u64 = std.math.maxInt(u64);
+        for (self.expiry_pending_conns.items) |ctx| {
+            if (ctx.cached_expiry != 0 and ctx.cached_expiry != std.math.maxInt(u64)) {
+                if (ctx.cached_expiry < earliest) {
+                    earliest = ctx.cached_expiry;
+                }
+            }
+        }
+        if (earliest == std.math.maxInt(u64)) return null;
+        return earliest;
     }
 
     /// 处理单个 QUIC 连接中的活跃 HTTP/3 流
