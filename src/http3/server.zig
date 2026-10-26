@@ -359,9 +359,14 @@ pub fn encodeResponse(
 }
 
 /// 从 Stream 字节流中解析 HTTP/3 请求
+/// P1-5: 添加 MAX_HEADER_LIST_SIZE 限制和伪头部完整性验证
 pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
     var req: Request = .{};
     var offset: usize = 0;
+    var total_header_size: u64 = 0;
+    var has_method = false;
+    var has_path = false;
+    var has_scheme = false;
 
     while (offset < data.len) {
         const frame = try decodeFrame(data[offset..]);
@@ -369,11 +374,16 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
 
         switch (frame.frame_type) {
             FrameType.HEADERS => {
+                total_header_size += frame.payload.len;
+                // P1-5: 请求头总大小限制，防止内存耗尽攻击
+                if (total_header_size > SETTINGS_MAX_HEADER_LIST_SIZE) {
+                    return error.HeaderListTooLarge;
+                }
                 try qpack.decodeHeaders(frame.payload, &req.headers, &req.allocated_strings, allocator);
                 for (req.headers.items) |h| {
-                    if (std.mem.eql(u8, h.name, ":method")) req.method = h.value;
-                    if (std.mem.eql(u8, h.name, ":path")) req.path = h.value;
-                    if (std.mem.eql(u8, h.name, ":scheme")) req.scheme = h.value;
+                    if (std.mem.eql(u8, h.name, ":method")) { req.method = h.value; has_method = true; }
+                    if (std.mem.eql(u8, h.name, ":path")) { req.path = h.value; has_path = true; }
+                    if (std.mem.eql(u8, h.name, ":scheme")) { req.scheme = h.value; has_scheme = true; }
                     if (std.mem.eql(u8, h.name, ":authority")) req.authority = h.value;
                 }
             },
@@ -385,6 +395,12 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
             },
         }
     }
+
+    // P1-5: 伪头部完整性验证 (RFC 9114 §4.3.1)
+    // CONNECT 方法可以省略 :path 和 :scheme
+    if (!has_method) return error.MissingPseudoHeaderMethod;
+    if (!has_path and !std.mem.eql(u8, req.method, "CONNECT")) return error.MissingPseudoHeaderPath;
+    if (!has_scheme and !std.mem.eql(u8, req.method, "CONNECT")) return error.MissingPseudoHeaderScheme;
 
     return req;
 }

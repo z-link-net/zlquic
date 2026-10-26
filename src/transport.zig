@@ -219,12 +219,21 @@ pub const UdpTransport = struct {
         }
     }
 
-    /// UDP GSO 批量发送（Linux UDP_SEGMENT）
-    /// 将多个 UDP 数据报合并到一次 sendmmsg 系统调用中发送
+    /// Linux mmsghdr 结构体（sendmmsg / recvmmsg 系统调用参数）
+    const Mmsghdr = extern struct {
+        msg_hdr: std.os.linux.msghdr,
+        msg_len: u32,
+    };
+
+    /// Linux sendmmsg 系统调用号 (x86_64)
+    extern "c" fn syscall3(n: usize, a1: usize, a2: usize, a3: usize) usize;
+
+    /// UDP GSO 批量发送 — 使用 Linux sendmmsg 系统调用 (syscall 307)
+    /// 将多个 UDP 数据报合并到一次系统调用中发送，显著降低 syscall 开销
     /// 返回成功发送的数据报数量
     pub fn sendmmsgBatch(self: *UdpTransport, msgs: []const BatchMsg) usize {
         if (self.provider) |p| {
-            // 如果有 provider，逐个发送（provider 可能不支持 GSO）
+            // provider 路径：逐个发送（provider 可能不支持 GSO）
             var sent: usize = 0;
             for (msgs) |m| {
                 _ = p.sendTo(self.udp_handle, m.data, m.dst) catch break;
@@ -232,36 +241,169 @@ pub const UdpTransport = struct {
             }
             return sent;
         }
-        // 原生路径：使用 sendto 逐个发送（sendmmsg 包装器需要 C 库链接）
-        // GSO 真正的收益在 provider 层（如 zlcore 的 AF_XDP 批量路径）
-        var sent: usize = 0;
-        for (msgs) |m| {
-            _ = self.sendToAddr(m.data, m.dst) catch break;
-            sent += 1;
+
+        // 原生路径：使用 sendmmsg 系统调用批量发送
+        const fd: i32 = @intCast(self.udp_handle);
+        const batch_size = @min(msgs.len, 64); // 内核上限 UIO_MAXIOV=1024，实际 64 足够
+
+        // 在栈上构建 mmsghdr 数组 + iov 数组 + sockaddr 数组
+        var mmsgs: [64]Mmsghdr = undefined;
+        var iovecs: [64]std.os.linux.iovec_const = undefined;
+        var sa_storage: [64]SockRaw = undefined;
+
+        var valid: usize = 0;
+        for (msgs[0..batch_size]) |m| {
+            const sa = &sa_storage[valid];
+            @memset(&sa.storage, 0);
+            switch (m.dst.family) {
+                .ipv4 => {
+                    const s4: *std.posix.sockaddr.in = @ptrCast(sa);
+                    s4.family = std.posix.AF.INET;
+                    s4.port = std.mem.nativeToBig(u16, m.dst.port);
+                    s4.addr = std.mem.nativeToBig(u32, m.dst.ip);
+                    iovecs[valid] = .{ .base = @constCast(m.data.ptr), .len = m.data.len };
+                    mmsgs[valid] = .{
+                        .msg_hdr = .{
+                            .name = @ptrCast(sa),
+                            .namelen = @sizeOf(std.posix.sockaddr.in),
+                            .iov = @ptrCast(&iovecs[valid]),
+                            .iovlen = 1,
+                            .control = null,
+                            .controllen = 0,
+                            .flags = 0,
+                        },
+                        .msg_len = 0,
+                    };
+                },
+                .ipv6 => {
+                    const s6: *std.posix.sockaddr.in6 = @ptrCast(sa);
+                    s6.family = std.posix.AF.INET6;
+                    s6.port = std.mem.nativeToBig(u16, m.dst.port);
+                    s6.flowinfo = 0;
+                    s6.addr = m.dst.ip6;
+                    s6.scope_id = 0;
+                    iovecs[valid] = .{ .base = @constCast(m.data.ptr), .len = m.data.len };
+                    mmsgs[valid] = .{
+                        .msg_hdr = .{
+                            .name = @ptrCast(sa),
+                            .namelen = @sizeOf(std.posix.sockaddr.in6),
+                            .iov = @ptrCast(&iovecs[valid]),
+                            .iovlen = 1,
+                            .control = null,
+                            .controllen = 0,
+                            .flags = 0,
+                        },
+                        .msg_len = 0,
+                    };
+                },
+            }
+            valid += 1;
         }
-        return sent;
+        if (valid == 0) return 0;
+
+        // sendmmsg syscall (307 on x86_64)
+        const rc = std.os.linux.syscall3(307, @intCast(fd), @intFromPtr(&mmsgs), valid);
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS) {
+            // 回退到逐个 sendto
+            var sent: usize = 0;
+            for (msgs[0..batch_size]) |m| {
+                _ = self.sendToAddr(m.data, m.dst) catch break;
+                sent += 1;
+            }
+            return sent;
+        }
+        return @intCast(rc);
     }
 
-    /// 批量接收 UDP 数据报（recvmmsg 等价）
-    /// 返回成功接收的数据报数量
+    /// 批量接收 UDP 数据报 — 使用 Linux recvmmsg 系统调用 (syscall 299)
+    /// 返回成功接收的数据报数量，填充 out_dgrams
     pub fn recvmmsgBatch(self: *UdpTransport, out_bufs: [][]u8, out_dgrams: []UdpDatagramView) usize {
-        var received: usize = 0;
-        for (out_bufs, 0..) |buf, i| {
-            if (i >= out_dgrams.len) break;
-            self.recv(buf) catch break;
-            // recv 已填充 buf，需要构造 UdpDatagramView
-            // 简化：实际 provider 路径中由 provider 填充
-            received += 1;
+        const batch_size = @min(@min(out_bufs.len, out_dgrams.len), 64);
+        if (batch_size == 0) return 0;
+
+        if (self.provider) |p| {
+            // provider 路径：逐个接收
+            var received: usize = 0;
+            for (out_bufs[0..batch_size]) |buf| {
+                p.recv(self.udp_handle, buf) catch break;
+                received += 1;
+            }
+            return received;
+        }
+
+        // 原生路径：使用 recvmmsg 系统调用批量接收
+        const fd: i32 = @intCast(self.udp_handle);
+        var mmsgs: [64]Mmsghdr = undefined;
+        var iovecs: [64]std.os.linux.iovec = undefined;
+        var sa_storage: [64]SockRaw = undefined;
+        var addr_lens: [64]std.posix.socklen_t = undefined;
+
+        for (out_bufs[0..batch_size], 0..) |buf, i| {
+            addr_lens[i] = @sizeOf(SockRaw);
+            @memset(&sa_storage[i].storage, 0);
+            iovecs[i] = .{ .base = buf.ptr, .len = buf.len };
+            mmsgs[i] = .{
+                .msg_hdr = .{
+                    .name = @ptrCast(&sa_storage[i]),
+                    .namelen = addr_lens[i],
+                    .iov = @ptrCast(&iovecs[i]),
+                    .iovlen = 1,
+                    .control = null,
+                    .controllen = 0,
+                    .flags = 0,
+                },
+                .msg_len = 0,
+            };
+        }
+
+        // recvmmsg syscall (299 on x86_64), flags=0 (non-blocking handled by socket O_NONBLOCK)
+        const rc = std.os.linux.syscall3(299, @intCast(fd), @intFromPtr(&mmsgs), 0);
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS) return 0;
+
+        const received: usize = @intCast(rc);
+        for (0..received) |i| {
+            const data_len: usize = mmsgs[i].msg_len;
+            const ss = &sa_storage[i];
+            const fam = ss.family();
+            if (fam == AF_INET_LOCAL) {
+                const sa: *const std.posix.sockaddr.in = @ptrCast(ss);
+                out_dgrams[i] = .{
+                    .data = out_bufs[i][0..data_len],
+                    .remote_ip = sa.addr,
+                    .remote_port = std.mem.bigToNative(u16, sa.port),
+                    .local_port = self.local_port,
+                    .remote_family = .ipv4,
+                };
+            } else if (fam == AF_INET6_LOCAL) {
+                const sa6: *const std.posix.sockaddr.in6 = @ptrCast(ss);
+                const bytes = sa6.addr;
+                out_dgrams[i] = .{
+                    .data = out_bufs[i][0..data_len],
+                    .remote_ip = 0,
+                    .remote_port = std.mem.bigToNative(u16, sa6.port),
+                    .local_port = self.local_port,
+                    .remote_family = .ipv6,
+                    .remote_ip6 = bytes,
+                };
+            }
         }
         return received;
     }
 
     /// 尝试设置 UDP GSO 批量发送缓冲区大小（Linux UDP_SEGMENT）
+    /// 通过 setsockopt(SOL_UDP, UDP_SEGMENT) 设置默认 segment 大小
     pub fn enableGso(self: *UdpTransport, max_segment_size: u32) !void {
         if (self.provider != null) return; // provider 自行管理
-        // Linux: setsockopt(SOL_UDP, UDP_SEGMENT, ...) 在 per-syscall 级别设置
-        // 真正的 GSO 需要 sendmsg + UDP_SEGMENT cmsg，此处仅标记支持
-        _ = max_segment_size;
+        const fd: i32 = @intCast(self.udp_handle);
+        // Linux SOL_UDP = 0x11, UDP_SEGMENT = 103
+        const SOL_UDP: u32 = 0x11;
+        const UDP_SEGMENT: u32 = 103;
+        const seg_size: u32 = max_segment_size;
+        const rc = std.os.linux.setsockopt(fd, SOL_UDP, UDP_SEGMENT, &seg_size, @sizeOf(u32));
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS) return error.SystemResources;
     }
 
     /// 设置 SO_INCOMING_CPU 绑定连接到特定 CPU（P3-16 Worker 亲和性）

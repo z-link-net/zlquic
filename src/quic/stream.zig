@@ -216,6 +216,21 @@ pub const Stream = struct {
             try self.drainContiguousBufferedChunks();
         } else if (offset > self.rx_contiguous_offset) {
             // 存在空洞，进入暂存队列
+            // P1-6: 去重检查 — 跳过完全被现有分段覆盖的重复数据
+            const new_end = offset + data.len;
+            var is_dup = false;
+            for (self.buffered_chunks.items) |existing| {
+                const ex_end = existing.offset + existing.data.len;
+                if (offset >= existing.offset and new_end <= ex_end) {
+                    // 完全被覆盖 — 纯重复，跳过
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (is_dup) {
+                if (fin) self.markFinReceived();
+                return;
+            }
             if (self.buffered_bytes + data.len > self.max_buffered_bytes) {
                 return error.ReassemblyBufferFull;
             }

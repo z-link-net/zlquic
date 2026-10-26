@@ -30,6 +30,8 @@ pub const QuicConfig = struct {
     congestion_window_growth_threshold: u64 = 8 * 1472,
     enable_pacing: bool = true,
     pacing_max_datagram_size: u16 = 1500,
+    /// 单次 driveConnectionTx 最大发送数据报数（P0-2: 原硬编码 128 提升为可配）
+    max_tx_burst: usize = 256,
 
     // ACK 参数
     ack_delay_exponent: u8 = 3,
@@ -43,6 +45,16 @@ pub const QuicConfig = struct {
     // MTU
     initial_ptu: u16 = 1472,
     max_ptu: u16 = 9000,
+
+    // P3-15: Stateless Reset (RFC 9000 §10.3) & Connection Migration (§9)
+    /// 启用 Stateless Reset Token 生成与验证
+    enable_stateless_reset: bool = true,
+    /// Stateless Reset Token 长度（RFC 9000 §10.3: 固定 16 字节）
+    stateless_reset_token_len: u8 = 16,
+    /// 启用连接迁移支持（RFC 9000 §9）
+    enable_connection_migration: bool = true,
+    /// 迁移验证（PATH_CHALLENGE/RESPONSE）超时 ms
+    migration_validation_timeout_ms: u64 = 5000,
 
     // 扩展支持
     max_datagram_frame_size: u64 = 1500, // RFC 9221

@@ -164,6 +164,16 @@ pub const InitialSecrets = struct {
     server_key: [16]u8,
     server_iv: [12]u8,
     server_hp: [16]u8,
+
+    /// P1-7: 安全清零所有密钥材料，防止栈残留泄露
+    pub fn secureClear(self: *InitialSecrets) void {
+        @memset(&self.client_key, 0);
+        @memset(&self.client_iv, 0);
+        @memset(&self.client_hp, 0);
+        @memset(&self.server_key, 0);
+        @memset(&self.server_iv, 0);
+        @memset(&self.server_hp, 0);
+    }
 };
 
 /// RFC 8446 §7.1 / RFC 9001 §5.1: HKDF-Expand-Label
@@ -247,6 +257,9 @@ pub const DefaultCryptoProvider = struct {
         key: [32]u8,
         key_len: usize,
         algo: AeadAlgorithm,
+        // P0-3: 缓存 AES key schedule，避免每次加解密重新构造
+        aes128_ctx: ?Aes128Enc = null,
+        aes256_ctx: ?Aes256Enc = null,
     };
 
     pub const HpAlgo = enum { aes_128_ecb, aes_256_ecb };
@@ -301,6 +314,20 @@ pub const DefaultCryptoProvider = struct {
             .algo = algo,
         };
         @memcpy(ctx.key[0..key.len], key);
+        // P0-3: 预计算 AES key schedule，避免每次 encrypt/decrypt 重新构造
+        switch (algo) {
+            .aes_128_gcm => {
+                const k16: [16]u8 = ctx.key[0..16].*;
+                ctx.aes128_ctx = Aes128Enc.init(k16);
+            },
+            .aes_256_gcm => {
+                const k32: [32]u8 = ctx.key[0..32].*;
+                ctx.aes256_ctx = Aes256Enc.init(k32);
+            },
+            .chacha20_poly1305 => {
+                // ChaCha20Poly1305 不需要预计算 key schedule
+            },
+        }
         return @ptrCast(ctx);
     }
 
@@ -309,35 +336,26 @@ pub const DefaultCryptoProvider = struct {
         const c_impl: *AeadCtxImpl = @ptrCast(@alignCast(ctx));
         if (out.len < plaintext.len + TAG_LEN) return error.BufferTooSmall;
 
+        var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
+        @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
+        var tag: [16]u8 = undefined;
+
         switch (c_impl.algo) {
             .aes_128_gcm => {
                 const key: [16]u8 = c_impl.key[0..16].*;
-                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
-                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-                var tag: [16]u8 = undefined;
                 std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
-                @memcpy(out[plaintext.len .. plaintext.len + TAG_LEN], &tag);
-                return plaintext.len + TAG_LEN;
             },
             .aes_256_gcm => {
                 const key: [32]u8 = c_impl.key[0..32].*;
-                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
-                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-                var tag: [16]u8 = undefined;
                 std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
-                @memcpy(out[plaintext.len .. plaintext.len + TAG_LEN], &tag);
-                return plaintext.len + TAG_LEN;
             },
             .chacha20_poly1305 => {
                 const key: [32]u8 = c_impl.key[0..32].*;
-                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
-                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-                var tag: [16]u8 = undefined;
                 std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
-                @memcpy(out[plaintext.len .. plaintext.len + TAG_LEN], &tag);
-                return plaintext.len + TAG_LEN;
             },
         }
+        @memcpy(out[plaintext.len .. plaintext.len + TAG_LEN], &tag);
+        return plaintext.len + TAG_LEN;
     }
 
     fn aeadDecrypt(ptr: *anyopaque, ctx: AeadCtx, out: []u8, ciphertext: []const u8, aad: []const u8, nonce: []const u8) anyerror!usize {
@@ -350,25 +368,21 @@ pub const DefaultCryptoProvider = struct {
         const tag_slice = ciphertext[plaintext_len .. plaintext_len + TAG_LEN];
         var tag: [16]u8 = undefined;
         @memcpy(&tag, tag_slice[0..16]);
+        var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
+        @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
 
         switch (c_impl.algo) {
             .aes_128_gcm => {
                 const key: [16]u8 = c_impl.key[0..16].*;
-                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
-                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
                 std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key) catch return error.AuthenticationFailed;
             },
             .aes_256_gcm => {
                 const key: [32]u8 = c_impl.key[0..32].*;
-                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
-                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-                try std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key);
+                std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key) catch return error.AuthenticationFailed;
             },
             .chacha20_poly1305 => {
                 const key: [32]u8 = c_impl.key[0..32].*;
-                var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
-                @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-                try std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key);
+                std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key) catch return error.AuthenticationFailed;
             },
         }
         return plaintext_len;

@@ -67,44 +67,78 @@ pub const ZeroRttContext = struct {
 };
 
 /// PSK 缓存（存储最近会话的 PSK 以供 0-RTT 恢复使用）
+/// P2-13: 使用 HashMap 哈希索引替代线性扫描，O(1) 查找
 pub const PskCache = struct {
     allocator: std.mem.Allocator,
-    /// PSK 列表（简单实现，生产环境可用 LRU 缓存）
-    entries: std.ArrayListUnmanaged(PskInfo) = .{ .items = &.{}, .capacity = 0 },
+    /// PSK 哈希表（identity → PskInfo）
+    entries: std.StringHashMapUnmanaged(PskInfo) = .{},
     /// 最大缓存条目数
     max_entries: usize = 64,
+    /// 插入顺序追踪（用于 LRU 淘汰）
+    insertion_order: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
 
     pub fn init(allocator: std.mem.Allocator) PskCache {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *PskCache) void {
-        for (self.entries.items) |entry| {
-            self.allocator.free(entry.identity);
-            self.allocator.free(entry.secret);
+        var iter = self.entries.iterator();
+        while (iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.secret);
         }
         self.entries.deinit(self.allocator);
+        self.insertion_order.deinit(self.allocator);
     }
 
     /// 添加 PSK 到缓存
     pub fn put(self: *PskCache, psk: PskInfo) !void {
-        if (self.entries.items.len >= self.max_entries) {
-            // 移除最旧的条目
-            const oldest = self.entries.orderedRemove(0);
-            self.allocator.free(oldest.identity);
-            self.allocator.free(oldest.secret);
-        }
-        try self.entries.append(self.allocator, psk);
-    }
-
-    /// 查找 PSK（通过 identity 匹配）
-    pub fn lookup(self: *const PskCache, identity: []const u8) ?PskInfo {
-        for (self.entries.items) |entry| {
-            if (std.mem.eql(u8, entry.identity, identity)) {
-                return entry;
+        // 如果已存在同名 identity，先移除旧的
+        if (self.entries.fetchRemove(psk.identity)) |old_entry| {
+            self.allocator.free(old_entry.key);
+            self.allocator.free(old_entry.value.secret);
+            // 从 insertion_order 中移除旧 key
+            for (self.insertion_order.items, 0..) |k, i| {
+                if (std.mem.eql(u8, k, psk.identity)) {
+                    _ = self.insertion_order.orderedRemove(i);
+                    break;
+                }
             }
         }
-        return null;
+
+        // LRU 淘汰
+        while (self.entries.count() >= self.max_entries) {
+            if (self.insertion_order.items.len > 0) {
+                const oldest_key = self.insertion_order.orderedRemove(0);
+                if (self.entries.fetchRemove(oldest_key)) |old| {
+                    self.allocator.free(old.key);
+                    self.allocator.free(old.value.secret);
+                }
+            } else {
+                break;
+            }
+        }
+
+        // 复制 identity 和 secret（缓存拥有所有权）
+        const identity_copy = try self.allocator.dupe(u8, psk.identity);
+        const secret_copy = try self.allocator.dupe(u8, psk.secret);
+        const stored_psk = PskInfo{
+            .identity = identity_copy,
+            .secret = secret_copy,
+            .cipher_suite = psk.cipher_suite,
+            .created_ns = psk.created_ns,
+            .max_early_data_size = psk.max_early_data_size,
+        };
+        try self.entries.put(self.allocator, identity_copy, stored_psk);
+        try self.insertion_order.append(self.allocator, identity_copy);
+
+        // 释放调用方传入的 identity 和 secret（缓存持有自己的拷贝）
+        // 注意：调用方仍需自行管理原始内存
+    }
+
+    /// 查找 PSK（通过 identity 哈希查找，O(1)）
+    pub fn lookup(self: *const PskCache, identity: []const u8) ?PskInfo {
+        return self.entries.get(identity);
     }
 };
 
@@ -126,7 +160,9 @@ test "PskCache basic" {
     var cache = PskCache.init(std.testing.allocator);
     defer cache.deinit();
     const identity = try std.testing.allocator.dupe(u8, "session-ticket-1");
+    defer std.testing.allocator.free(identity);
     const secret = try std.testing.allocator.dupe(u8, "psk-secret-32-bytes-aaaaaaaaaa");
+    defer std.testing.allocator.free(secret);
     try cache.put(.{
         .identity = identity,
         .secret = secret,

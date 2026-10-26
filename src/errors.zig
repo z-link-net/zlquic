@@ -99,6 +99,24 @@ pub const QuicError = enum(u64) {
     }
 };
 
+/// P2-9: 合并原 error.zig 的 Zig error set，消除同名歧义
+/// 用于 catch 路径的错误处理（与 QuicError enum 互补）
+pub const QuicErrorSet = error{
+    HandshakeFailed,
+    ConnectionClosed,
+    StreamLimitExceeded,
+    InvalidPacket,
+    ProtocolViolation,
+    InternalError,
+    Ngtcp2InitFailed,
+    CryptoInitFailed,
+    WouldBlock,
+    OutOfMemory,
+    BadFd,
+    ConnectionResetByPeer,
+    NotSupported,
+};
+
 /// Initial 报文放大限制状态（RFC 9000 §8.1）
 /// 服务端在收到客户端完成握手前，发送的数据不能超过接收数据的 3 倍
 pub const AmplificationLimit = struct {

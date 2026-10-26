@@ -1,11 +1,12 @@
 // native_engine.zig
-// 纯 Zig QUIC 引擎骨架（不依赖 ngtcp2）
+// DEPRECATED: 纯 Zig QUIC 引擎骨架（不依赖 ngtcp2）
 //
-// 这是一个架构骨架文件，定义了纯 Zig 实现的 QUIC 引擎接口框架。
-// 当前生产路径使用 ngtcp2 适配器（engine/ngtcp2/engine.zig），
-// 本文件为未来去除 ngtcp2 依赖的纯 Zig 实现预留接口和架构。
+// ⚠️  此文件为架构骨架（skeleton），所有核心方法均为空实现或 stub。
+// 生产路径使用 ngtcp2 适配器（engine/ngtcp2/engine.zig），不要使用本文件。
+// ngtcp2 1.25.0 已修复旧版 bug，纯 Zig 实现优先级降低，此文件仅保留接口参考。
+// 如需启用，需完整实现帧解析/编码、加密、传输、握手等全部 Provider VTable 方法。
 //
-// 设计原则：
+// 原始设计原则（供未来参考）：
 //   - 接口与 ngtcp2 引擎对齐（可互换）
 //   - 状态机直接映射 RFC 9000 §5 六态
 //   - 加密、传输、握手通过 Provider VTable 注入

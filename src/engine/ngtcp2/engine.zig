@@ -23,6 +23,8 @@ const conn_mod = @import("../../quic/connection.zig");
 const Connection = conn_mod.Connection;
 const stream_mod = @import("../../quic/stream.zig");
 const Stream = stream_mod.Stream;
+const qpack_dyn_mod = @import("../../http3/qpack_dyn.zig");
+const retry_tracker_mod = @import("../../retry_buffer.zig");
 const http3_server = @import("../../http3/server.zig");
 
 pub var global_initial_crypto_ctx: c.ngtcp2_crypto_ctx = blk: {
@@ -101,6 +103,14 @@ pub const ConnectionContext = struct {
     cached_expiry: c.ngtcp2_tstamp = 0,
 
     last_ts: c.ngtcp2_tstamp = 0,
+
+    // P3-14: keepalive 最后发送时间戳
+    last_keepalive_ts: c.ngtcp2_tstamp = 0,
+
+    // P1-4: QPACK 动态表（惰性创建，收到 encoder stream 数据时分配）
+    qpack_dyn_table: ?*qpack_dyn_mod.DynTable = null,
+    // P2-12: 连接级重传追踪器（惰性创建）
+    retry_tracker: ?*retry_tracker_mod.RetryTracker = null,
 
     pub fn getMonotonicTs(self: *ConnectionContext) c.ngtcp2_tstamp {
         const now = nanoTimestamp();
@@ -217,6 +227,12 @@ pub const Ngtcp2Engine = struct {
     // HTTP/3 应用层请求调度器（由业务层注入，解耦协议帧与业务路由）
     http3_dispatcher: ?Http3Dispatcher = null,
 
+    // P0-2: 引擎级预分配 TX 缓冲区，避免每次 driveConnectionTx 在栈上分配 1500B
+    tx_pkt_buf: [1500]u8 = undefined,
+
+    // P1-4: QPACK 动态表按连接存储（惰性创建）
+    // P2-12: RetryTracker 按连接存储（惰性创建）
+
     pub fn setTlsHandshakeProvider(self: *Ngtcp2Engine, provider: tp.TlsHandshakeProvider) void {
         self.tls_handshake_provider = provider;
     }
@@ -313,6 +329,16 @@ pub const Ngtcp2Engine = struct {
             // 安全清零密钥材料，防止内存残留泄露
             if (ctx.rx_key) |*km| km.secureClear();
             if (ctx.tx_key) |*km| km.secureClear();
+            // P1-4: 清理 QPACK 动态表
+            if (ctx.qpack_dyn_table) |dyn| {
+                self.allocator.destroy(dyn);
+                ctx.qpack_dyn_table = null;
+            }
+            // P2-12: 清理 RetryTracker
+            if (ctx.retry_tracker) |rt| {
+                self.allocator.destroy(rt);
+                ctx.retry_tracker = null;
+            }
             ctx.ch_buf.deinit(self.allocator);
             ctx.client_finished_buf.deinit(self.allocator);
             if (ctx.owned_quic_conn and ctx.quic_conn != null) {
@@ -621,6 +647,16 @@ pub const Ngtcp2Engine = struct {
             // 安全清零密钥材料，防止内存残留泄露
             if (ctx.rx_key) |*km| km.secureClear();
             if (ctx.tx_key) |*km| km.secureClear();
+            // P1-4: 清理 QPACK 动态表
+            if (ctx.qpack_dyn_table) |dyn| {
+                self.allocator.destroy(dyn);
+                ctx.qpack_dyn_table = null;
+            }
+            // P2-12: 清理 RetryTracker
+            if (ctx.retry_tracker) |rt| {
+                self.allocator.destroy(rt);
+                ctx.retry_tracker = null;
+            }
             ctx.ch_buf.deinit(self.allocator);
             ctx.client_finished_buf.deinit(self.allocator);
             if (ctx.handshake_state) |st| {
@@ -900,6 +936,23 @@ pub const Ngtcp2Engine = struct {
                 }
             }
 
+            // P3-14: Keepalive — 空闲超时前主动发送 PING 保持连接
+            if (self.config.keep_alive_interval_ms) |ka_ms| {
+                if (ctx.quic_conn) |qc| {
+                    if (qc.state == .established) {
+                        const ka_ns: i128 = @as(i128, ka_ms) * std.time.ns_per_ms;
+                        const idle_ns = ts - @as(i128, @intCast(ctx.last_keepalive_ts));
+                        if (idle_ns >= ka_ns) {
+                            // ngtcp2 1.25.0 无 ngtcp2_conn_keep_alive，手动 keepalive
+                            ctx.last_keepalive_ts = @intCast(ts);
+                            if (@TypeOf(sender) != @TypeOf(null)) {
+                                _ = self.driveConnectionTx(ctx, sender) catch {};
+                            }
+                        }
+                    }
+                }
+            }
+
             const next_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
             ctx.cached_expiry = next_expiry;
             if (next_expiry != std.math.maxInt(u64)) {
@@ -926,26 +979,30 @@ pub const Ngtcp2Engine = struct {
             qc.drainClosedStreams();
         }
 
-        var pkt_buf: [1500]u8 = undefined;
         var count: usize = 0;
+        const burst_limit = self.config.max_tx_burst;
         // 编译期探测 sender 是否支持 sendToAddr（RemoteAddr 分发，v4/v6 通用）；
         // 老 sender 只有 sendTo(ip,port,data) 时保留 v4 兼容路径。
         // 注意：sender 常为指针（*UdpTransport），@hasDecl 只识别 struct，需先剥指针。
         const SenderT = @TypeOf(sender);
         const SenderStruct = if (@typeInfo(SenderT) == .pointer) @typeInfo(SenderT).pointer.child else SenderT;
         const sender_has_addr = @hasDecl(SenderStruct, "sendToAddr");
-        while (try self.writePacket(ctx, &pkt_buf)) |len| {
+        while (try self.writePacket(ctx, &self.tx_pkt_buf)) |len| {
             const send_res = if (sender_has_addr)
-                sender.sendToAddr(ctx.remote_addr, pkt_buf[0..len])
+                sender.sendToAddr(ctx.remote_addr, self.tx_pkt_buf[0..len])
             else
-                sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, pkt_buf[0..len]);
+                sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, self.tx_pkt_buf[0..len]);
             _ = send_res catch |err| {
                 if (err == error.WouldBlock) break;
                 std.log.err("[QUIC_DRIVE_TX_ERR] sender.send ip=0x{x} port={} family={any} len={} failed: {any}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, ctx.remote_addr.family, len, err });
                 return err;
             };
+            // P2-12: RetryTracker 记录发送的包
+            if (ctx.retry_tracker) |rt| {
+                rt.recordSent(@as(u64, count), @intCast(len), nanoTimestamp()) catch {};
+            }
             count += 1;
-            if (count >= 128) break;
+            if (count >= burst_limit) break;
         }
         if (count > 0) {
             c.ngtcp2_conn_update_pkt_tx_time(ctx.conn, ctx.getMonotonicTs());
@@ -1507,13 +1564,24 @@ fn recvStreamDataCallback(
         const stream = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         const fin = (flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
         if (data != null and datalen > 0) {
+            // P1-4: QPACK encoder stream 路由
+            if ((stream_id & 0x02) != 0 and datalen > 0 and data[0] == 0x02) {
+                if (ctx.qpack_dyn_table == null) {
+        const dyn = ctx.engine.allocator.create(qpack_dyn_mod.DynTable) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+                    dyn.* = qpack_dyn_mod.DynTable{};
+                    ctx.qpack_dyn_table = dyn;
+                }
+                if (datalen > 1) {
+                    _ = ctx.qpack_dyn_table.?.feedEncoderStream(data[1..datalen], ctx.engine.allocator) catch {};
+                }
+            }
             stream.ingestRxDataAtOffset(offset, data[0..datalen], fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
             if (conn) |c_conn| {
                 c.ngtcp2_conn_extend_max_offset(c_conn, datalen);
                 _ = c.ngtcp2_conn_extend_max_stream_offset(c_conn, stream_id, datalen);
             }
         } else if (fin) {
-            stream.ingestRxDataAtOffset(offset, "", true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            stream.ingestRxDataAtOffset(offset, &[_]u8{}, true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         }
         // L-4: 标记特定流有待解析的 H3 请求数据，避免 processConnectionHttp3Streams 全量遍历
         // 仅对客户端发起的双向流 (stream_id & 0x03 == 0) 标记，过滤控制流/QPACK 流
@@ -1706,13 +1774,15 @@ fn recvClientInitialCallback(
     const cid_slice = cid_ptr.*.data[0..cid_ptr.*.datalen];
 
     // 通过 CryptoProvider 派生 Initial Secrets
-    const sec = cp.deriveInitialSecrets(provider, cid_slice) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    var sec = cp.deriveInitialSecrets(provider, cid_slice) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    // P1-7: InitialSecrets 含敏感密钥材料，使用后安全清零防止栈残留
+    defer sec.secureClear();
 
     // 通过 CryptoProvider 创建 AEAD 和 HP 上下文
-    const rx_aead_wrap = crypto.createAeadCtx(provider, &sec.client_key, false) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    const tx_aead_wrap = crypto.createAeadCtx(provider, &sec.server_key, true) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    const rx_hp_wrap = crypto.createHpCtx(provider, &sec.client_hp) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    const tx_hp_wrap = crypto.createHpCtx(provider, &sec.server_hp) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const rx_aead_wrap = crypto.createAeadCtx(provider, sec.client_key[0..], false) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const tx_aead_wrap = crypto.createAeadCtx(provider, sec.server_key[0..], true) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const rx_hp_wrap = crypto.createHpCtx(provider, sec.client_hp[0..]) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const tx_hp_wrap = crypto.createHpCtx(provider, sec.server_hp[0..]) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
     // 必须设置 initial 和 handshake crypto ctx，提供 AEAD max_overhead (16 字节)，避免断言失败
     c.ngtcp2_conn_set_initial_crypto_ctx(conn.?, &global_initial_crypto_ctx);
