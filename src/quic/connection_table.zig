@@ -6,6 +6,15 @@
 //   - 连接创建、查找、移除与生命周期维护
 //   - 实施最大连接容量限制防护
 //   - 提供超时连接扫描与批量清收（reapExpired）
+//
+// 并发安全说明（P2-10）：
+//   ConnectionTable 本身不是线程安全的。当前架构中，ConnectionTable 由
+//   Ngtcp2Engine 单线程驱动（epoll 事件循环 + 回调），不会跨线程并发访问。
+//   若未来需要多线程访问（如多 Worker 架构），有以下选项：
+//   1. 外部加锁：调用方持有 std.Thread.Mutex 保护所有 ConnectionTable 操作
+//   2. 分片锁：按 DCID hash 分 N 个 shard，每 shard 独立锁（降低竞争）
+//   3. 无锁读：用 RCU 风格的原子指针读 + epoch GC 写（高性能但实现复杂）
+//   当前选择方案 1（外部加锁），因为 ngtcp2 回调路径已保证单线程性。
 const std = @import("std");
 const conn_mod = @import("connection.zig");
 const Connection = conn_mod.Connection;

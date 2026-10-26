@@ -185,6 +185,11 @@ pub fn initNgtcp2Path(
 }
 
 pub const Ngtcp2Engine = struct {
+    /// HTTP/3 应用层请求调度器函数类型
+    pub const Http3Dispatcher = struct {
+        ctx: ?*anyopaque = null,
+        dispatch_fn: *const fn (ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, allocator: std.mem.Allocator) anyerror!void,
+    };
     pub const ConnectionMap = std.HashMap(trait.ConnectionId, *ConnectionContext, trait.ConnectionIdContext, std.hash_map.default_max_load_percentage);
 
     allocator: std.mem.Allocator,
@@ -211,11 +216,6 @@ pub const Ngtcp2Engine = struct {
 
     // HTTP/3 应用层请求调度器（由业务层注入，解耦协议帧与业务路由）
     http3_dispatcher: ?Http3Dispatcher = null,
-
-    pub const Http3Dispatcher = struct {
-        ctx: ?*anyopaque = null,
-        dispatch_fn: *const fn (ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, allocator: std.mem.Allocator) anyerror!void,
-    };
 
     pub fn setTlsHandshakeProvider(self: *Ngtcp2Engine, provider: tp.TlsHandshakeProvider) void {
         self.tls_handshake_provider = provider;
@@ -474,6 +474,109 @@ pub const Ngtcp2Engine = struct {
         }
 
         try self.connections.put(conn_id, ctx);
+        return ctx;
+    }
+
+    /// 创建客户端模式 QUIC 连接（RFC 9000 §7，ngtcp2_conn_client_new）
+    /// 用于 zlquic 作为客户端发起连接的场景
+    pub fn createClientConnectionCtx(
+        self: *Ngtcp2Engine,
+        local_scid: trait.ConnectionId,
+        remote_dcid: trait.ConnectionId,
+        remote_addr: trait.RemoteAddr,
+    ) !*ConnectionContext {
+        if (self.connections.count() >= self.config.max_connections) {
+            return error.ConnectionTableFull;
+        }
+
+        const ctx = try self.allocator.create(ConnectionContext);
+        errdefer self.allocator.destroy(ctx);
+
+        const now_ns = @as(i128, @intCast(nanoTimestamp()));
+        const quic_conn = try Connection.init(self.allocator, local_scid, remote_dcid, remote_addr, now_ns);
+
+        ctx.* = .{
+            .conn = undefined,
+            .engine = self,
+            .cid = local_scid,
+            .remote_addr = remote_addr,
+            .rx_key = KeyMaterial.init(),
+            .tx_key = KeyMaterial.init(),
+            .quic_conn = quic_conn,
+            .owned_quic_conn = true,
+            .local_sa = undefined,
+            .remote_sa = undefined,
+        };
+
+        var settings: c.ngtcp2_settings = undefined;
+        var params: c.ngtcp2_transport_params = undefined;
+        c.ngtcp2_settings_default_versioned(c.NGTCP2_SETTINGS_VERSION, &settings);
+        c.ngtcp2_transport_params_default_versioned(c.NGTCP2_TRANSPORT_PARAMS_VERSION, &params);
+        const init_ts = nanoTimestamp();
+        ctx.last_ts = init_ts;
+        settings.initial_ts = init_ts;
+        settings.handshake_timeout = self.config.handshake_timeout_ms * std.time.ns_per_ms;
+        settings.initial_rtt = self.config.initial_rtt_ms * std.time.ns_per_ms;
+        settings.max_window = self.config.initial_max_data;
+        settings.max_stream_window = self.config.initial_max_stream_data_bidi_remote;
+        settings.max_tx_udp_payload_size = self.config.initial_ptu;
+        settings.cc_algo = switch (self.config.congestion_control) {
+            .cubic => c.NGTCP2_CC_ALGO_CUBIC,
+            .reno => c.NGTCP2_CC_ALGO_RENO,
+            .bbr => c.NGTCP2_CC_ALGO_BBR,
+        };
+
+        params.initial_max_streams_bidi = self.config.max_streams_bidi;
+        params.initial_max_streams_uni = self.config.max_streams_uni;
+        params.initial_max_stream_data_bidi_local = self.config.initial_max_stream_data_bidi_local;
+        params.initial_max_stream_data_bidi_remote = self.config.initial_max_stream_data_bidi_remote;
+        params.initial_max_stream_data_uni = self.config.initial_max_stream_data_uni;
+        params.max_idle_timeout = self.config.idle_timeout_ms * std.time.ns_per_ms;
+        params.initial_max_data = self.config.initial_max_data;
+        params.active_connection_id_limit = self.config.active_connection_id_limit;
+        params.max_datagram_frame_size = self.config.max_datagram_frame_size;
+        params.max_ack_delay = self.config.max_ack_delay_ms * std.time.ns_per_ms;
+        params.ack_delay_exponent = self.config.ack_delay_exponent;
+        params.max_udp_payload_size = self.config.initial_ptu;
+
+        var scid: c.ngtcp2_cid = undefined;
+        scid.datalen = local_scid.len;
+        @memcpy(scid.data[0..local_scid.len], local_scid.data[0..local_scid.len]);
+
+        var dcid: c.ngtcp2_cid = undefined;
+        dcid.datalen = remote_dcid.len;
+        @memcpy(dcid.data[0..remote_dcid.len], remote_dcid.data[0..remote_dcid.len]);
+
+        var path: c.ngtcp2_path = undefined;
+        ctx.initPath(&path);
+
+        var conn: ?*c.ngtcp2_conn = null;
+        const rv = c.ngtcp2_conn_client_new(
+            &conn,
+            &dcid,
+            &scid,
+            &path,
+            c.NGTCP2_PROTO_VER_V1,
+            &self.callbacks,
+            &settings,
+            &params,
+            null,
+            ctx,
+        );
+
+        if (rv != 0) {
+            quic_conn.deinit();
+            self.allocator.destroy(ctx);
+            return error.Ngtcp2ClientInitFailed;
+        }
+
+        ctx.conn = conn.?;
+        ctx.cached_expiry = c.ngtcp2_conn_get_expiry(conn.?);
+        c.ngtcp2_conn_set_initial_crypto_ctx(conn.?, &global_initial_crypto_ctx);
+        c.ngtcp2_conn_set_crypto_ctx(conn.?, &global_initial_crypto_ctx);
+        quic_conn.engine_conn = @ptrCast(ctx.conn);
+
+        try self.connections.put(local_scid, ctx);
         return ctx;
     }
 
@@ -1288,6 +1391,7 @@ fn recvCryptoDataCallback(
         const rv2 = c.ngtcp2_conn_install_tx_handshake_key(conn.?, &tx_aead, &flight.hs_tx_iv, flight.hs_tx_iv.len, &tx_hp);
         if (rv2 != 0) return rv2;
         ctx.handshake_keys_installed = true;
+        flight.secureClear(); // 密钥已安装到 ngtcp2，清零本地副本防止泄露
 
         // 提交 EE + Cert + CV + Finished 到 HANDSHAKE 级 CRYPTO 流
         if (flight.handshake_flight.len > 0) {
@@ -1329,6 +1433,8 @@ fn recvCryptoDataCallback(
         if (rv1 != 0) return rv1;
         const rv2 = c.ngtcp2_conn_install_tx_key(conn.?, &secrets.app_tx_secret, secrets.app_tx_secret.len, &tx_aead, &secrets.app_tx_iv, secrets.app_tx_iv.len, &tx_hp);
         if (rv2 != 0) return rv2;
+
+        secrets.secureClear(); // 密钥已安装到 ngtcp2，清零本地副本防止泄露
 
         ctx.handshake_complete = true;
         if (ctx.quic_conn) |qc| {

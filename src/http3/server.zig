@@ -12,9 +12,53 @@ pub const FrameType = struct {
     pub const PUSH_PROMISE: u64 = 0x05;
     pub const GOAWAY: u64 = 0x07;
     pub const MAX_PUSH_ID: u64 = 0x0d;
+    pub const PRIORITY_UPDATE_REQUEST: u64 = 0x0700;
+    pub const PRIORITY_UPDATE_PUSH: u64 = 0x0701;
 };
 
-/// RFC 9114 §6.2: 单向流类型定义
+/// RFC 9114 §5.2: GOAWAY 帧解析结果
+pub const GoAwayInfo = struct {
+    /// 最大 stream/push ID（客户端收到后不应再发起新请求）
+    max_id: u64,
+};
+
+/// 解析 GOAWAY 帧 payload
+pub fn parseGoAway(payload: []const u8) !GoAwayInfo {
+    if (payload.len == 0) return error.IncompleteFrame;
+    const id_res = try decodeVarInt(payload);
+    return .{ .max_id = id_res.val };
+}
+
+/// RFC 9218 §2: 优先级帧字段
+pub const PriorityField = struct {
+    /// 0 = request, 1 = push
+    element_type: u8 = 0,
+    /// 请求/推送流 ID
+    element_id: u64,
+    /// 优先级值（urgency: 0-7, incremental: bool）
+    urgency: u8 = 3,
+    incremental: bool = false,
+};
+
+/// 解析 PRIORITY_UPDATE 帧 payload（RFC 9218 §2.2）
+pub fn parsePriorityUpdate(payload: []const u8) !PriorityField {
+    if (payload.len == 0) return error.IncompleteFrame;
+    var pos: usize = 0;
+    const id_res = try decodeVarInt(payload[pos..]);
+    pos += id_res.len;
+    var pf = PriorityField{ .element_id = id_res.val };
+    // 剩余字节为优先级字段值（RFC 9218 §2.3）
+    if (pos < payload.len) {
+        // urgency (varint) + incremental ('?1' 或 '?0')
+        const prio_res = try decodeVarInt(payload[pos..]);
+        pf.urgency = @intCast(@min(prio_res.val, 7));
+        pos += prio_res.len;
+        if (pos < payload.len and payload[pos] == 'i') {
+            pf.incremental = true;
+        }
+    }
+    return pf;
+}
 pub const StreamType = struct {
     pub const CONTROL: u64 = 0x00;
     pub const PUSH: u64 = 0x01;
@@ -36,6 +80,8 @@ pub const Setting = struct {
 
 pub const DEFAULT_ALT_SVC: []const u8 = "h3=\":8443\"; ma=86400";
 pub const SETTINGS_MAX_HEADER_LIST_SIZE: u64 = 65536;
+pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 4096;
+pub const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 100;
 
 pub const Request = struct {
     method: []const u8 = "GET",
@@ -227,18 +273,30 @@ pub fn decodeSettingsFrame(
 }
 
 /// 编码控制流初始序列（Stream Type + SETTINGS 帧）
+/// 支持可配置 QPACK 动态表容量
 pub fn encodeControlStreamInit(
     out: *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
 ) !void {
+    try encodeControlStreamInitWithDyn(out, allocator, SETTINGS_QPACK_MAX_TABLE_CAPACITY, SETTINGS_QPACK_BLOCKED_STREAMS);
+}
+
+/// 编码控制流初始序列（可配置 QPACK 动态表容量）
+/// qpack_max_table_capacity > 0 时宣告动态表支持
+pub fn encodeControlStreamInitWithDyn(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    qpack_max_table_capacity: u64,
+    qpack_blocked_streams: u64,
+) !void {
     // 1. 写入 Stream Type = 0x00 (Control Stream)
     try encodeVarInt(StreamType.CONTROL, out, allocator);
 
-    // 2. 写入 SETTINGS 帧（SETTINGS_MAX_HEADER_LIST_SIZE = 65536，QPACK 0 容积静态表）
+    // 2. 写入 SETTINGS 帧
     const default_settings = [_]Setting{
         .{ .id = SettingId.MAX_HEADER_LIST_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE },
-        .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = 0 },
-        .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = 0 },
+        .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = qpack_max_table_capacity },
+        .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = qpack_blocked_streams },
     };
     try encodeSettingsFrame(&default_settings, out, allocator);
 }
@@ -419,7 +477,7 @@ test "HTTP/3 Control Stream and Settings Frame encode/decode" {
     try std.testing.expectEqual(SettingId.MAX_HEADER_LIST_SIZE, settings.items[0].id);
     try std.testing.expectEqual(@as(u64, 65536), settings.items[0].value);
     try std.testing.expectEqual(SettingId.QPACK_MAX_TABLE_CAPACITY, settings.items[1].id);
-    try std.testing.expectEqual(@as(u64, 0), settings.items[1].value);
+    try std.testing.expectEqual(SETTINGS_QPACK_MAX_TABLE_CAPACITY, settings.items[1].value);
 }
 
 test "HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
@@ -453,4 +511,56 @@ test "HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
         .body = "Hello Final",
     }, &wire, allocator);
     try std.testing.expectEqualSlices(u8, ResponseTemplate.ROOT_200_FINAL, wire.items);
+}
+
+test "GOAWAY frame parse" {
+    // GOAWAY 帧 payload: varint stream ID
+    const payload = [_]u8{0x00}; // stream ID = 0
+    const info = try parseGoAway(&payload);
+    try std.testing.expectEqual(@as(u64, 0), info.max_id);
+}
+
+test "GOAWAY frame parse large ID" {
+    // stream ID = 100 encoded as QUIC varint (RFC 9000 §16)
+    // 100 = 0x64, prefix=00 (1 byte), so byte = 0b00_1100100 = 0x64
+    // But 100 > 63, so needs 2 bytes: 0b01_000000 0b0_1100100 = 0x40 0x64
+    const payload = [_]u8{ 0x40, 0x64 };
+    const info = try parseGoAway(&payload);
+    try std.testing.expectEqual(@as(u64, 100), info.max_id);
+}
+
+test "PRIORITY_UPDATE frame parse" {
+    // element_id = 0, urgency = 3 (default)
+    const payload = [_]u8{ 0x00, 0x03 };
+    const pf = try parsePriorityUpdate(&payload);
+    try std.testing.expectEqual(@as(u64, 0), pf.element_id);
+    try std.testing.expectEqual(@as(u8, 3), pf.urgency);
+    try std.testing.expect(!pf.incremental);
+}
+
+test "SETTINGS frame with dynamic table capacity" {
+    const allocator = std.testing.allocator;
+    var ctrl_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer ctrl_buf.deinit(allocator);
+    try encodeControlStreamInitWithDyn(&ctrl_buf, allocator, 4096, 100);
+    try std.testing.expect(ctrl_buf.items.len > 0);
+
+    const stream_type_res = try decodeVarInt(ctrl_buf.items);
+    try std.testing.expectEqual(StreamType.CONTROL, stream_type_res.val);
+
+    const frame = try decodeFrame(ctrl_buf.items[stream_type_res.len..]);
+    try std.testing.expectEqual(FrameType.SETTINGS, frame.frame_type);
+
+    var settings: std.ArrayListUnmanaged(Setting) = .{ .items = &.{}, .capacity = 0 };
+    defer settings.deinit(allocator);
+    try decodeSettingsFrame(frame.payload, &settings, allocator);
+    try std.testing.expectEqual(@as(usize, 3), settings.items.len);
+
+    var has_dyn_cap = false;
+    for (settings.items) |s| {
+        if (s.id == SettingId.QPACK_MAX_TABLE_CAPACITY and s.value == 4096) {
+            has_dyn_cap = true;
+        }
+    }
+    try std.testing.expect(has_dyn_cap);
 }

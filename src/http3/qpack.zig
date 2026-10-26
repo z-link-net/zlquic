@@ -8,6 +8,8 @@
 //   - 零动态表依赖的确定性快速编解码
 const std = @import("std");
 const huffman = @import("huffman.zig");
+pub const qpack_dyn = @import("qpack_dyn.zig");
+pub const DynTable = qpack_dyn.DynTable;
 
 pub const Header = struct {
     name: []const u8,
@@ -255,23 +257,52 @@ pub fn encodeHeaders(headers: []const Header, out: *std.ArrayListUnmanaged(u8), 
     }
 }
 
-/// 解码一组 HTTP/3 头部
+/// 解码一组 HTTP/3 头部（静态表 only，向后兼容）
+/// dyn_table 为 null 时，收到动态表索引（0x80~0xbf）视为协议错误
 pub fn decodeHeaders(
     data: []const u8,
     out_headers: *std.ArrayListUnmanaged(Header),
     allocated_strings: ?*std.ArrayListUnmanaged([]const u8),
     allocator: std.mem.Allocator,
 ) !void {
+    return decodeHeadersWithDyn(data, out_headers, allocated_strings, allocator, null);
+}
+
+/// 解码一组 HTTP/3 头部（支持动态表）
+/// dyn_table 不为 null 时，支持 Indexed Field Line Dynamic (10xxxxxx)
+/// 和 Literal with Name Reference Dynamic (0100xxxx)
+pub fn decodeHeadersWithDyn(
+    data: []const u8,
+    out_headers: *std.ArrayListUnmanaged(Header),
+    allocated_strings: ?*std.ArrayListUnmanaged([]const u8),
+    allocator: std.mem.Allocator,
+    dyn_table: ?*DynTable,
+) !void {
     if (data.len < 2) return error.IncompleteHeaderBlock;
 
-    // 跳过前缀：2 字节（RIC 和 Delta Base）
-    var offset: usize = 2;
+    // 解码前缀：Required Insert Count + Delta Base（RFC 9204 §4.5.1）
+    var offset: usize = 0;
+    // 跳过 RIC（1 字节，若全 1 则续接 varint）
+    const ric_b = data[0];
+    offset = 1;
+    if ((ric_b & 0x7f) == 0x7f) {
+        const ric_extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
+        offset += ric_extra.len;
+    }
+    // 跳过 Delta Base（1 字节，若全 1 则续接 varint）
+    if (offset < data.len) {
+        const db_b = data[offset];
+        offset += 1;
+        if ((db_b & 0x7f) == 0x7f) {
+            const db_extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
+            offset += db_extra.len;
+        }
+    }
 
     while (offset < data.len) {
         const b = data[offset];
         if ((b & 0xc0) == 0xc0) {
             // 1. Indexed Field Line - Static (11xxxxxx)
-            // 前缀 6 位：0..62 单字节；63 = 0xff 续接 varint，真实 index = 63 + varint。
             var idx: usize = b & 0x3f;
             offset += 1;
             if (idx == 0x3f) {
@@ -285,8 +316,25 @@ pub fn decodeHeaders(
                 .name = STATIC_TABLE[idx].name,
                 .value = STATIC_TABLE[idx].value,
             });
+        } else if ((b & 0xc0) == 0x80) {
+            // 2. Indexed Field Line - Dynamic (10xxxxxx)
+            // RFC 9204 §4.5.2: 动态表索引引用
+            if (dyn_table == null) return error.InvalidQpackInstruction; // fail-closed
+            var dyn_idx: usize = b & 0x3f;
+            offset += 1;
+            if (dyn_idx == 0x3f) {
+                const extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
+                const extra_val: usize = extra.val;
+                offset += extra.len;
+                dyn_idx += extra_val;
+            }
+            const entry = dyn_table.?.lookup(dyn_idx) orelse return error.InvalidQpackIndex;
+            try out_headers.append(allocator, .{
+                .name = entry.name,
+                .value = entry.value,
+            });
         } else if ((b & 0xf0) == 0x50) {
-            // 2. Literal Field Line with Name Reference - Static (0101xxxx)
+            // 3. Literal Field Line with Name Reference - Static (0101xxxx)
             offset += 1;
             var idx: usize = b & 0x0f;
             if (idx == 0x0f) {
@@ -302,8 +350,27 @@ pub fn decodeHeaders(
                 .name = STATIC_TABLE[idx].name,
                 .value = str_res.str,
             });
+        } else if ((b & 0xf0) == 0x40) {
+            // 4. Literal Field Line with Name Reference - Dynamic (0100xxxx)
+            // RFC 9204 §4.5.4: 动态表名称引用
+            if (dyn_table == null) return error.InvalidQpackInstruction; // fail-closed
+            offset += 1;
+            var dyn_idx: usize = b & 0x0f;
+            if (dyn_idx == 0x0f) {
+                const var_res = try decodeVarInt(data[offset..]);
+                dyn_idx += var_res.val;
+                offset += var_res.len;
+            }
+            const entry = dyn_table.?.lookup(dyn_idx) orelse return error.InvalidQpackIndex;
+            const str_res = try decodeString(data[offset..], allocated_strings, allocator);
+            offset += str_res.read_len;
+
+            try out_headers.append(allocator, .{
+                .name = entry.name,
+                .value = str_res.str,
+            });
         } else if ((b & 0xe0) == 0x20) {
-            // 3. Literal Field Line without Name Reference (001xxxxx)
+            // 5. Literal Field Line without Name Reference (001xxxxx)
             offset += 1;
             const name_res = try decodeString(data[offset..], allocated_strings, allocator);
             offset += name_res.read_len;
@@ -576,4 +643,33 @@ test "QPACK decodeHeaders rejects invalid instruction fail-closed" {
     // 0x00 0x00 (前缀) + 0x10 (未定义的 0001xxxx 指令)
     const invalid_data = [_]u8{ 0x00, 0x00, 0x10 };
     try std.testing.expectError(error.InvalidQpackInstruction, decodeHeaders(&invalid_data, &decoded, null, allocator));
+}
+
+test "QPACK decodeHeadersWithDyn rejects dynamic index without dyn_table (fail-closed)" {
+    const allocator = std.testing.allocator;
+    var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer decoded.deinit(allocator);
+
+    // 0x00 0x00 (前缀) + 0x80 (Indexed Field Line Dynamic, dyn_idx=0)
+    // dyn_table 为 null 时应返回 error
+    const dyn_data = [_]u8{ 0x00, 0x00, 0x80 };
+    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&dyn_data, &decoded, null, allocator, null));
+}
+
+test "QPACK decodeHeadersWithDyn with dynamic table" {
+    const allocator = std.testing.allocator;
+    var dyn_table = DynTable.init(allocator);
+    defer dyn_table.deinit();
+    // 插入一个动态条目
+    try dyn_table.insert("x-custom", "value123");
+
+    var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer decoded.deinit(allocator);
+
+    // 0x00 0x00 (RIC=0, Delta Base=0) + 0x80 (Indexed Field Line Dynamic, dyn_idx=0)
+    const dyn_data = [_]u8{ 0x00, 0x00, 0x80 };
+    try decodeHeadersWithDyn(&dyn_data, &decoded, null, allocator, &dyn_table);
+    try std.testing.expectEqual(@as(usize, 1), decoded.items.len);
+    try std.testing.expectEqualStrings("x-custom", decoded.items[0].name);
+    try std.testing.expectEqualStrings("value123", decoded.items[0].value);
 }

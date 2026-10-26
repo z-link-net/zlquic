@@ -113,6 +113,14 @@ pub const Connection = struct {
     tx_pending_streams: std.ArrayListUnmanaged(i64) = .{ .items = &.{}, .capacity = 0 },
     tx_stream_rotate_idx: usize = 0,
 
+    // 连接迁移验证状态（RFC 9000 §9.3）
+    // PATH_CHALLENGE 发送后等待 PATH_RESPONSE
+    path_challenge_pending: bool = false,
+    /// PATH_CHALLENGE 携带的 8 字节随机数据
+    path_challenge_data: [8]u8 = [_]u8{0} ** 8,
+    /// 新路径验证完成的时间戳
+    path_validated_ns: ?i128 = null,
+
     pub fn init(
         allocator: std.mem.Allocator,
         scid: ConnectionId,
@@ -216,6 +224,40 @@ pub const Connection = struct {
         if (self.streams.fetchRemove(stream_id)) |entry| {
             entry.value.deinit();
         }
+    }
+
+    /// 生成并发送 PATH_CHALLENGE（RFC 9000 §9.3）
+    /// 返回 8 字节随机挑战数据，应用层应将其封装在 QUIC PATH_CHALLENGE 帧中发送
+    pub fn initiatePathChallenge(self: *Connection) [8]u8 {
+        _ = std.os.linux.getrandom(&self.path_challenge_data, self.path_challenge_data.len, 0);
+        self.path_challenge_pending = true;
+        return self.path_challenge_data;
+    }
+
+    /// 验证收到的 PATH_RESPONSE 是否匹配待验证的 PATH_CHALLENGE（RFC 9000 §9.3）
+    pub fn handlePathResponse(self: *Connection, response_data: [8]u8) bool {
+        if (!self.path_challenge_pending) return false;
+        if (!std.mem.eql(u8, &self.path_challenge_data, &response_data)) return false;
+        self.path_challenge_pending = false;
+        self.path_validated_ns = blk: {
+            var ts: std.c.timespec = undefined;
+            if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0) {
+                break :blk @as(i128, @as(i64, ts.sec) * 1_000_000_000 + ts.nsec);
+            }
+            break :blk 0;
+        };
+        return true;
+    }
+
+    /// 处理收到的 PATH_CHALLENGE（RFC 9000 §9.3）
+    /// 应用层应立即回复 PATH_RESPONSE 帧携带相同的 8 字节数据
+    pub fn handlePathChallenge(challenge_data: [8]u8) [8]u8 {
+        return challenge_data; // Echo back
+    }
+
+    /// 检查连接迁移路径验证是否完成
+    pub fn isPathValidated(self: *const Connection) bool {
+        return self.path_validated_ns != null and !self.path_challenge_pending;
     }
 
     /// 标记流有待发数据，加入活跃 TX 流队列（O(1) 标志位去重）
@@ -521,4 +563,33 @@ test "Connection draining 3*PTO quiet destruction" {
     now += 100_000_000;
     try std.testing.expectEqual(TimeoutAction.destroy_drained, conn.handleTimeout(now));
     try std.testing.expectEqual(ConnectionState.closed, conn.state);
+}
+
+test "PATH_CHALLENGE / PATH_RESPONSE validation" {
+    const conn = try Connection.init(std.testing.allocator, .{ .len = 8, .data = [_]u8{1} ** 20 }, .{ .len = 8, .data = [_]u8{2} ** 20 }, .{ .ip = 0, .port = 0 }, 0);
+    defer conn.deinit();
+
+    // 初始状态：未验证
+    try std.testing.expect(!conn.isPathValidated());
+
+    // 发起 PATH_CHALLENGE
+    const challenge = conn.initiatePathChallenge();
+    try std.testing.expect(conn.path_challenge_pending);
+    try std.testing.expect(!conn.isPathValidated());
+
+    // 收到不匹配的 PATH_RESPONSE
+    const wrong_response: [8]u8 = [_]u8{0xFF} ** 8;
+    try std.testing.expect(!conn.handlePathResponse(wrong_response));
+    try std.testing.expect(!conn.isPathValidated());
+
+    // 收到匹配的 PATH_RESPONSE
+    try std.testing.expect(conn.handlePathResponse(challenge));
+    try std.testing.expect(!conn.path_challenge_pending);
+    try std.testing.expect(conn.isPathValidated());
+}
+
+test "PATH_CHALLENGE echo" {
+    const challenge_data: [8]u8 = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+    const response = Connection.handlePathChallenge(challenge_data);
+    try std.testing.expectEqualSlices(u8, &challenge_data, &response);
 }

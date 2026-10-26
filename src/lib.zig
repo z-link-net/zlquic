@@ -25,12 +25,20 @@ pub const http3 = struct {
     pub const server = @import("http3/server.zig");
     pub const client = @import("http3/client.zig");
     pub const qpack = @import("http3/qpack.zig");
+    pub const qpack_dyn = @import("http3/qpack_dyn.zig");
     pub const huffman = @import("http3/huffman.zig");
 };
 
 pub const transport = @import("transport.zig");
 pub const config = @import("config.zig");
 pub const @"error" = @import("error.zig");
+pub const errors = @import("errors.zig");
+pub const QuicError = errors.QuicError;
+pub const AmplificationLimit = errors.AmplificationLimit;
+pub const logging = @import("logging.zig");
+pub const retry_buffer = @import("retry_buffer.zig");
+pub const native_engine = @import("native_engine.zig");
+pub const zero_rtt = @import("zero_rtt.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -46,5 +54,11 @@ test {
     _ = @import("http3/server.zig");
     _ = @import("http3/client.zig");
     _ = @import("http3/huffman.zig");
+    _ = @import("http3/qpack_dyn.zig");
     _ = @import("tls_provider.zig");
+    _ = @import("errors.zig");
+    _ = @import("logging.zig");
+    _ = @import("retry_buffer.zig");
+    _ = @import("native_engine.zig");
+    _ = @import("zero_rtt.zig");
 }

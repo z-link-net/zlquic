@@ -83,6 +83,16 @@ pub const ServerFlight = struct {
 
     /// 客户端 QUIC 传输参数（来自 ClientHello 的 quic_transport_parameters 扩展 0x0039）
     client_transport_params: ?[]const u8 = null,
+
+    /// 安全清零所有密钥材料，防止内存残留泄露
+    pub fn secureClear(self: *ServerFlight) void {
+        @memset(&self.hs_tx_key, 0);
+        @memset(&self.hs_tx_iv, 0);
+        @memset(&self.hs_tx_hp, 0);
+        @memset(&self.hs_rx_key, 0);
+        @memset(&self.hs_rx_iv, 0);
+        @memset(&self.hs_rx_hp, 0);
+    }
 };
 
 /// 客户端 Finished 验证通过后的 1-RTT 密钥材料
@@ -101,6 +111,18 @@ pub const AppSecrets = struct {
     app_rx_iv: [12]u8 = [_]u8{0} ** 12,
     app_rx_hp: [32]u8 = [_]u8{0} ** 32,
     app_rx_secret: [48]u8 = [_]u8{0} ** 48,
+
+    /// 安全清零所有密钥材料，防止内存残留泄露
+    pub fn secureClear(self: *AppSecrets) void {
+        @memset(&self.app_tx_key, 0);
+        @memset(&self.app_tx_iv, 0);
+        @memset(&self.app_tx_hp, 0);
+        @memset(&self.app_tx_secret, 0);
+        @memset(&self.app_rx_key, 0);
+        @memset(&self.app_rx_iv, 0);
+        @memset(&self.app_rx_hp, 0);
+        @memset(&self.app_rx_secret, 0);
+    }
 };
 
 /// TLS 握手提供者 — 通过 VTable 实现运行时多态

@@ -1,0 +1,140 @@
+// zero_rtt.zig
+// 0-RTT Early Data 支持（RFC 9000 §14.2, RFC 8446 §2.3）
+//
+// 提供客户端 0-RTT 数据发送和服务端 0-RTT 数据接收的接口框架。
+// 0-RTT 允许客户端在握手完成前发送应用数据，利用 TLS 1.3 PSK（预共享密钥）恢复会话。
+
+const std = @import("std");
+
+/// 0-RTT 状态
+pub const ZeroRttState = enum {
+    /// 未使用 0-RTT
+    disabled,
+    /// 客户端：正在发送 0-RTT 数据
+    sending,
+    /// 服务端：正在接收 0-RTT 数据
+    receiving,
+    /// 0-RTT 被服务端拒绝（回退到 1-RTT）
+    rejected,
+    /// 0-RTT 被服务端接受
+    accepted,
+};
+
+/// PSK（预共享密钥）信息
+pub const PskInfo = struct {
+    /// PSK 标识符（session ticket）
+    identity: []const u8,
+    /// PSK 密钥材料
+    secret: []const u8,
+    /// 密码套件
+    cipher_suite: u16,
+    /// 创建时间戳（纳秒）
+    created_ns: i128,
+    /// 最大允许 0-RTT 数据量
+    max_early_data_size: u32 = 65536,
+};
+
+/// 0-RTT 连接上下文
+pub const ZeroRttContext = struct {
+    state: ZeroRttState = .disabled,
+    /// PSK 信息（客户端恢复时使用）
+    psk: ?PskInfo = null,
+    /// 已发送/接收的 0-RTT 数据量（字节）
+    early_data_bytes: u64 = 0,
+    /// 最大 0-RTT 数据量限制
+    max_early_data: u32 = 65536,
+
+    /// 检查是否允许发送更多 0-RTT 数据
+    pub fn canSendEarlyData(self: *const ZeroRttContext, additional: u32) bool {
+        if (self.state != .sending) return false;
+        return self.early_data_bytes + additional <= self.max_early_data;
+    }
+
+    /// 记录已发送的 0-RTT 数据量
+    pub fn recordEarlyDataSent(self: *ZeroRttContext, n: u32) void {
+        self.early_data_bytes += n;
+    }
+
+    /// 服务端接受 0-RTT
+    pub fn accept(self: *ZeroRttContext) void {
+        self.state = .accepted;
+    }
+
+    /// 服务端拒绝 0-RTT
+    pub fn reject(self: *ZeroRttContext) void {
+        self.state = .rejected;
+    }
+};
+
+/// PSK 缓存（存储最近会话的 PSK 以供 0-RTT 恢复使用）
+pub const PskCache = struct {
+    allocator: std.mem.Allocator,
+    /// PSK 列表（简单实现，生产环境可用 LRU 缓存）
+    entries: std.ArrayListUnmanaged(PskInfo) = .{ .items = &.{}, .capacity = 0 },
+    /// 最大缓存条目数
+    max_entries: usize = 64,
+
+    pub fn init(allocator: std.mem.Allocator) PskCache {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *PskCache) void {
+        for (self.entries.items) |entry| {
+            self.allocator.free(entry.identity);
+            self.allocator.free(entry.secret);
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    /// 添加 PSK 到缓存
+    pub fn put(self: *PskCache, psk: PskInfo) !void {
+        if (self.entries.items.len >= self.max_entries) {
+            // 移除最旧的条目
+            const oldest = self.entries.orderedRemove(0);
+            self.allocator.free(oldest.identity);
+            self.allocator.free(oldest.secret);
+        }
+        try self.entries.append(self.allocator, psk);
+    }
+
+    /// 查找 PSK（通过 identity 匹配）
+    pub fn lookup(self: *const PskCache, identity: []const u8) ?PskInfo {
+        for (self.entries.items) |entry| {
+            if (std.mem.eql(u8, entry.identity, identity)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+};
+
+// ============================================================================
+// 单元测试
+// ============================================================================
+
+test "ZeroRttContext basic" {
+    var ctx = ZeroRttContext{ .state = .sending };
+    try std.testing.expect(ctx.canSendEarlyData(1000));
+    ctx.recordEarlyDataSent(50000);
+    try std.testing.expect(ctx.canSendEarlyData(15000));
+    try std.testing.expect(!ctx.canSendEarlyData(20000)); // 50000 + 20000 > 65536
+    ctx.reject();
+    try std.testing.expect(!ctx.canSendEarlyData(1));
+}
+
+test "PskCache basic" {
+    var cache = PskCache.init(std.testing.allocator);
+    defer cache.deinit();
+    const identity = try std.testing.allocator.dupe(u8, "session-ticket-1");
+    const secret = try std.testing.allocator.dupe(u8, "psk-secret-32-bytes-aaaaaaaaaa");
+    try cache.put(.{
+        .identity = identity,
+        .secret = secret,
+        .cipher_suite = 0x1301,
+        .created_ns = 1000,
+    });
+    const found = cache.lookup("session-ticket-1");
+    try std.testing.expect(found != null);
+    try std.testing.expectEqual(@as(u16, 0x1301), found.?.cipher_suite);
+    try std.testing.expect(cache.lookup("nonexistent") == null);
+}

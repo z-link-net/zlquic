@@ -247,8 +247,6 @@ pub const DefaultCryptoProvider = struct {
         key: [32]u8,
         key_len: usize,
         algo: AeadAlgorithm,
-        aes_128: Aes128Enc = undefined,
-        ghash_h: [16]u8 = undefined,
     };
 
     pub const HpAlgo = enum { aes_128_ecb, aes_256_ecb };
@@ -297,19 +295,10 @@ pub const DefaultCryptoProvider = struct {
         _ = iv;
         const self: *DefaultCryptoProvider = @ptrCast(@alignCast(ptr));
         const ctx = try self.allocator.create(AeadCtxImpl);
-        var aes_128: Aes128Enc = undefined;
-        var ghash_h: [16]u8 = undefined;
-        if (algo == .aes_128_gcm) {
-            const k16: [16]u8 = key[0..16].*;
-            aes_128 = std.crypto.core.aes.Aes128.initEnc(k16);
-            aes_128.encrypt(&ghash_h, &[_]u8{0} ** 16);
-        }
         ctx.* = .{
             .key = undefined,
             .key_len = key.len,
             .algo = algo,
-            .aes_128 = aes_128,
-            .ghash_h = ghash_h,
         };
         @memcpy(ctx.key[0..key.len], key);
         return @ptrCast(ctx);
@@ -322,36 +311,11 @@ pub const DefaultCryptoProvider = struct {
 
         switch (c_impl.algo) {
             .aes_128_gcm => {
+                const key: [16]u8 = c_impl.key[0..16].*;
                 var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-
-                var t: [16]u8 = undefined;
-                var j: [16]u8 = undefined;
-                j[0..12].* = nonce_fixed;
-                std.mem.writeInt(u32, j[12..16], 1, .big);
-                c_impl.aes_128.encrypt(&t, &j);
-
-                const Ghash = std.crypto.onetimeauth.Ghash;
-                const block_count = (std.math.divCeil(usize, aad.len, Ghash.block_length) catch unreachable) + (std.math.divCeil(usize, plaintext.len, Ghash.block_length) catch unreachable) + 1;
-                var mac = Ghash.initForBlockCount(&c_impl.ghash_h, block_count);
-                mac.update(aad);
-                mac.pad();
-
-                std.mem.writeInt(u32, j[12..16], 2, .big);
-                std.crypto.core.modes.ctr(Aes128Enc, c_impl.aes_128, out[0..plaintext.len], plaintext, j, .big);
-                mac.update(out[0..plaintext.len]);
-                mac.pad();
-
-                var final_block = c_impl.ghash_h;
-                std.mem.writeInt(u64, final_block[0..8], @as(u64, aad.len) * 8, .big);
-                std.mem.writeInt(u64, final_block[8..16], @as(u64, plaintext.len) * 8, .big);
-                mac.update(&final_block);
                 var tag: [16]u8 = undefined;
-                mac.final(&tag);
-                for (t, 0..) |x, i| {
-                    tag[i] ^= x;
-                }
-
+                std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
                 @memcpy(out[plaintext.len .. plaintext.len + TAG_LEN], &tag);
                 return plaintext.len + TAG_LEN;
             },
@@ -389,42 +353,10 @@ pub const DefaultCryptoProvider = struct {
 
         switch (c_impl.algo) {
             .aes_128_gcm => {
+                const key: [16]u8 = c_impl.key[0..16].*;
                 var nonce_fixed: [12]u8 = [_]u8{0} ** 12;
                 @memcpy(&nonce_fixed, nonce[0..@min(nonce.len, 12)]);
-
-                var t: [16]u8 = undefined;
-                var j: [16]u8 = undefined;
-                j[0..12].* = nonce_fixed;
-                std.mem.writeInt(u32, j[12..16], 1, .big);
-                c_impl.aes_128.encrypt(&t, &j);
-
-                const Ghash = std.crypto.onetimeauth.Ghash;
-                const block_count = (std.math.divCeil(usize, aad.len, Ghash.block_length) catch unreachable) + (std.math.divCeil(usize, plaintext_len, Ghash.block_length) catch unreachable) + 1;
-                var mac = Ghash.initForBlockCount(&c_impl.ghash_h, block_count);
-                mac.update(aad);
-                mac.pad();
-
-                mac.update(ciphertext[0..plaintext_len]);
-                mac.pad();
-
-                var final_block = c_impl.ghash_h;
-                std.mem.writeInt(u64, final_block[0..8], @as(u64, aad.len) * 8, .big);
-                std.mem.writeInt(u64, final_block[8..16], @as(u64, plaintext_len) * 8, .big);
-                mac.update(&final_block);
-                var computed_tag: [16]u8 = undefined;
-                mac.final(&computed_tag);
-                for (t, 0..) |x, i| {
-                    computed_tag[i] ^= x;
-                }
-
-                var acc: u8 = 0;
-                for (computed_tag, tag) |a, b| {
-                    acc |= a ^ b;
-                }
-                if (acc != 0) return error.AuthenticationFailed;
-
-                std.mem.writeInt(u32, j[12..16], 2, .big);
-                std.crypto.core.modes.ctr(Aes128Enc, c_impl.aes_128, out[0..plaintext_len], ciphertext[0..plaintext_len], j, .big);
+                std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key) catch return error.AuthenticationFailed;
             },
             .aes_256_gcm => {
                 const key: [32]u8 = c_impl.key[0..32].*;
@@ -447,8 +379,6 @@ pub const DefaultCryptoProvider = struct {
         const c_impl: *AeadCtxImpl = @ptrCast(@alignCast(ctx));
         // 安全清零密钥材料，防止内存残留泄露
         @memset(&c_impl.key, 0);
-        @memset(std.mem.asBytes(&c_impl.aes_128), 0);
-        @memset(&c_impl.ghash_h, 0);
         c_impl.key_len = 0;
         self.allocator.destroy(c_impl);
     }

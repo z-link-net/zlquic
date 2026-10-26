@@ -28,6 +28,10 @@ pub const ClientResponse = struct {
     headers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
     allocated_strings: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
     body: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
+    /// GOAWAY 帧信息（若收到）
+    goaway: ?server.GoAwayInfo = null,
+    /// 优先级更新（若收到）
+    priority: ?server.PriorityField = null,
 
     pub fn deinit(self: *ClientResponse, allocator: std.mem.Allocator) void {
         for (self.allocated_strings.items) |s| {
@@ -114,6 +118,12 @@ pub const HttpClient3 = struct {
                 },
                 server.FrameType.DATA => {
                     try resp.body.appendSlice(self.allocator, frame.payload);
+                },
+                server.FrameType.GOAWAY => {
+                    resp.goaway = server.parseGoAway(frame.payload) catch null;
+                },
+                server.FrameType.PRIORITY_UPDATE_REQUEST, server.FrameType.PRIORITY_UPDATE_PUSH => {
+                    resp.priority = server.parsePriorityUpdate(frame.payload) catch null;
                 },
                 else => {
                     // 忽略非关键控制帧

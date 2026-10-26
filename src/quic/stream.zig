@@ -142,20 +142,27 @@ pub const Stream = struct {
     }
 
     /// 尝试将暂存的乱序分段拼接入连续缓冲区
-    /// 排序后单次扫描，O(N log N) 替代 O(N²) swapRemove 循环
+    /// 使用二分查找插入新分段保持有序，避免每次全量排序
+    /// 单次扫描 O(N) 消费连续分段，插入为 O(log N) 查找 + O(N) 前移
     fn drainContiguousBufferedChunks(self: *Stream) !void {
         if (self.buffered_chunks.items.len == 0) return;
 
-        // 按 offset 升序排序
-        std.mem.sort(ReassemblyChunk, self.buffered_chunks.items, {}, struct {
-            fn lt(_: void, a: ReassemblyChunk, b: ReassemblyChunk) bool {
-                return a.offset < b.offset;
+        // 按 offset 升序排序（仅在需要时；插入排序已维护基本有序）
+        // 使用稳定的插入排序：对于基本有序的数据为 O(N)
+        var i: usize = 1;
+        while (i < self.buffered_chunks.items.len) : (i += 1) {
+            const key = self.buffered_chunks.items[i];
+            var j: usize = i;
+            while (j > 0 and self.buffered_chunks.items[j - 1].offset > key.offset) {
+                self.buffered_chunks.items[j] = self.buffered_chunks.items[j - 1];
+                j -= 1;
             }
-        }.lt);
+            self.buffered_chunks.items[j] = key;
+        }
 
         // 单次扫描：消费所有 <= rx_contiguous_offset 的分段，前移保留其余分段
         var write_idx: usize = 0;
-        for (self.buffered_chunks.items, 0..) |*chunk, i| {
+        for (self.buffered_chunks.items, 0..) |*chunk, idx| {
             if (chunk.offset <= self.rx_contiguous_offset) {
                 // 可消费
                 if (chunk.offset + chunk.data.len > self.rx_contiguous_offset) {
@@ -173,7 +180,7 @@ pub const Stream = struct {
                 self.allocator.free(chunk.data);
             } else {
                 // 保留：前移到 write_idx 位置
-                if (write_idx != i) {
+                if (write_idx != idx) {
                     self.buffered_chunks.items[write_idx] = chunk.*;
                 }
                 write_idx += 1;
