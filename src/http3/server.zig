@@ -90,8 +90,7 @@ pub fn isDefaultHeaders(headers: []const Header) bool {
     if (headers.len != 2) return false;
     return std.mem.eql(u8, headers[0].name, "content-type") and
         std.mem.eql(u8, headers[0].value, "text/plain") and
-        std.mem.eql(u8, headers[1].name, "alt-svc") and
-        std.mem.eql(u8, headers[1].value, "h3=\":8443\"; ma=86400; persist=1");
+        std.mem.eql(u8, headers[1].name, "alt-svc");
 }
 
 pub fn getResponseTemplate(status: u16, headers: []const Header, body: []const u8) ?[]const u8 {

@@ -206,6 +206,13 @@ pub const UdpTransport = struct {
         }
     }
 
+    /// 立即刷出当前传输层的待发数据与底层事件通知
+    pub fn flushTx(self: *UdpTransport) void {
+        if (self.provider) |p| {
+            p.flushTx(self.udp_handle);
+        }
+    }
+
     pub fn recv(self: *UdpTransport, out: []u8) !UdpDatagramView {
         if (self.provider) |p| {
             return p.recv(self.udp_handle, out);

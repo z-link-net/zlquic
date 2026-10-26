@@ -108,6 +108,9 @@ pub const TransportProvider = struct {
         /// 若实现则 engine 会优先使用此入口，支持 IPv4/IPv6 分发；
         /// 若未实现（null），engine 回退到 sendTo(dst_ip, dst_port, data)（v4-only 兼容路径）。
         sendToAddr: ?*const fn (*anyopaque, UdpHandle, RemoteAddr, []const u8) anyerror!usize = null,
+
+        /// 刷出发送队列或通知对端（可选，如用户态驱动的 eventfd 通知）
+        flushTx: ?*const fn (*anyopaque, UdpHandle) void = null,
     };
 
     pub fn open(self: TransportProvider, local_port: u16) !UdpHandle {
@@ -139,5 +142,12 @@ pub const TransportProvider = struct {
         }
         if (addr.family != .ipv4) return error.AddressFamilyNotSupported;
         return self.vtable.sendTo(self.ptr, handle, addr.ip, addr.port, data);
+    }
+
+    /// 立即刷出底层发送缓冲区及通知
+    pub fn flushTx(self: TransportProvider, handle: UdpHandle) void {
+        if (self.vtable.flushTx) |f| {
+            f(self.ptr, handle);
+        }
     }
 };

@@ -16,24 +16,24 @@ pub const QuicConfig = struct {
     keep_alive_interval_ms: ?u64 = null,
     /// RFC 9000 §10.4：握手在多大时间内必须完成，超时视为失败。
     /// 通过 ngtcp2_settings.handshake_timeout 接线到状态机。
-    handshake_timeout_ms: u64 = 5000,
+    handshake_timeout_ms: u64 = 3000,
     /// RFC 9002 §6.2.1：初始 RTT 猜测（ngtcp2_settings.initial_rtt），
-    /// 影响 PTO 与首包拥塞窗口时间演化。默认 333ms 与 ngtcp2 内置值一致。
-    initial_rtt_ms: u64 = 333,
+    /// 数据中心/100G 局域网环境下设为 2ms，PTO < 6ms 快速重传，消除秒级抖动停顿。
+    initial_rtt_ms: u64 = 2,
 
     // 拥塞控制
     /// ngtcp2 支持的拥塞控制算法；通过 ngtcp2_settings.cc_algo 接线。
     congestion_control: CongestionControl = .cubic,
-    initial_congestion_window: u64 = 10 * 1200,
-    max_congestion_window: u64 = 1024 * 1200,
-    min_congestion_window: u64 = 2 * 1200,
-    congestion_window_growth_threshold: u64 = 4 * 1200,
+    initial_congestion_window: u64 = 32 * 1472,
+    max_congestion_window: u64 = 4096 * 1472,
+    min_congestion_window: u64 = 4 * 1472,
+    congestion_window_growth_threshold: u64 = 8 * 1472,
     enable_pacing: bool = true,
     pacing_max_datagram_size: u16 = 1500,
 
     // ACK 参数
     ack_delay_exponent: u8 = 3,
-    max_ack_delay_ms: u64 = 25,
+    max_ack_delay_ms: u64 = 1,
     ack_frequency: u8 = 2,
 
     // 连接 ID
@@ -41,7 +41,7 @@ pub const QuicConfig = struct {
     max_connection_id_length: u8 = 20,
 
     // MTU
-    initial_ptu: u16 = 1200,
+    initial_ptu: u16 = 1472,
     max_ptu: u16 = 9000,
 
     // 扩展支持

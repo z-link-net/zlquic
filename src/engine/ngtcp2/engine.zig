@@ -413,6 +413,9 @@ pub const Ngtcp2Engine = struct {
         // RFC 9000 §18.2：active_connection_id_limit 最小 2；validate 已保证。
         params.active_connection_id_limit = self.config.active_connection_id_limit;
         params.max_datagram_frame_size = self.config.max_datagram_frame_size;
+        params.max_ack_delay = self.config.max_ack_delay_ms * std.time.ns_per_ms;
+        params.ack_delay_exponent = self.config.ack_delay_exponent;
+        params.max_udp_payload_size = self.config.initial_ptu;
 
         var dcid: c.ngtcp2_cid = undefined;
         if (client_scid) |cscid| {
@@ -843,6 +846,9 @@ pub const Ngtcp2Engine = struct {
         }
         if (count > 0) {
             c.ngtcp2_conn_update_pkt_tx_time(ctx.conn, ctx.getMonotonicTs());
+            if (comptime @hasDecl(SenderStruct, "flushTx")) {
+                sender.flushTx();
+            }
         }
         ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         return count;
@@ -869,6 +875,13 @@ pub const Ngtcp2Engine = struct {
             }
         }
         self.tx_pending_conns.items.len = write_idx;
+        if (total > 0) {
+            const SenderT = @TypeOf(sender);
+            const SenderStruct = if (@typeInfo(SenderT) == .pointer) @typeInfo(SenderT).pointer.child else SenderT;
+            if (comptime @hasDecl(SenderStruct, "flushTx")) {
+                sender.flushTx();
+            }
+        }
         return total;
     }
 
@@ -1467,9 +1480,8 @@ fn getRandomBytes(buf: []u8) void {
 }
 
 fn nanoTimestamp() c.ngtcp2_tstamp {
-    var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
-    const rc = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-    if (std.os.linux.errno(rc) == .SUCCESS) {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0) {
         return @intCast(@as(i64, ts.sec) * 1_000_000_000 + ts.nsec);
     }
     return 0;
