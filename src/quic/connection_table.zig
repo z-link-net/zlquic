@@ -27,10 +27,13 @@ pub const ConnectionTable = struct {
     by_scid: std.AutoHashMap(ConnectionId, *Connection),
     by_dcid: std.AutoHashMap(ConnectionId, *Connection),
     max_connections: usize,
+    // P0-3: 连接→关联 DCID 列表的映射，避免 removeConn 全量扫描 by_dcid
+    conn_to_dcids: std.AutoHashMap(*Connection, std.ArrayListUnmanaged(ConnectionId)) = undefined,
 
     pub fn init(allocator: std.mem.Allocator) ConnectionTable {
         return initWithCapacity(allocator, 65536);
     }
+
 
     pub fn initWithCapacity(allocator: std.mem.Allocator, max_connections: usize) ConnectionTable {
         return .{
@@ -38,6 +41,7 @@ pub const ConnectionTable = struct {
             .by_scid = std.AutoHashMap(ConnectionId, *Connection).init(allocator),
             .by_dcid = std.AutoHashMap(ConnectionId, *Connection).init(allocator),
             .max_connections = max_connections,
+            .conn_to_dcids = std.AutoHashMap(*Connection, std.ArrayListUnmanaged(ConnectionId)).init(allocator),
         };
     }
 
@@ -46,6 +50,12 @@ pub const ConnectionTable = struct {
         while (iter.next()) |entry| {
             entry.value_ptr.*.deinit();
         }
+        // P0-3: 清理 conn_to_dcids 中的 ArrayList
+        var dcid_iter = self.conn_to_dcids.iterator();
+        while (dcid_iter.next()) |entry| {
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.conn_to_dcids.deinit();
         self.by_scid.deinit();
         self.by_dcid.deinit();
     }
@@ -86,6 +96,13 @@ pub const ConnectionTable = struct {
 
         if (dcid.len > 0 and !scid.eql(dcid)) {
             try self.by_dcid.put(dcid, conn);
+            // P0-3: 记录 conn→dcid 关联
+            var dcid_list = self.conn_to_dcids.getPtr(conn);
+            if (dcid_list == null) {
+                try self.conn_to_dcids.put(conn, .{ .items = &.{}, .capacity = 0 });
+                dcid_list = self.conn_to_dcids.getPtr(conn);
+            }
+            try dcid_list.?.append(self.allocator, dcid);
         }
 
         return conn;
@@ -102,6 +119,13 @@ pub const ConnectionTable = struct {
 
         if (conn.dcid.len > 0 and !conn.scid.eql(conn.dcid)) {
             try self.by_dcid.put(conn.dcid, conn);
+            // P0-3: 记录 conn→dcid 关联
+            var dcid_list = self.conn_to_dcids.getPtr(conn);
+            if (dcid_list == null) {
+                try self.conn_to_dcids.put(conn, .{ .items = &.{}, .capacity = 0 });
+                dcid_list = self.conn_to_dcids.getPtr(conn);
+            }
+            try dcid_list.?.append(self.allocator, conn.dcid);
         }
     }
 
@@ -112,47 +136,39 @@ pub const ConnectionTable = struct {
     }
 
     /// 移除并释放指定连接对象
-    /// P1-8: 修复 SCID == DCID 场景下的 by_dcid 漏清理
+    /// P0-3: 使用 conn_to_dcids 精确删除关联 DCID，消除 O(N) 全量扫描
     pub fn removeConn(self: *ConnectionTable, conn: *Connection) void {
         _ = self.by_scid.remove(conn.scid);
-        // 始终尝试从 by_dcid 移除，即使 scid == dcid（可能由于连接迁移导致 dcid 变更）
+        // 始终尝试从 by_dcid 移除当前 dcid
         if (conn.dcid.len > 0) {
             _ = self.by_dcid.remove(conn.dcid);
         }
-        // P1-8: 额外扫描 by_dcid 中可能残留的指向此 conn 的条目（连接迁移场景）
-        var dcid_iter = self.by_dcid.iterator();
-        var stale_keys: std.ArrayListUnmanaged(ConnectionId) = .{ .items = &.{}, .capacity = 0 };
-        defer stale_keys.deinit(self.allocator);
-        while (dcid_iter.next()) |entry| {
-            if (entry.value_ptr.* == conn) {
-                stale_keys.append(self.allocator, entry.key_ptr.*) catch break;
+        // P0-3: 精确删除所有关联的 DCID（连接迁移场景可能有多组）
+        if (self.conn_to_dcids.fetchRemove(conn)) |entry| {
+            for (entry.value.items) |dcid| {
+                _ = self.by_dcid.remove(dcid);
             }
-        }
-        for (stale_keys.items) |k| {
-            _ = self.by_dcid.remove(k);
+            var stale = entry.value;
+            stale.deinit(self.allocator);
         }
         conn.deinit();
     }
 
     /// 从表中解绑连接但不销毁内存（转交调用方持有）
-    /// P1-8: 修复 SCID == DCID 场景下的 by_dcid 漏清理
+    /// P0-3: 使用 conn_to_dcids 精确删除关联 DCID，消除 O(N) 全量扫描
     pub fn extract(self: *ConnectionTable, cid: ConnectionId) ?*Connection {
         const conn = self.get(cid) orelse return null;
         _ = self.by_scid.remove(conn.scid);
         if (conn.dcid.len > 0) {
             _ = self.by_dcid.remove(conn.dcid);
         }
-        // P1-8: 额外扫描 by_dcid 中可能残留的指向此 conn 的条目
-        var dcid_iter = self.by_dcid.iterator();
-        var stale_keys: std.ArrayListUnmanaged(ConnectionId) = .{ .items = &.{}, .capacity = 0 };
-        defer stale_keys.deinit(self.allocator);
-        while (dcid_iter.next()) |entry| {
-            if (entry.value_ptr.* == conn) {
-                stale_keys.append(self.allocator, entry.key_ptr.*) catch break;
+        // P0-3: 精确删除所有关联的 DCID
+        if (self.conn_to_dcids.fetchRemove(conn)) |entry| {
+            for (entry.value.items) |dcid| {
+                _ = self.by_dcid.remove(dcid);
             }
-        }
-        for (stale_keys.items) |k| {
-            _ = self.by_dcid.remove(k);
+            var stale = entry.value;
+            stale.deinit(self.allocator);
         }
         return conn;
     }

@@ -33,23 +33,25 @@ pub const DynEntry = struct {
     size: u32 = 0,
 };
 
-/// QPACK 动态表状态机
-///
-/// 单线程使用（一个连接对应一个，回调不重入）。
-/// 若为 null，表示不使用动态表（静态表 only 模式）。
-pub const DynTable = struct {
-    /// 环形缓冲区：entries[insert_count % MAX_ENTRIES] 为最新插入
-    entries: [MAX_ENTRIES]DynEntry = [_]DynEntry{.{}} ** MAX_ENTRIES,
-    /// 已插入条目总数（RFC 9204 Insert Count）
-    insert_count: u64 = 0,
-    /// 当前表内字节数（含开销）
-    current_size: u32 = 0,
-    /// 表容量上限（由 SETTINGS 设置）
-    max_capacity: u32 = DEFAULT_MAX_TABLE_CAPACITY,
-    /// 用于释放 encoder stream 分配的字符串
-    allocator: std.mem.Allocator = std.heap.page_allocator,
-    /// 已分配的字符串列表（deinit 时统一释放）
-    allocated: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
+    /// QPACK 动态表状态机
+    ///
+    /// 单线程使用（一个连接对应一个，回调不重入）。
+    /// 若为 null，表示不使用动态表（静态表 only 模式）。
+    pub const DynTable = struct {
+        /// 环形缓冲区：entries[insert_count % MAX_ENTRIES] 为最新插入
+        entries: [MAX_ENTRIES]DynEntry = [_]DynEntry{.{}} ** MAX_ENTRIES,
+        /// 已插入条目总数（RFC 9204 Insert Count）
+        insert_count: u64 = 0,
+        /// 当前表内字节数（含开销）
+        current_size: u32 = 0,
+        /// 表容量上限（由 SETTINGS 设置）
+        max_capacity: u32 = DEFAULT_MAX_TABLE_CAPACITY,
+        /// 已驱逐条目数（P2-2: 用于计算实际有效表长）
+        drained_count: u64 = 0,
+        /// 用于释放 encoder stream 分配的字符串
+        allocator: std.mem.Allocator = std.heap.page_allocator,
+        /// 已分配的字符串列表（deinit 时统一释放）
+        allocated: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
 
     /// 计算条目大小：name.len + value.len + 32（RFC 9204 §3.2.1）
     fn entrySize(name: []const u8, value: []const u8) u32 {
@@ -105,9 +107,12 @@ pub const DynTable = struct {
                 self.evict();
             } else if (b == 0x00) {
                 // 0x00: Duplicate (RFC 9204 §4.3.4)
+                // 格式: 0x00 + varint 索引（指向要复制的动态表条目）
                 pos += 1;
-                if (self.insert_count == 0) return error.InvalidQpackIndex;
-                const dup = self.lookup(0) orelse return error.InvalidQpackIndex;
+                const dup_idx_int = try decodeVarInt(data[pos..]);
+                pos += dup_idx_int.len;
+                if (dup_idx_int.val >= self.tableLen()) return error.InvalidQpackIndex;
+                const dup = self.lookup(dup_idx_int.val) orelse return error.InvalidQpackIndex;
                 try self.insert(dup.name, dup.value);
             } else {
                 return error.InvalidQpackInstruction;
@@ -135,15 +140,19 @@ pub const DynTable = struct {
     }
 
     fn evictOldest(self: *DynTable) void {
-        if (self.insert_count == 0) return;
-        const oldest_idx = (self.insert_count - @as(u64, @intCast(self.tableLen()))) % MAX_ENTRIES;
+        if (self.tableLen() == 0) return;
+        const oldest_idx = (self.insert_count - self.tableLen()) % MAX_ENTRIES;
         const entry = self.entries[oldest_idx];
+        if (entry.size == 0) return;
         self.current_size -= entry.size;
         self.entries[oldest_idx] = .{};
+        self.drained_count += 1; // P2-2: 跟踪驱逐计数
     }
 
     fn tableLen(self: *const DynTable) usize {
-        return @min(self.insert_count, MAX_ENTRIES);
+        // P2-2: 实际有效表长 = 已插入 - 已驱逐，上限 MAX_ENTRIES
+        if (self.insert_count <= self.drained_count) return 0;
+        return @min(self.insert_count - self.drained_count, MAX_ENTRIES);
     }
 
     fn evict(self: *DynTable) void {
@@ -155,6 +164,7 @@ pub const DynTable = struct {
     fn clear(self: *DynTable) void {
         self.entries = [_]DynEntry{.{}} ** MAX_ENTRIES;
         self.current_size = 0;
+        self.drained_count = self.insert_count; // P2-2: 所有条目都被驱逐
     }
 
     /// 查询动态表索引（0-based，相对于动态表起始）

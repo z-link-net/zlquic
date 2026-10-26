@@ -111,6 +111,11 @@ pub const ConnectionContext = struct {
     qpack_dyn_table: ?*qpack_dyn_mod.DynTable = null,
     // P2-12: 连接级重传追踪器（惰性创建）
     retry_tracker: ?*retry_tracker_mod.RetryTracker = null,
+    // P3-2: 连接级发包序号（单调递增，用于 RetryTracker.recordSent 的 packet_number）
+    tx_packet_seq: u64 = 0,
+    // P0-1: QPACK encoder stream ID（首次检测到流类型 0x02 后记录，
+    // 后续该 stream 的全部数据路由到 DynTable，避免每包检查 data[0]）
+    qpack_encoder_stream_id: ?i64 = null,
 
     pub fn getMonotonicTs(self: *ConnectionContext) c.ngtcp2_tstamp {
         const now = nanoTimestamp();
@@ -227,9 +232,7 @@ pub const Ngtcp2Engine = struct {
     // HTTP/3 应用层请求调度器（由业务层注入，解耦协议帧与业务路由）
     http3_dispatcher: ?Http3Dispatcher = null,
 
-    // P0-2: 引擎级预分配 TX 缓冲区，避免每次 driveConnectionTx 在栈上分配 1500B
-    tx_pkt_buf: [1500]u8 = undefined,
-
+    // P0-2: tx_pkt_buf 移为 driveConnectionTx 局部栈分配，消除多连接并发竞争
     // P1-4: QPACK 动态表按连接存储（惰性创建）
     // P2-12: RetryTracker 按连接存储（惰性创建）
 
@@ -936,14 +939,16 @@ pub const Ngtcp2Engine = struct {
                 }
             }
 
-            // P3-14: Keepalive — 空闲超时前主动发送 PING 保持连接
+            // P2-3: Keepalive — 使用 ngtcp2_conn_set_keep_alive_timeout API
+            // ngtcp2 会在超时后自动生成 PING 帧，通过 driveConnectionTx 发送
             if (self.config.keep_alive_interval_ms) |ka_ms| {
                 if (ctx.quic_conn) |qc| {
                     if (qc.state == .established) {
                         const ka_ns: i128 = @as(i128, ka_ms) * std.time.ns_per_ms;
                         const idle_ns = ts - @as(i128, @intCast(ctx.last_keepalive_ts));
                         if (idle_ns >= ka_ns) {
-                            // ngtcp2 1.25.0 无 ngtcp2_conn_keep_alive，手动 keepalive
+                            // 设置 keep-alive 超时，ngtcp2 下次 driveConnectionTx 时自动发 PING
+                            c.ngtcp2_conn_set_keep_alive_timeout(ctx.conn, @intCast(ka_ms * std.time.ns_per_ms));
                             ctx.last_keepalive_ts = @intCast(ts);
                             if (@TypeOf(sender) != @TypeOf(null)) {
                                 _ = self.driveConnectionTx(ctx, sender) catch {};
@@ -981,26 +986,30 @@ pub const Ngtcp2Engine = struct {
 
         var count: usize = 0;
         const burst_limit = self.config.max_tx_burst;
+        // P0-2: 局部栈分配 TX 缓冲区，消除引擎级共享缓冲区的异步竞争
+        var tx_pkt_buf: [1500]u8 = undefined;
         // 编译期探测 sender 是否支持 sendToAddr（RemoteAddr 分发，v4/v6 通用）；
         // 老 sender 只有 sendTo(ip,port,data) 时保留 v4 兼容路径。
         // 注意：sender 常为指针（*UdpTransport），@hasDecl 只识别 struct，需先剥指针。
         const SenderT = @TypeOf(sender);
         const SenderStruct = if (@typeInfo(SenderT) == .pointer) @typeInfo(SenderT).pointer.child else SenderT;
         const sender_has_addr = @hasDecl(SenderStruct, "sendToAddr");
-        while (try self.writePacket(ctx, &self.tx_pkt_buf)) |len| {
+        while (try self.writePacket(ctx, &tx_pkt_buf)) |len| {
             const send_res = if (sender_has_addr)
-                sender.sendToAddr(ctx.remote_addr, self.tx_pkt_buf[0..len])
+                sender.sendToAddr(ctx.remote_addr, tx_pkt_buf[0..len])
             else
-                sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, self.tx_pkt_buf[0..len]);
+                sender.sendTo(ctx.remote_addr.ip, ctx.remote_addr.port, tx_pkt_buf[0..len]);
             _ = send_res catch |err| {
                 if (err == error.WouldBlock) break;
                 std.log.err("[QUIC_DRIVE_TX_ERR] sender.send ip=0x{x} port={} family={any} len={} failed: {any}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, ctx.remote_addr.family, len, err });
                 return err;
             };
-            // P2-12: RetryTracker 记录发送的包
-            if (ctx.retry_tracker) |rt| {
-                rt.recordSent(@as(u64, count), @intCast(len), nanoTimestamp()) catch {};
-            }
+        // P2-12: RetryTracker 记录发送的包
+        // P3-2: 使用单调递增的 tx_packet_seq 作为 packet_number，而非 burst 循环计数
+        if (ctx.retry_tracker) |rt| {
+            ctx.tx_packet_seq += 1;
+            rt.recordSent(ctx.tx_packet_seq, @intCast(len), nanoTimestamp()) catch {};
+        }
             count += 1;
             if (count >= burst_limit) break;
         }
@@ -1564,15 +1573,30 @@ fn recvStreamDataCallback(
         const stream = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         const fin = (flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
         if (data != null and datalen > 0) {
-            // P1-4: QPACK encoder stream 路由
-            if ((stream_id & 0x02) != 0 and datalen > 0 and data[0] == 0x02) {
-                if (ctx.qpack_dyn_table == null) {
-        const dyn = ctx.engine.allocator.create(qpack_dyn_mod.DynTable) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
-                    dyn.* = qpack_dyn_mod.DynTable{};
-                    ctx.qpack_dyn_table = dyn;
-                }
-                if (datalen > 1) {
-                    _ = ctx.qpack_dyn_table.?.feedEncoderStream(data[1..datalen]) catch {};
+            // P0-1: QPACK encoder stream 路由
+            // RFC 9114 §6.2.3: 单向流首字节为流类型。QPACK encoder stream 类型 = 0x02。
+            // 首次收到该流数据时检查首字节并记录 stream_id，后续该 stream 全部数据路由到 DynTable。
+            const is_uni_stream = (stream_id & 0x02) != 0;
+            if (is_uni_stream) {
+                if (ctx.qpack_encoder_stream_id == null) {
+                    // 首次收到此 uni stream 的数据，检查流类型字节
+                    if (data[0] == 0x02) {
+                        ctx.qpack_encoder_stream_id = stream_id;
+                        if (ctx.qpack_dyn_table == null) {
+                            const dyn = ctx.engine.allocator.create(qpack_dyn_mod.DynTable) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+                            dyn.* = qpack_dyn_mod.DynTable{};
+                            ctx.qpack_dyn_table = dyn;
+                        }
+                        // 首字节之后的数据为 encoder stream 指令
+                        if (datalen > 1) {
+                            _ = ctx.qpack_dyn_table.?.feedEncoderStream(data[1..datalen]) catch {};
+                        }
+                    }
+                } else if (ctx.qpack_encoder_stream_id.? == stream_id) {
+                    // 已识别的 QPACK encoder stream，后续数据全部路由到 DynTable
+                    if (ctx.qpack_dyn_table) |dyn| {
+                        _ = dyn.feedEncoderStream(data[0..datalen]) catch {};
+                    }
                 }
             }
             stream.ingestRxDataAtOffset(offset, data[0..datalen], fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
@@ -1725,6 +1749,10 @@ fn updateKeyCallback(
         const wrap = crypto.createAeadCtxAlgo(provider, new_tx_key[0..key_len], true, suite.aeadAlgorithm()) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
         tx_aead_ctx.* = wrap;
     }
+
+    // P2-4: 安全清零栈上的密钥材料，防止内存残留泄露
+    @memset(&new_rx_key, 0);
+    @memset(&new_tx_key, 0);
 
     return 0;
 }

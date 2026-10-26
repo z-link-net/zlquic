@@ -308,7 +308,8 @@ pub const UdpTransport = struct {
             // 回退到逐个 sendto
             var sent: usize = 0;
             for (msgs[0..batch_size]) |m| {
-                _ = self.sendToAddr(m.data, m.dst) catch break;
+                // P1-3: 修复参数顺序 — sendToAddr(dst, data)
+                _ = self.sendToAddr(m.dst, m.data) catch break;
                 sent += 1;
             }
             return sent;
@@ -326,7 +327,8 @@ pub const UdpTransport = struct {
             // provider 路径：逐个接收
             var received: usize = 0;
             for (out_bufs[0..batch_size]) |buf| {
-                p.recv(self.udp_handle, buf) catch break;
+                // P1-4: 填充 out_dgrams，否则调用方拿到空视图
+                out_dgrams[received] = p.recv(self.udp_handle, buf) catch break;
                 received += 1;
             }
             return received;

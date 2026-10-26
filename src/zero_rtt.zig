@@ -68,6 +68,7 @@ pub const ZeroRttContext = struct {
 
 /// PSK 缓存（存储最近会话的 PSK 以供 0-RTT 恢复使用）
 /// P2-13: 使用 HashMap 哈希索引替代线性扫描，O(1) 查找
+/// P1-2: insertion_order 改用 swapRemove 替代 orderedRemove，消除 O(N) 内存搬移
 pub const PskCache = struct {
     allocator: std.mem.Allocator,
     /// PSK 哈希表（identity → PskInfo）
@@ -97,10 +98,10 @@ pub const PskCache = struct {
         if (self.entries.fetchRemove(psk.identity)) |old_entry| {
             self.allocator.free(old_entry.key);
             self.allocator.free(old_entry.value.secret);
-            // 从 insertion_order 中移除旧 key
+            // P1-2: 从 insertion_order 中移除旧 key，使用 swapRemove 替代 orderedRemove 避免 O(N) 搬移
             for (self.insertion_order.items, 0..) |k, i| {
                 if (std.mem.eql(u8, k, psk.identity)) {
-                    _ = self.insertion_order.orderedRemove(i);
+                    _ = self.insertion_order.swapRemove(i);
                     break;
                 }
             }
@@ -109,7 +110,8 @@ pub const PskCache = struct {
         // LRU 淘汰
         while (self.entries.count() >= self.max_entries) {
             if (self.insertion_order.items.len > 0) {
-                const oldest_key = self.insertion_order.orderedRemove(0);
+                // P1-2: 使用 swapRemove 替代 orderedRemove(0)，消除 O(N) 内存搬移
+                const oldest_key = self.insertion_order.swapRemove(0);
                 if (self.entries.fetchRemove(oldest_key)) |old| {
                     self.allocator.free(old.key);
                     self.allocator.free(old.value.secret);

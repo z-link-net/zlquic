@@ -85,6 +85,7 @@ pub const NativeEngine = struct {
     }
 
     /// 报文接收入口（RFC 9000 §17）
+    /// @deprecated 此骨架实现未完成，请使用 ngtcp2 后端（zlquic/src/engine/ngtcp2/）。
     /// TODO: 实现完整的 QUIC 报文解析路径
     pub fn onPacketIngest(self: *NativeEngine, data: []const u8, addr: trait.RemoteAddr) !void {
         _ = self;
@@ -99,6 +100,7 @@ pub const NativeEngine = struct {
     }
 
     /// 驱动连接发送路径
+    /// @deprecated 此骨架实现未完成，请使用 ngtcp2 后端（zlquic/src/engine/ngtcp2/）。
     /// TODO: 实现完整的数据报封装和发送
     pub fn driveConnectionTx(self: *NativeEngine, conn: *connection.Connection) !usize {
         _ = self;
@@ -113,6 +115,7 @@ pub const NativeEngine = struct {
     }
 
     /// 处理超时事件
+    /// @deprecated 此骨架实现未完成，请使用 ngtcp2 后端（zlquic/src/engine/ngtcp2/）。
     /// TODO: 实现 PTO/Idle/Closing/Draining 超时处理
     pub fn handleExpiries(self: *NativeEngine) void {
         _ = self;

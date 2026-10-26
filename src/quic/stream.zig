@@ -216,32 +216,44 @@ pub const Stream = struct {
             try self.drainContiguousBufferedChunks();
         } else if (offset > self.rx_contiguous_offset) {
             // 存在空洞，进入暂存队列
-            // P1-6: 去重检查 — 跳过完全被现有分段覆盖的重复数据
-            const new_end = offset + data.len;
+            // P1-5: 去重检查 — 裁剪与现有分段的重叠部分，避免部分重叠导致重复数据
+            var trim_offset: u64 = offset;
+            var trim_data = data;
             var is_dup = false;
             for (self.buffered_chunks.items) |existing| {
                 const ex_end = existing.offset + existing.data.len;
-                if (offset >= existing.offset and new_end <= ex_end) {
+                const new_end = trim_offset + trim_data.len;
+                if (trim_offset >= existing.offset and new_end <= ex_end) {
                     // 完全被覆盖 — 纯重复，跳过
                     is_dup = true;
                     break;
                 }
+                if (trim_offset >= existing.offset and trim_offset < ex_end) {
+                    // 前缀与现有分段重叠 — 裁剪前缀
+                    const delta: usize = @intCast(ex_end - trim_offset);
+                    trim_offset += delta;
+                    trim_data = trim_data[delta..];
+                } else if (trim_offset < existing.offset and new_end > existing.offset) {
+                    // 新分段尾部与现有分段头部重叠 — 裁剪尾部
+                    const delta: usize = @intCast(new_end - existing.offset);
+                    trim_data = trim_data[0 .. trim_data.len - delta];
+                }
             }
-            if (is_dup) {
+            if (is_dup or trim_data.len == 0) {
                 if (fin) self.markFinReceived();
                 return;
             }
-            if (self.buffered_bytes + data.len > self.max_buffered_bytes) {
+            if (self.buffered_bytes + trim_data.len > self.max_buffered_bytes) {
                 return error.ReassemblyBufferFull;
             }
-            const dup = try self.allocator.dupe(u8, data);
+            const dup = try self.allocator.dupe(u8, trim_data);
             errdefer self.allocator.free(dup);
             try self.buffered_chunks.append(self.allocator, .{
-                .offset = offset,
+                .offset = trim_offset,
                 .data = dup,
                 .fin = fin,
             });
-            self.buffered_bytes += data.len;
+            self.buffered_bytes += trim_data.len;
         } else {
             // offset < self.rx_contiguous_offset: 重复或部分重叠包
             if (offset + data.len > self.rx_contiguous_offset) {
