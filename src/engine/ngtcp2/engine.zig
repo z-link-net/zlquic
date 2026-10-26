@@ -1572,7 +1572,7 @@ fn recvStreamDataCallback(
                     ctx.qpack_dyn_table = dyn;
                 }
                 if (datalen > 1) {
-                    _ = ctx.qpack_dyn_table.?.feedEncoderStream(data[1..datalen], ctx.engine.allocator) catch {};
+                    _ = ctx.qpack_dyn_table.?.feedEncoderStream(data[1..datalen]) catch {};
                 }
             }
             stream.ingestRxDataAtOffset(offset, data[0..datalen], fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
