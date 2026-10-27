@@ -792,6 +792,8 @@ pub const Ngtcp2Engine = struct {
         var path: c.ngtcp2_path = undefined;
         ctx.initPath(&path);
         var pi: c.ngtcp2_pkt_info = std.mem.zeroes(c.ngtcp2_pkt_info);
+        var ccerr: c.ngtcp2_ccerr = undefined;
+        c.ngtcp2_ccerr_default(&ccerr);
         const n = c.ngtcp2_conn_write_connection_close_versioned(
             ctx.conn,
             &path,
@@ -799,7 +801,7 @@ pub const Ngtcp2Engine = struct {
             &pi,
             &buf,
             buf.len,
-            0, // app_error_code = NONE：本端是本地故障/超时关闭，非应用级错误
+            &ccerr,
             ctx.getMonotonicTs(),
         );
         if (n <= 0) {
@@ -822,6 +824,7 @@ pub const Ngtcp2Engine = struct {
         var dest_cid: c.ngtcp2_version_cid = undefined;
         const rv = c.ngtcp2_pkt_decode_version_cid(&dest_cid, data.ptr, data.len, 8);
         if (rv < 0) {
+            std.log.warn("[INGEST_DEBUG] rv={} len={} first_bytes={x}", .{ rv, data.len, data[0..@min(data.len, 16)] });
             return error.InvalidPacket;
         }
 
@@ -919,10 +922,7 @@ pub const Ngtcp2Engine = struct {
 
     /// O(1) 报文就地吸收与响应写出：只驱动命中此报文的具体连接，杜绝全表 O(N) 遍历
     pub fn onPacketIngest(self: *Ngtcp2Engine, data: []const u8, addr: trait.RemoteAddr, sender: anytype) !void {
-        // 关联不到连接就没有可驱动的对象：在 orelse 分支按需回注复位后直接返回，
-        // 不能把 ?*ConnectionContext 往下传（下游 worker 实例化该泛型时才会暴露这个类型错误）。
         const ctx = (try self.ingestPacket(data, addr)) orelse {
-            // 只有 CID 完全无法关联时才复位；已关联连接上的 DISCARD/关闭期报文属正常噪声
             if (self.lookupConnection(data) == null) self.sendStatelessReset(data, addr, sender);
             return;
         };
