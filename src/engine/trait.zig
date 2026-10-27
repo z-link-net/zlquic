@@ -75,6 +75,13 @@ pub const RemoteAddr = struct {
         return if (self.family == .ipv4) self.ip else 0;
     }
 
+    /// IPv4 网络序 u32（`s_addr` 内存字节按 native u32 读，与 zlcore PeerAddr.ip4 /
+    /// firewall 黑名单口径一致）。`ip` 字段为主机字节序（首段在 MSB），故需 byteswap。
+    /// IPv6 返回 0（上层按身份未知 → 放行）。
+    pub fn ipv4NetOrder(self: RemoteAddr) u32 {
+        return if (self.family == .ipv4) @byteSwap(self.ip) else 0;
+    }
+
     /// 判定同一地址（按 family 分支比较）。
     pub fn eql(l: RemoteAddr, r: RemoteAddr) bool {
         if (l.family != r.family) return false;
@@ -184,4 +191,14 @@ test "RemoteAddr default v4 backward-compat literal + family/ip6 eql dispatch" {
     try std.testing.expect(!v6_a.eql(v4_a));
     // ipv4Host helper 在 v6 场景返回 0
     try std.testing.expectEqual(@as(u32, 0), v6_a.ipv4Host());
+}
+
+test "RemoteAddr.ipv4NetOrder swaps host-order ip for firewall compat" {
+    // 10.1.2.3：主机序数值 0x0A010203（首段在 MSB）；网络序 native u32 应为 0x0302010a
+    const a = RemoteAddr{ .ip = 0x0A010203, .port = 443, .family = .ipv4 };
+    try std.testing.expectEqual(@as(u32, 0x0302010a), a.ipv4NetOrder());
+    var ip6: [16]u8 = undefined;
+    @memset(&ip6, 0);
+    const v6 = RemoteAddr{ .port = 443, .family = .ipv6, .ip6 = ip6 };
+    try std.testing.expectEqual(@as(u32, 0), v6.ipv4NetOrder());
 }

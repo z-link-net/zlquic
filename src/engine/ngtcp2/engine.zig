@@ -1519,6 +1519,14 @@ pub const Ngtcp2Engine = struct {
                     }
                     defer req.deinit(req_alloc);
 
+                    // WAF L3/L4：连接级回填对端 IPv4（parseRequest 不感知，仅引擎持有
+                    // ctx.remote_addr）。主机序 ip 转网络序以对齐 zlwebserver firewall 黑名单，
+                    // 供应用层 dispatch 做身份裁决；IPv6/ip==0 保持 peer_known=false → 放行。
+                    if (ctx.remote_addr.family == .ipv4 and ctx.remote_addr.ip != 0) {
+                        req.peer_ip4 = ctx.remote_addr.ipv4NetOrder();
+                        req.peer_known = true;
+                    }
+
                     const decision = self.decideH3Response(&req, req_alloc);
                     if (decision.dispatch_err) |err| {
                         self.peer_log.h3_dispatch_err.log(.err, "[PROCESS_H3_DISPATCH_ERR] stream_id={} err={}", .{ stream.id, err });

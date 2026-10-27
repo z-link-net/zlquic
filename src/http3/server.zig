@@ -112,6 +112,11 @@ pub const Request = struct {
     trailers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
     allocated_strings: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
     body: []const u8 = &.{},
+    /// 对端 IPv4（网络序：`s_addr` 内存字节按 native u32 读，与 zlcore PeerAddr.ip4 /
+    /// firewall 黑名单口径一致）。0 表示未知。由引擎在连接级回填（parseRequest 不感知），
+    /// 供应用层 firewall / per-IP guard 做 L3/L4 身份裁决。默认值保证既有字面量向后兼容。
+    peer_ip4: u32 = 0,
+    peer_known: bool = false,
 
     pub fn deinit(self: *Request, allocator: std.mem.Allocator) void {
         for (self.allocated_strings.items) |s| {
