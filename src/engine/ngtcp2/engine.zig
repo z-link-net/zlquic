@@ -299,6 +299,8 @@ pub const Ngtcp2Engine = struct {
         stateless_reset_skipped: u64 = 0,
         /// 收到对端发来的 Stateless Reset（本端连接被对端复位）次数
         stateless_reset_recv: u64 = 0,
+        /// 路径迁移时 reset token 重绑定失败（该连接此后对新旧地址都无法应答无法关联报文）
+        stateless_reset_rebind_failed: u64 = 0,
         /// markTxBusy 队列 append 失败（该连接本轮不会被驱动发送）
         tx_mark_dropped: u64 = 0,
         /// 单连接 TX 驱动返回错误（已逐连接隔离，本轮其余连接照常发送）
@@ -705,7 +707,10 @@ pub const Ngtcp2Engine = struct {
     fn issueStatelessResetToken(self: *Ngtcp2Engine, ctx: *ConnectionContext, addr: trait.RemoteAddr) !void {
         if (!self.config.enable_stateless_reset) return;
         try cp.fillRandom(&ctx.reset_token);
-        try self.reset_registry.put(AddrKey{ .addr = addr }, ctx.reset_token);
+        self.reset_registry.put(AddrKey{ .addr = addr }, ctx.reset_token) catch |err| {
+            self.counters.noteDrop(&self.counters.stateless_reset_rebind_failed, "QUIC_SRES_REGISTER_FAIL");
+            return err;
+        };
         ctx.reset_token_registered = true;
     }
 
@@ -848,7 +853,13 @@ pub const Ngtcp2Engine = struct {
             // RFC 9000 §9：迁移后登记跟随新路径，否则旧地址上的无法关联报文不再得到应答
             if (ctx.reset_token_registered) {
                 _ = self.reset_registry.remove(AddrKey{ .addr = ctx.remote_addr });
-                self.reset_registry.put(AddrKey{ .addr = addr }, ctx.reset_token) catch {};
+                // token 只能随握手时的 TP 宣告，登记失败后迁移路径上没有重登记时机：
+                // 本连接对新旧地址都无法应答无法关联报文。标志必须清成"未登记"并计数，
+                // 不能让后续迁移对着一个不存在的登记反复 remove（closeConnection 也会白扫）。
+                self.reset_registry.put(AddrKey{ .addr = addr }, ctx.reset_token) catch {
+                    ctx.reset_token_registered = false;
+                    self.counters.noteDrop(&self.counters.stateless_reset_rebind_failed, "QUIC_SRES_REBIND_FAIL");
+                };
             }
             ctx.remote_addr = addr;
         }

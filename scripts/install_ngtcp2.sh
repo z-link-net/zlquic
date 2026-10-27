@@ -21,12 +21,26 @@ if pkg-config --atleast-version=1.25.0 libngtcp2 2>/dev/null; then
     exit 0
 fi
 
+# 把 tag 钉到具体 commit：tag 是可移动的引用，上游移 tag 或仓库被投毒时，
+# 按 tag 拉取会让构建内容悄悄变化。升级流程 = 显式改下面的钉值。
+NGTCP2_PIN_COMMIT="${NGTCP2_PIN_COMMIT:-f9e9ff01ad2c8116bc09de4f644b0028a61486a6}"
+
 if [[ ! -d "$SRC_DIR/.git" ]]; then
     rm -rf "$SRC_DIR"
     git clone --depth 1 --branch "$NGTCP2_VERSION" https://github.com/ngtcp2/ngtcp2.git "$SRC_DIR"
 fi
 
 cd "$SRC_DIR"
+
+# 解析 tag 指向的 commit（兼容轻量/附注 tag）；depth-1 克隆本地没有该 tag 对象时回退 HEAD
+TAG_COMMIT="$(git rev-list -n 1 "refs/tags/$NGTCP2_VERSION" 2>/dev/null || true)"
+[[ -z "$TAG_COMMIT" ]] && TAG_COMMIT="$(git rev-parse HEAD)"
+if [[ "$TAG_COMMIT" != "$NGTCP2_PIN_COMMIT" ]]; then
+    echo "ngtcp2 源码校验失败：$NGTCP2_VERSION 解析到 $TAG_COMMIT，与钉定的 $NGTCP2_PIN_COMMIT 不符" >&2
+    echo "（tag 被移动或目录残留旧版本；确要升级请显式更新 NGTCP2_PIN_COMMIT）" >&2
+    exit 1
+fi
+
 ./autogen.sh
 ./configure --prefix="$PREFIX" --enable-lib-only
 make -j"$(nproc)"

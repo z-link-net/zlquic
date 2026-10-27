@@ -84,6 +84,9 @@ pub const DEFAULT_ALT_SVC: []const u8 = "h3=\":8443\"; ma=86400";
 pub const SETTINGS_MAX_HEADER_LIST_SIZE: u64 = 65536;
 /// 单个 HTTP/3 帧 payload 的硬上限（防御畸形 varint 长度；远大于 64KB 头部总限）
 pub const MAX_FRAME_PAYLOAD: u64 = 1 << 20;
+/// 整请求体的显式上限：跨帧累计在此收口，不再只依赖流控兜底。超限立即判畸形
+/// 回 400（属"已经太多"而非"还没收完"，绝不能再等后续帧攒得更多）。
+pub const MAX_REQUEST_BODY: usize = 1 << 20;
 
 /// 单个请求头块（含 trailers）的条目数硬上限。64KB 体积上限本身允许出现上万条
 /// 2 字节头部，逐条 append 会让单个请求的解析成本与内存放大失控；真实客户端
@@ -661,6 +664,7 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
     // 请求体：单帧保持零拷贝（指向流重组缓冲），多帧才落到一块拼接缓冲
     var body_first: []const u8 = &.{};
     var body_acc: ?std.ArrayListUnmanaged(u8) = null;
+    var body_seen: usize = 0;
     defer if (body_acc) |*acc| acc.deinit(allocator);
 
     while (offset < data.len) {
@@ -702,6 +706,10 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                 // HEADERS 之前出现 DATA 属于违例
                 if (!headers_seen) return error.BodyBeforeHeaders;
                 if (frame.payload.len == 0) continue;
+                // 请求体显式上限：跨帧累计在此收口（单帧不可能独自越界 ——
+                // decodeFrame 的 MAX_FRAME_PAYLOAD 与本上限等值，越界先到不了这里）
+                body_seen +|= frame.payload.len;
+                if (body_seen > MAX_REQUEST_BODY) return error.RequestBodyTooLarge;
                 if (body_first.len == 0 and body_acc == null) {
                     body_first = frame.payload;
                 } else {
@@ -838,6 +846,51 @@ test "parseRequest 拒绝帧序违例、content-length 矛盾与超量头部" {
     try qpack.encodeHeaders(bhdr.items, &bblk, allocator);
     try encodeFrame(FrameType.HEADERS, bblk.items, &bad, allocator);
     try std.testing.expectError(error.InvalidContentLength, parseRequest(bad.items, allocator));
+}
+
+test "parseRequest 请求体超过显式上限立即判畸形" {
+    const allocator = std.testing.allocator;
+
+    var hdr: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer hdr.deinit(allocator);
+    try hdr.append(allocator, .{ .name = ":method", .value = "POST" });
+    try hdr.append(allocator, .{ .name = ":path", .value = "/echo" });
+    try hdr.append(allocator, .{ .name = ":scheme", .value = "https" });
+    var blk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer blk.deinit(allocator);
+    try qpack.encodeHeaders(hdr.items, &blk, allocator);
+
+    // 单帧超过请求体上限的场景不可构造：MAX_REQUEST_BODY == MAX_FRAME_PAYLOAD，
+    // 更大的 payload_len 在 decodeFrame 就被 FrameTooLarge 拦住。本用例覆盖的是跨帧累计。
+    const half = MAX_REQUEST_BODY / 2 + 1;
+    const big = try allocator.alloc(u8, half);
+    defer allocator.free(big);
+    @memset(big, 'A');
+
+    // 多帧各自不超限、累计越界
+    var two: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer two.deinit(allocator);
+    try encodeFrame(FrameType.HEADERS, blk.items, &two, allocator);
+    try encodeFrame(FrameType.DATA, big, &two, allocator);
+    try encodeFrame(FrameType.DATA, big, &two, allocator);
+    if (parseRequest(two.items, allocator)) |r| {
+        var req_leak = r;
+        defer req_leak.deinit(allocator);
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.RequestBodyTooLarge, err);
+
+    // 恰好压线不触发误杀
+    var exact: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer exact.deinit(allocator);
+    try encodeFrame(FrameType.HEADERS, blk.items, &exact, allocator);
+    try encodeFrame(FrameType.DATA, big, &exact, allocator);
+    const pad = try allocator.alloc(u8, MAX_REQUEST_BODY / 2 - 1);
+    defer allocator.free(pad);
+    @memset(pad, 'B');
+    try encodeFrame(FrameType.DATA, pad, &exact, allocator);
+    var req = try parseRequest(exact.items, allocator);
+    defer req.deinit(allocator);
+    try std.testing.expectEqual(MAX_REQUEST_BODY, req.body.len);
 }
 
 test "parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
