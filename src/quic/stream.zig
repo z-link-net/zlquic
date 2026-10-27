@@ -28,9 +28,9 @@ pub const StreamType = enum {
 pub const StreamState = enum {
     open,
     half_closed_remote, // 对端已发 FIN
-    half_closed_local,  // 本端已发 FIN
-    closed,             // 双方均已关闭
-    reset,              // 已重置
+    half_closed_local, // 本端已发 FIN
+    closed, // 双方均已关闭
+    reset, // 已重置
 };
 
 /// 乱序接收分段块缓存
@@ -67,12 +67,10 @@ pub const Stream = struct {
     tx_sent_offset: usize = 0,
 
     // RFC 9000 §4.1 流级流量控制参数
-    max_rx_data: u64 = 256 * 1024,              // 对端可向本流发送的最大累计偏移
-    rx_window_size: u64 = 256 * 1024,           // 接收滑动窗口大小
-    rx_bytes_consumed: u64 = 0,                 // 应用层累计已 read 消费的字节数
-    last_advertised_rx_offset: u64 = 256 * 1024,// 最近一次向对端通告的 MAX_STREAM_DATA
-    max_tx_data: u64 = 256 * 1024,              // 对端允许本端发送的最大累计偏移
-    tx_bytes_written: u64 = 0,                  // 应用层累计已 write 写入的总偏移
+    max_rx_data: u64 = 256 * 1024, // 对端可向本流发送的最大累计偏移
+    rx_window_size: u64 = 256 * 1024, // 接收滑动窗口大小
+    rx_bytes_consumed: u64 = 0, // 应用层累计已 read 消费的字节数
+    last_advertised_rx_offset: u64 = 256 * 1024, // 最近一次向对端通告的 MAX_STREAM_DATA
 
     // FIN 状态
     fin_received: bool = false,
@@ -81,6 +79,13 @@ pub const Stream = struct {
     /// HTTP/3 引擎侧哨兵：本流是否已生成并写出响应，防止重复响应。
     /// 取代此前 `user_data = @ptrFromInt(1)` 的类型不安全 hack。
     response_sent: bool = false,
+
+    /// HTTP/3 单向流类型首字节（RFC 9114 §7.2.7）：0xFF = 尚未看到 offset 0。
+    /// 引擎据此裁决载荷去向：除对端控制流（0x00，需读到 SETTINGS）以外，
+    /// push/QPACK 编码器/解码器/未知类型的载荷都不属于应用层，不进重组缓冲。
+    h3_uni_type: u8 = 0xFF,
+    /// 本流后续接收数据直接丢弃（控制流 SETTINGS 已解析 / 非应用层单向流）
+    h3_drop_rx: bool = false,
 
     // 活跃队列去重标志位（O(1) 判定，消除集合分配与线性扫描）
     is_tx_pending: bool = false,
@@ -141,52 +146,37 @@ pub const Stream = struct {
         }
     }
 
-    /// 尝试将暂存的乱序分段拼接入连续缓冲区
-    /// 使用二分查找插入新分段保持有序，避免每次全量排序
-    /// 单次扫描 O(N) 消费连续分段，插入为 O(log N) 查找 + O(N) 前移
+    /// 尝试把暂存的乱序分段拼接入连续缓冲区。
+    ///
+    /// 不变式：buffered_chunks 始终按 offset 升序（ingest 时二分定位插入）。因此
+    /// "起点已落进连续区"的分段必为一个前缀 —— 只扫这个前缀，最后一次性压缩收尾。
+    /// 旧实现每次调用都对整表跑一遍插入排序（而表其实无序，因为 ingest 用 append），
+    /// 长流上每次有序到达都要重排整表 → O(n^2)。
     fn drainContiguousBufferedChunks(self: *Stream) !void {
-        if (self.buffered_chunks.items.len == 0) return;
+        const items = self.buffered_chunks.items;
+        if (items.len == 0) return;
 
-        // 按 offset 升序排序（仅在需要时；插入排序已维护基本有序）
-        // 使用稳定的插入排序：对于基本有序的数据为 O(N)
-        var i: usize = 1;
-        while (i < self.buffered_chunks.items.len) : (i += 1) {
-            const key = self.buffered_chunks.items[i];
-            var j: usize = i;
-            while (j > 0 and self.buffered_chunks.items[j - 1].offset > key.offset) {
-                self.buffered_chunks.items[j] = self.buffered_chunks.items[j - 1];
-                j -= 1;
+        var prefix: usize = 0;
+        while (prefix < items.len and items[prefix].offset <= self.rx_contiguous_offset) : (prefix += 1) {
+            const chunk = items[prefix];
+            if (chunk.offset + chunk.data.len > self.rx_contiguous_offset) {
+                const delta: usize = @intCast(self.rx_contiguous_offset - chunk.offset);
+                // 只写不删：appendRxSlice 失败（OOM）时分段原样留在表里，下次 drain
+                // 重新裁决。该循环幂等 —— 已接入的部分不会再被追加一次。
+                try self.appendRxSlice(chunk.data[delta..]);
+                self.rx_contiguous_offset += chunk.data.len - delta;
             }
-            self.buffered_chunks.items[j] = key;
+            if (chunk.fin) self.markFinReceived();
         }
+        if (prefix == 0) return;
 
-        // 单次扫描：消费所有 <= rx_contiguous_offset 的分段，前移保留其余分段
-        var write_idx: usize = 0;
-        for (self.buffered_chunks.items, 0..) |*chunk, idx| {
-            if (chunk.offset <= self.rx_contiguous_offset) {
-                // 可消费
-                if (chunk.offset + chunk.data.len > self.rx_contiguous_offset) {
-                    const delta: usize = @intCast(self.rx_contiguous_offset - chunk.offset);
-                    const slice = chunk.data[delta..];
-                    try self.appendRxSlice(slice);
-                    self.rx_contiguous_offset += slice.len;
-                    if (chunk.fin) {
-                        self.markFinReceived();
-                    }
-                } else if (chunk.fin) {
-                    self.markFinReceived();
-                }
-                self.buffered_bytes -= chunk.data.len;
-                self.allocator.free(chunk.data);
-            } else {
-                // 保留：前移到 write_idx 位置
-                if (write_idx != idx) {
-                    self.buffered_chunks.items[write_idx] = chunk.*;
-                }
-                write_idx += 1;
-            }
+        for (items[0..prefix]) |chunk| {
+            self.buffered_bytes -= chunk.data.len;
+            self.allocator.free(chunk.data);
         }
-        self.buffered_chunks.items.len = write_idx;
+        const remaining = items.len - prefix;
+        if (remaining > 0) std.mem.copyForwards(ReassemblyChunk, items[0..remaining], items[prefix..]);
+        self.buffered_chunks.items.len = remaining;
     }
 
     /// 默认顺序接入（兼容历史调用）
@@ -219,8 +209,26 @@ pub const Stream = struct {
             // P1-5: 去重检查 — 裁剪与现有分段的重叠部分，避免部分重叠导致重复数据
             var trim_offset: u64 = offset;
             var trim_data = data;
+            // 表按 offset 升序，且入表前都已裁剪成互不重叠 → 各段 end 同样升序。
+            // 于是可以二分定位到第一个 end > trim_offset 的段，再向后只走"可能与本段
+            // 相交"的少数几段。旧实现每次入表都从头扫完整张表：n 个乱序分段累计 O(n^2)，
+            // 而对端可以通过刻意乱序投递来定价这个开销。
+            const stored = self.buffered_chunks.items;
+            var blo: usize = 0;
+            var bhi: usize = stored.len;
+            while (blo < bhi) {
+                const mid = blo + (bhi - blo) / 2;
+                if (stored[mid].offset + stored[mid].data.len <= trim_offset) {
+                    blo = mid + 1;
+                } else {
+                    bhi = mid;
+                }
+            }
+            const span_end = offset + data.len; // 裁剪只会让它变小，用它做扫描上界
             var is_dup = false;
-            for (self.buffered_chunks.items) |existing| {
+            var idx = blo;
+            while (idx < stored.len and stored[idx].offset < span_end) : (idx += 1) {
+                const existing = stored[idx];
                 const ex_end = existing.offset + existing.data.len;
                 const new_end = trim_offset + trim_data.len;
                 if (trim_offset >= existing.offset and new_end <= ex_end) {
@@ -248,7 +256,19 @@ pub const Stream = struct {
             }
             const dup = try self.allocator.dupe(u8, trim_data);
             errdefer self.allocator.free(dup);
-            try self.buffered_chunks.append(self.allocator, .{
+            // 二分定位后插入，维护"按 offset 升序"不变式：drain 因此只需扫前缀，
+            // 不必每次重排整表。insert 的尾部前移是一次 memmove，比逐元素插入排序便宜。
+            var lo: usize = 0;
+            var hi: usize = self.buffered_chunks.items.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (self.buffered_chunks.items[mid].offset < trim_offset) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            try self.buffered_chunks.insert(self.allocator, lo, .{
                 .offset = trim_offset,
                 .data = dup,
                 .fin = fin,
@@ -269,6 +289,17 @@ pub const Stream = struct {
                 self.markFinReceived();
             }
         }
+    }
+
+    /// 丢弃已缓存的接收字节（保留流控计数与连续偏移，只释放存储）。
+    /// 用于 HTTP/3 控制流 SETTINGS 解析完成后回收，以及后序数据早于类型字节到达的场景。
+    pub fn discardRx(self: *Stream) void {
+        for (self.buffered_chunks.items) |chunk| self.allocator.free(chunk.data);
+        self.buffered_chunks.clearRetainingCapacity();
+        self.buffered_bytes = 0;
+        self.rx_buf.clearRetainingCapacity();
+        self.inline_rx_len = 0;
+        self.rx_read_offset = 0;
     }
 
     /// 获取当前已接收且重组完毕的连续数据切片
@@ -333,37 +364,29 @@ pub const Stream = struct {
         return null;
     }
 
-    /// 对端通过 MAX_STREAM_DATA 更新了本端的发送配额
-    pub fn updateMaxTxData(self: *Stream, new_max: u64) void {
-        if (new_max > self.max_tx_data) {
-            self.max_tx_data = new_max;
-        }
-    }
-
-    /// 应用层写入流数据（受对端 max_tx_data 流控约束）
+    /// 应用层写入流数据：整段暂存到本流发送缓冲，由引擎逐轮喂给 ngtcp2。
+    ///
+    /// 这里刻意不做流控门控：对端真实额度由 ngtcp2 依据 MAX_DATA/MAX_STREAM_DATA 在
+    /// writev_stream 内部裁决，每轮用 pdatalen 告知实际吞掉多少，剩余字节留在 tx_buf
+    /// 里下一轮继续发（见 engine.writePacket）。此前本层拿一个从未被更新过的 256KB
+    /// 常量当配额，再叠加调用方丢弃返回值，等于把 >256KB 的响应静默截断后照常提交
+    /// FIN —— 那是数据损坏，不是流控。
     pub fn write(self: *Stream, data: []const u8) !usize {
         if (self.state == .half_closed_local or self.state == .closed or self.state == .reset) {
             return error.StreamClosed;
         }
 
-        const allowed = if (self.max_tx_data > self.tx_bytes_written) self.max_tx_data - self.tx_bytes_written else 0;
-        if (allowed == 0) {
-            return error.StreamBlocked;
-        }
-
-        const to_write = @min(data.len, allowed);
-        if (self.tx_buf.items.len == 0 and (self.inline_tx_len + to_write) <= self.inline_tx.len) {
-            @memcpy(self.inline_tx[self.inline_tx_len .. self.inline_tx_len + to_write], data[0..to_write]);
-            self.inline_tx_len += @intCast(to_write);
+        if (self.tx_buf.items.len == 0 and (self.inline_tx_len + data.len) <= self.inline_tx.len) {
+            @memcpy(self.inline_tx[self.inline_tx_len .. self.inline_tx_len + data.len], data);
+            self.inline_tx_len += @intCast(data.len);
         } else {
             if (self.inline_tx_len > 0) {
                 try self.tx_buf.appendSlice(self.allocator, self.inline_tx[0..self.inline_tx_len]);
                 self.inline_tx_len = 0;
             }
-            try self.tx_buf.appendSlice(self.allocator, data[0..to_write]);
+            try self.tx_buf.appendSlice(self.allocator, data);
         }
-        self.tx_bytes_written += to_write;
-        return to_write;
+        return data.len;
     }
 
     /// 获取待发出的流数据切片
@@ -493,6 +516,38 @@ test "Stream out of order reassembly buffer" {
     try std.testing.expectEqualStrings("hello world!", buf[0..n]);
 }
 
+test "乱序分段按 offset 升序入表，空洞一次补齐" {
+    const allocator = std.testing.allocator;
+    const stream = try Stream.init(allocator, 4);
+    defer stream.deinit();
+
+    // 乱序投递三段（留 0..4 的空洞），表必须始终升序 —— drain 的前缀扫描依赖这条不变式
+    try stream.ingestRxDataAtOffset(8, "cccc", false);
+    try stream.ingestRxDataAtOffset(12, "dddd", false);
+    try stream.ingestRxDataAtOffset(4, "bbbb", false);
+
+    const items = stream.buffered_chunks.items;
+    try std.testing.expectEqual(@as(usize, 3), items.len);
+    try std.testing.expectEqual(@as(u64, 4), items[0].offset);
+    try std.testing.expectEqual(@as(u64, 8), items[1].offset);
+    try std.testing.expectEqual(@as(u64, 12), items[2].offset);
+    try std.testing.expectEqual(@as(usize, 12), stream.buffered_bytes);
+
+    // 完全重复的分段被裁剪掉，不得再次入表（否则同一区间出现两个分段）
+    try stream.ingestRxDataAtOffset(4, "bbbb", false);
+    try std.testing.expectEqual(@as(usize, 3), stream.buffered_chunks.items.len);
+
+    // 补上洞口：一次 drain 按升序连续消费全部三段
+    try stream.ingestRxDataAtOffset(0, "aaaa", false);
+    try std.testing.expectEqual(@as(u64, 16), stream.rx_contiguous_offset);
+    try std.testing.expectEqual(@as(usize, 0), stream.buffered_chunks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stream.buffered_bytes);
+
+    var buf: [32]u8 = undefined;
+    const n = stream.read(&buf);
+    try std.testing.expectEqualStrings("aaaabbbbccccdddd", buf[0..n]);
+}
+
 test "Stream flow control MAX_STREAM_DATA triggering" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 0);
@@ -523,22 +578,21 @@ test "Stream flow control MAX_STREAM_DATA triggering" {
     try std.testing.expect(stream.shouldSendMaxStreamData() == null);
 }
 
-test "Stream TX flow control and StreamBlocked" {
+test "Stream write 不受伪造配额门控：整段缓冲，未发出的部分留在 tx_buf" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 0);
     defer stream.deinit();
 
-    stream.max_tx_data = 10;
-    const written = try stream.write("1234567890");
-    try std.testing.expectEqual(@as(usize, 10), written);
+    // 300KB 大于旧的 256KB 常量门控：必须全量入缓冲，否则响应被静默截断
+    const big = try allocator.alloc(u8, 300 * 1024);
+    defer allocator.free(big);
+    @memset(big, 0xAB);
+    try std.testing.expectEqual(@as(usize, big.len), try stream.write(big));
+    try std.testing.expectEqual(@as(usize, big.len), stream.getPendingTxData().len);
 
-    // 超出限额，返回 StreamBlocked
-    try std.testing.expectError(error.StreamBlocked, stream.write("extra"));
-
-    // 对端更新窗口到 20
-    stream.updateMaxTxData(20);
-    const written2 = try stream.write("extra");
-    try std.testing.expectEqual(@as(usize, 5), written2);
+    // 单轮只吞掉一部分（模拟拥塞窗口/报文容量限制）时，剩余字节必须仍可续发
+    stream.consumePendingTx(1024);
+    try std.testing.expectEqual(@as(usize, big.len - 1024), stream.getPendingTxData().len);
 }
 
 test "Stream hybrid inline buffer <= 256 bytes and > 256 bytes spillover" {
@@ -587,4 +641,3 @@ test "Stream hybrid inline buffer <= 256 bytes and > 256 bytes spillover" {
     try std.testing.expectEqual(@as(usize, 100), n_read_big);
     try std.testing.expectEqualStrings(big_rx[0..100], rx_out[0..100]);
 }
-

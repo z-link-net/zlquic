@@ -97,4 +97,31 @@ audit_boundary() {
 }
 run_stage "boundary_audit" audit_boundary
 
+# 6. 配置接线审计（QuicConfig 字段必须被真实读取，杜绝哑火配置）
+step "6. 配置接线审计 (check_config_wiring.py)"
+run_stage "config_wiring_audit" python3 scripts/check_config_wiring.py
+
+# 7. 格式一致性（格式化不是可选项：不一致直接红，避免 diff 噪音掩盖真实改动）
+step "7. zig fmt 一致性检查"
+run_stage "fmt_check" zig fmt --check src/
+
+# 8. ReleaseFast 编译（Debug 绿不代表 ReleaseFast 绿：优化期才暴露未初始化变量/吞掉的 UB 路径）
+step "8. ReleaseFast 编译验证"
+run_stage "release_fast" zig build -Doptimize=ReleaseFast
+
+# 9. 构建可移植性审计（禁止把绝对安装路径写死在构建脚本/源码里）
+step "9. 构建可移植性审计（禁止硬编码绝对路径）"
+audit_portability() {
+    # 例外必须显式标注：行尾带 allow-hardcoded-path 的行才放行，避免"临时写死"沉淀成惯例。
+    local hits
+    hits="$(grep -rnE '"(/usr/local/|/root/|/home/)' build.zig build.zig.zon src/ 2>/dev/null | grep -v 'allow-hardcoded-path' || true)"
+    if [[ -n "$hits" ]]; then
+        echo "$hits" >&2
+        echo "Error: 构建脚本/源码存在硬编码绝对路径，请改用 -D 选项 / pkg-config 探测（确需保留请加 allow-hardcoded-path 标注）" >&2
+        return 1
+    fi
+    return 0
+}
+run_stage "portability_audit" audit_portability
+
 FINISHED=true

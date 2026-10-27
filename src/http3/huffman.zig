@@ -229,6 +229,98 @@ pub fn decodeHuffman(src: []const u8, out: *std.ArrayListUnmanaged(u8), allocato
     }
 }
 
+/// 计算 RFC 7541 Huffman 编码后的字节长度，不做任何内存写入。
+/// 供发送侧做"原文 vs Huffman"择优：只查表累加位数，成本 O(n) 且无分支依赖。
+pub fn encodedLength(src: []const u8) usize {
+    var bits: usize = 0;
+    for (src) |ch| bits += HUFF_SYM_TABLE[ch].nbits;
+    return (bits + 7) / 8;
+}
+
+/// RFC 7541 §5.2 Huffman 编码：左对齐拼接各符号码字，尾部用全 1（EOS 前缀）填充到字节边界。
+/// 码表里 `code` 是左对齐在 u32 高位存放的，因此要先右移 (32 - nbits) 取真实码值。
+pub fn encodeHuffman(src: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    var acc: u64 = 0;
+    var acc_bits: u6 = 0;
+    for (src) |ch| {
+        const entry = HUFF_SYM_TABLE[ch];
+        const nbits: u5 = @intCast(entry.nbits);
+        // 码表里 code 左对齐在 u32 高位，右移 (32 - nbits) 取真实码值。
+        // 中间量用 u6（u5 装不下被减数 32），结果收窄回 u5（u32 的移位量类型上限）。
+        const shift: u5 = @intCast(32 - @as(u6, @intCast(entry.nbits)));
+        const code: u32 = entry.code >> shift;
+        // acc_bits < 8 且 nbits <= 30，移位后最多 37 位，u64 累加器不会溢出。
+        acc = (acc << nbits) | code;
+        acc_bits += @as(u6, @intCast(entry.nbits));
+        while (acc_bits >= 8) {
+            acc_bits -= 8;
+            try out.append(allocator, @truncate(acc >> acc_bits));
+        }
+        acc &= (@as(u64, 1) << acc_bits) - 1;
+    }
+    if (acc_bits > 0) {
+        const pad: u6 = 8 - acc_bits;
+        const tail: u8 = @truncate((acc << pad) | ((@as(u64, 1) << pad) - 1));
+        try out.append(allocator, tail);
+    }
+}
+
+pub fn encodeHuffmanAlloc(src: []const u8, allocator: std.mem.Allocator) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    errdefer out.deinit(allocator);
+    try encodeHuffman(src, &out, allocator);
+    return out.toOwnedSlice(allocator);
+}
+
+test "Huffman encode: 已知向量（RFC 7541 C.4 + aioquic 实发字节）" {
+    const allocator = std.testing.allocator;
+
+    // RFC 7541 C.4: "www.example.com"(15B) -> 12 字节，尾部 f4 ff 里含全 1 填充
+    const www = try encodeHuffmanAlloc("www.example.com", allocator);
+    defer allocator.free(www);
+    const www_expect = [_]u8{ 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff };
+    try std.testing.expectEqualStrings(&www_expect, www);
+
+    // 同一字符串的第三方实现（aioquic）实际发出的字节，见下方 decode 用例：
+    // "/api/status" -> 60 75 99 84 24 69 b5 1f，编码侧必须逐字节复现，否则说明码表与业界不一致。
+    const path = try encodeHuffmanAlloc("/api/status", allocator);
+    defer allocator.free(path);
+    const path_expect = [_]u8{ 0x60, 0x75, 0x99, 0x84, 0x24, 0x69, 0xb5, 0x1f };
+    try std.testing.expectEqualStrings(&path_expect, path);
+}
+
+test "Huffman encode/decode 往返一致（含填充边界与空串）" {
+    const allocator = std.testing.allocator;
+    const samples = [_][]const u8{
+        "",
+        "/",
+        "/api/status",
+        "200",
+        "text/html; charset=utf-8",
+        "Thu, 03 Aug 2016 10:00:00 GMT... (multi-byte UTF-8 test)",
+        "\x00\x0a control bytes force padding",
+    };
+    for (samples) |s| {
+        const enc = try encodeHuffmanAlloc(s, allocator);
+        defer allocator.free(enc);
+        const dec = try decodeHuffmanAlloc(enc, allocator);
+        defer allocator.free(dec);
+        try std.testing.expectEqualStrings(s, dec);
+        try std.testing.expectEqual(enc.len, encodedLength(s));
+    }
+}
+
+test "Huffman encodedLength：压缩与膨胀的实际边界（择优依据）" {
+    // 常见头部字面量确实变短：路径/UA/自定义头都是这个量级
+    try std.testing.expectEqual(@as(usize, 8), encodedLength("/api/status")); // 11 -> 8
+    try std.testing.expectEqual(@as(usize, 11), encodedLength("x-custom-header")); // 15 -> 11
+    try std.testing.expectEqual(@as(usize, 13), encodedLength("custom-value-12345")); // 18 -> 13
+    // 数字里只有 '0'/'1'/'2' 是 5 位码，'3'~'9' 是 6 位：纯长数字串收益很薄（12 -> 9）
+    try std.testing.expectEqual(@as(usize, 9), encodedLength("123456789012"));
+    // '\n' 要 30 位、0x00 要 13 位：含控制字符/多字节 UTF-8 时 Huffman 膨胀，择优必须回退原文
+    try std.testing.expectEqual(@as(usize, 6), encodedLength("a\nb"));
+}
+
 pub fn decodeHuffmanAlloc(src: []const u8, allocator: std.mem.Allocator) ![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
     errdefer out.deinit(allocator);

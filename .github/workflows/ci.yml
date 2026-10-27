@@ -1,0 +1,108 @@
+name: ci
+
+# 门禁目标（fail-closed，契约与 scripts/ci_gate.sh 一致，不在 workflow 里另起一套）：
+#   1. 全量确定性测试：协议向量（RFC 9001 §A.1）、H3/QPACK 恶意字节 fuzz-lite、
+#      TX/RX 批量收发契约
+#   2. 加密与依赖边界审计（零 OpenSSL、零反向 @import("zlcore")）
+#   3. 配置接线审计：QuicConfig 字段必须被真实读取，杜绝哑火配置
+#   4. zig fmt 一致性 + ReleaseFast 编译（Debug 绿不代表优化模式绿）
+#   5. 下游契约 job：zlquic 的 pub API 由 zlcore 消费；"零调用者所以不被语义分析"
+#      的错误（本仓库实测踩过）只有下游构建才会暴露
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: "0.16.0"
+
+jobs:
+  gate:
+    name: tests + audits + ReleaseFast
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout zlquic
+        uses: actions/checkout@v4
+        with:
+          path: zlquic
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool pkg-config build-essential python3
+
+      - name: Install ngtcp2 (pinned core library)
+        working-directory: zlquic
+        run: ./scripts/install_ngtcp2.sh
+
+      - name: Fail-closed CI gate
+        working-directory: zlquic
+        run: ./scripts/ci_gate.sh
+
+  # 下游契约：zlcore 以路径依赖消费 zlquic 的 pub API。
+  # 私有仓库需 WORKSPACE_PAT；仓库转公开后回退到内置 token。
+  downstream-contract:
+    name: zlcore consumes zlquic
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout zlquic
+        uses: actions/checkout@v4
+        with:
+          path: zlquic
+
+      - name: Checkout zlcore (dependent)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/zlcore
+          path: zlcore
+          token: ${{ secrets.WORKSPACE_PAT || github.token }}
+
+      - name: Checkout zlstack-abi (zlcore path dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/zlstack-abi
+          path: zlstack-abi
+          token: ${{ secrets.WORKSPACE_PAT || github.token }}
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool pkg-config build-essential
+
+      - name: Install ngtcp2 (pinned core library)
+        working-directory: zlquic
+        run: ./scripts/install_ngtcp2.sh
+
+      - name: Build zlcore against this zlquic revision
+        working-directory: zlcore
+        run: zig build
+
+      - name: Run zlcore tests
+        working-directory: zlcore
+        run: zig build test --summary all

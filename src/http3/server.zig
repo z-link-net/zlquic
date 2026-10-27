@@ -69,6 +69,8 @@ pub const StreamType = struct {
 /// RFC 9114 §7.2.4.1: HTTP/3 设置标识符
 pub const SettingId = struct {
     pub const QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
+    /// RFC 9204 §4.2.2：对端可接收的压缩字段块上限
+    pub const MAX_FIELD_SECTION_SIZE: u64 = 0x05;
     pub const MAX_HEADER_LIST_SIZE: u64 = 0x06;
     pub const QPACK_BLOCKED_STREAMS: u64 = 0x07;
 };
@@ -80,8 +82,21 @@ pub const Setting = struct {
 
 pub const DEFAULT_ALT_SVC: []const u8 = "h3=\":8443\"; ma=86400";
 pub const SETTINGS_MAX_HEADER_LIST_SIZE: u64 = 65536;
-pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 4096;
-pub const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 100;
+/// 单个 HTTP/3 帧 payload 的硬上限（防御畸形 varint 长度；远大于 64KB 头部总限）
+pub const MAX_FRAME_PAYLOAD: u64 = 1 << 20;
+
+/// 单个请求头块（含 trailers）的条目数硬上限。64KB 体积上限本身允许出现上万条
+/// 2 字节头部，逐条 append 会让单个请求的解析成本与内存放大失控；真实客户端
+/// （含 gRPC / mTLS 场景）远低于此值。
+pub const MAX_HEADER_COUNT: usize = 256;
+/// QPACK 动态表能力宣告。
+///
+/// 必须与解码实现一致：`parseRequest` 走静态表路径（`decodeHeaders` 不接
+/// DynTable），一旦宣告非 0，对端就会合法地使用动态表插入，而本端解不出来
+/// （fail-closed 报 InvalidQpackInstruction）——即"宣告能力 > 实现能力"的互操作硬伤。
+/// 动态表完整实现（Section Prefix Base 计算 + decoder stream 反馈）落地后再调回 4096。
+pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0;
+pub const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0;
 
 pub const Request = struct {
     method: []const u8 = "GET",
@@ -89,6 +104,9 @@ pub const Request = struct {
     scheme: []const u8 = "https",
     authority: []const u8 = "",
     headers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
+    /// 尾部头部帧（DATA 之后的第二个 HEADERS）。解码出的字符串与 headers 共用
+    /// allocated_strings 所有权，因此 deinit 无需额外释放路径。
+    trailers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
     allocated_strings: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
     body: []const u8 = &.{},
 
@@ -98,6 +116,7 @@ pub const Request = struct {
         }
         self.allocated_strings.deinit(allocator);
         self.headers.deinit(allocator);
+        self.trailers.deinit(allocator);
     }
 };
 
@@ -110,7 +129,8 @@ pub const Response = struct {
 /// 预编码标准 HTTP/3 响应模板（仿照 HTTP/1.1 / HTTP/2 静态模板机制）
 /// 绕过运行时动态 QPACK 线性扫描（99 条静态表遍历）、varint 编码与堆分配
 pub const ResponseTemplate = struct {
-    const ALT_SVC_STR = "h3=\":8443\"; ma=86400; persist=1";
+    /// 默认端口（8443）下的 alt-svc 值；其他端口见 PortTemplates。
+    pub const ALT_SVC_STR = "h3=\":8443\"; ma=86400; persist=1";
     const HEADERS_200_PREFIX = [_]u8{ 0x01, 0x26, 0x00, 0x00, 0xd9, 0xf5, 0x5f, 0x44, 0x1f };
     const HEADERS_404_PREFIX = [_]u8{ 0x01, 0x26, 0x00, 0x00, 0xdb, 0xf5, 0x5f, 0x44, 0x1f };
 
@@ -131,12 +151,155 @@ pub const ResponseTemplate = struct {
     pub const NOT_FOUND_404_FINAL: []const u8 = (HEADERS_404_PREFIX ++ ALT_SVC_STR.* ++ [_]u8{ 0x00, 0x09 } ++ "Not Found".*)[0..];
 };
 
+/// 判断响应头是否命中默认头部模板（默认端口 8443 语义，向后兼容入口）。
 pub fn isDefaultHeaders(headers: []const Header) bool {
-    if (headers.len == 0) return true;
+    return isDefaultHeadersForPort(headers, ResponseTemplate.ALT_SVC_STR);
+}
+
+/// 端口感知版本：alt-svc 必须 **名字与值全等** 才算命中模板。
+///
+/// 旧实现只比 name 不比 value，导致调用方按真实端口算好的 alt-svc 被模板里
+/// 硬编码的 `:8443` 覆盖（对外通告错误端口）；同时 `headers.len == 0` 也判命中，
+/// 会给"无响应头"的业务响应强加 content-type: text/plain。两者一并修正。
+pub fn isDefaultHeadersForPort(headers: []const Header, alt_svc: []const u8) bool {
     if (headers.len != 2) return false;
     return std.mem.eql(u8, headers[0].name, "content-type") and
         std.mem.eql(u8, headers[0].value, "text/plain") and
-        std.mem.eql(u8, headers[1].name, "alt-svc");
+        std.mem.eql(u8, headers[1].name, "alt-svc") and
+        std.mem.eql(u8, headers[1].value, alt_svc);
+}
+
+/// 端口感知的预编码响应模板集。
+///
+/// 预编码模板是零分配快路径的基础，但 alt-svc 含端口这类运行时值，
+/// 编译期常量只能覆盖单一端口。本结构在 init 时用通用编码路径（FixedBufferAllocator，
+/// 零堆分配）为实际端口预生成 5 条报文，兼得正确性与快路径。
+pub const PortTemplates = struct {
+    pub const MAX_BYTES: usize = 128;
+    pub const ALT_SVC_MAX: usize = 40;
+
+    /// 引擎内置的三个默认响应体（与 processConnectionHttp3Streams 的分派一致）
+    pub const ROOT_BODY = "Hello Final";
+    pub const STATUS_BODY = "UP-AND-OK";
+    pub const NOT_FOUND_BODY = "Not Found";
+
+    const Kind = enum(usize) {
+        headers_200 = 0,
+        headers_404 = 1,
+        root_200 = 2,
+        status_200 = 3,
+        notfound_404 = 4,
+    };
+    const KIND_COUNT: usize = 5;
+
+    port: u16 = 0,
+    alt_svc: [ALT_SVC_MAX]u8 = undefined,
+    alt_svc_len: usize = 0,
+    items: [KIND_COUNT][MAX_BYTES]u8 = [_][MAX_BYTES]u8{[_]u8{0} ** MAX_BYTES} ** KIND_COUNT,
+    lens: [KIND_COUNT]usize = [_]usize{0} ** KIND_COUNT,
+
+    /// 按实际监听端口预生成模板。生成失败（超长）时该条目 lens=0，
+    /// `get` 自然回退到通用编码路径 —— 宁可慢，不可发错内容。
+    pub fn init(port: u16) PortTemplates {
+        var self: PortTemplates = .{ .port = port };
+        var tmp: [ALT_SVC_MAX]u8 = undefined;
+        const alt_svc = std.fmt.bufPrint(&tmp, "h3=\":{d}\"; ma=86400; persist=1", .{port}) catch return self;
+        self.alt_svc_len = alt_svc.len;
+        @memcpy(self.alt_svc[0..alt_svc.len], alt_svc);
+
+        self.render(.headers_200, 200, "");
+        self.render(.headers_404, 404, "");
+        self.render(.root_200, 200, ROOT_BODY);
+        self.render(.status_200, 200, STATUS_BODY);
+        self.render(.notfound_404, 404, NOT_FOUND_BODY);
+        return self;
+    }
+
+    /// 本端口应通告的 alt-svc 值（调用方据此构造响应头，与模板保持单一真值）
+    pub fn altSvc(self: *const PortTemplates) []const u8 {
+        return self.alt_svc[0..self.alt_svc_len];
+    }
+
+    fn render(self: *PortTemplates, comptime kind: Kind, status: u16, body: []const u8) void {
+        const hdrs = [_]Header{
+            .{ .name = "content-type", .value = "text/plain" },
+            .{ .name = "alt-svc", .value = self.alt_svc[0..self.alt_svc_len] },
+        };
+        // 缓冲区必须覆盖 encodeResponse 内部 ArrayList 的增长序列（头部列表 + QPACK
+        // 负载 + 输出缓冲各自的翻倍申请），不只是最终报文长度；最终长度仍受 MAX_BYTES 校验。
+        var buf: [1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        var out: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        encodeResponse(.{ .status = status, .headers = &hdrs, .body = body }, &out, fba.allocator()) catch {
+            self.lens[@intFromEnum(kind)] = 0;
+            return;
+        };
+        if (out.items.len == 0 or out.items.len > MAX_BYTES) {
+            self.lens[@intFromEnum(kind)] = 0;
+            return;
+        }
+        @memcpy(self.items[@intFromEnum(kind)][0..out.items.len], out.items);
+        self.lens[@intFromEnum(kind)] = out.items.len;
+    }
+
+    fn bytesOf(self: *const PortTemplates, comptime kind: Kind) ?[]const u8 {
+        const n = self.lens[@intFromEnum(kind)];
+        if (n == 0) return null;
+        return self.items[@intFromEnum(kind)][0..n];
+    }
+
+    /// 完整响应（HEADERS [+ DATA]）模板命中查询
+    pub fn get(self: *const PortTemplates, status: u16, headers: []const Header, body: []const u8) ?[]const u8 {
+        if (!isDefaultHeadersForPort(headers, self.altSvc())) return null;
+        if (status == 200) {
+            if (std.mem.eql(u8, body, ROOT_BODY)) return self.bytesOf(.root_200);
+            if (std.mem.eql(u8, body, STATUS_BODY)) return self.bytesOf(.status_200);
+            if (body.len == 0) return self.bytesOf(.headers_200);
+        } else if (status == 404) {
+            if (std.mem.eql(u8, body, NOT_FOUND_BODY)) return self.bytesOf(.notfound_404);
+            if (body.len == 0) return self.bytesOf(.headers_404);
+        }
+        return null;
+    }
+};
+
+test "PortTemplates 按端口生成 alt-svc 且与通用编码路径字节一致" {
+    const allocator = std.testing.allocator;
+    const tpl = PortTemplates.init(4433);
+
+    // 1. alt-svc 必须反映真实端口，而非硬编码 :8443
+    try std.testing.expectEqualStrings("h3=\":4433\"; ma=86400; persist=1", tpl.altSvc());
+
+    const hdrs = [_]Header{
+        .{ .name = "content-type", .value = "text/plain" },
+        .{ .name = "alt-svc", .value = tpl.altSvc() },
+    };
+    // 2. 模板命中且与动态编码结果完全一致
+    const tmpl = tpl.get(200, &hdrs, PortTemplates.ROOT_BODY) orelse return error.MissingTemplate;
+    var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer wire.deinit(allocator);
+    try qpack.encodeHeaders(&[_]Header{
+        .{ .name = ":status", .value = "200" },
+        hdrs[0],
+        hdrs[1],
+    }, &wire, allocator);
+    var expect: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer expect.deinit(allocator);
+    try encodeFrame(FrameType.HEADERS, wire.items, &expect, allocator);
+    try encodeFrame(FrameType.DATA, PortTemplates.ROOT_BODY, &expect, allocator);
+    try std.testing.expectEqualSlices(u8, expect.items, tmpl);
+
+    // 3. 旧缺陷回归：非 8443 端口的 alt-svc 不得命中默认端口模板
+    try std.testing.expect(getResponseTemplate(200, &hdrs, PortTemplates.ROOT_BODY) == null);
+    // 4. 空头部不再命中默认模板（不得被强加 content-type）
+    try std.testing.expect(!isDefaultHeaders(&.{}));
+    // 5. alt-svc 值不同不得命中（P0-4 根因）
+    const wrong = [_]Header{
+        .{ .name = "content-type", .value = "text/plain" },
+        .{ .name = "alt-svc", .value = "h3=\":1\"; ma=86400; persist=1" },
+    };
+    try std.testing.expect(!isDefaultHeaders(&wrong));
+    try std.testing.expect(tpl.get(200, &wrong, PortTemplates.ROOT_BODY) == null);
 }
 
 pub fn getResponseTemplate(status: u16, headers: []const Header, body: []const u8) ?[]const u8 {
@@ -215,7 +378,10 @@ pub fn decodeFrame(data: []const u8) !DecodedFrame {
     offset += len_res.len;
 
     const payload_len = len_res.val;
-    if (data.len < offset + payload_len) return error.IncompleteFrame;
+    // P0-7: 用减法比较，避免 offset + payload_len 在畸形长度（varint 可达 2^62-1）下溢出；
+    // 同时给出单帧硬上限，拒绝超大声明长度（总头部上限另由 MAX_HEADER_LIST_SIZE 把关）。
+    if (payload_len > MAX_FRAME_PAYLOAD) return error.FrameTooLarge;
+    if (payload_len > data.len - offset) return error.IncompleteFrame;
 
     const payload = data[offset .. offset + payload_len];
     offset += @intCast(payload_len);
@@ -272,6 +438,102 @@ pub fn decodeSettingsFrame(
     }
 }
 
+/// 对端 HTTP/3 控制流 SETTINGS 的已解析视图（RFC 9114 §7.2.4.1 + RFC 9204 §4.2.2）。
+pub const PeerSettings = struct {
+    /// 对端可接收的压缩字段块上限；未宣告时取 RFC 9204 §4.2.2 默认值 2^16-1。
+    max_field_section_size: u64 = 65535,
+    max_header_list_size: u64 = SETTINGS_MAX_HEADER_LIST_SIZE,
+    /// 对端自身愿意维护的动态表容量；本端解码走静态表，故只记录不据此发指令。
+    qpack_max_table_capacity: u64 = 0,
+    qpack_blocked_streams: u64 = 0,
+    /// 已完整解析到 SETTINGS 帧。RFC 9114 §7.2.4.1：控制流首帧必须是 SETTINGS。
+    parsed: bool = false,
+
+    pub fn apply(self: *PeerSettings, s: Setting) void {
+        switch (s.id) {
+            SettingId.MAX_FIELD_SECTION_SIZE => self.max_field_section_size = s.value,
+            SettingId.MAX_HEADER_LIST_SIZE => self.max_header_list_size = s.value,
+            SettingId.QPACK_MAX_TABLE_CAPACITY => self.qpack_max_table_capacity = s.value,
+            SettingId.QPACK_BLOCKED_STREAMS => self.qpack_blocked_streams = s.value,
+            // RFC 9114 §7.2.4.2：未知设置标识符必须忽略
+            else => {},
+        }
+    }
+
+    /// 本端准备发出的响应头部是否落在对端宣告的额度内
+    /// （RFC 9114 §4.2.2 + RFC 9204 §5.2）。两个限额语义不同，都要判：
+    ///   - max_field_section_size：QPACK 字段块大小 = 每条 (32 开销 + 名字 + 值)；
+    ///   - max_header_list_size：未压缩的头部列表字节数 = 名字 + 值之和。
+    /// 超限还硬发，严格对端会判 H3_EXCESSIVE_LOAD 直接断掉整条连接 —— 为一个响应
+    /// 牺牲所有连接。`headers` 只传业务头部：`:status` 伪头部由编码路径自己补，
+    /// 其开销在这里一并计入（名字 7 + 值 3）。
+    pub fn acceptsFieldSection(self: PeerSettings, headers: []const Header) bool {
+        var section: u64 = 42; // :status 的字段块开销（32 + 7 + 3）
+        var list: u64 = 10; // :status 的未压缩开销（7 + 3）
+        for (headers) |h| {
+            const line: u64 = @as(u64, h.name.len) + @as(u64, h.value.len);
+            section +|= 32;
+            section +|= line;
+            list +|= line;
+        }
+        return section <= self.max_field_section_size and list <= self.max_header_list_size;
+    }
+};
+
+pub const ControlParseResult = enum {
+    /// SETTINGS 已完整解析，调用方可停止缓存并释放该流缓冲
+    parsed,
+    /// 数据尚不完整，等后续重组
+    incomplete,
+    /// 帧序列非法（非控制流类型 / HEADERS 出现在控制流 / 设置编码残缺）
+    malformed,
+};
+
+/// 增量解析对端控制流（uni stream type 0x00）字节流并抽取 SETTINGS。
+/// `data` 为已重组的连续字节（含首字节流类型）。解析成功后控制流其余帧
+/// （GOAWAY/MAX_PUSH_ID/PRIORITY_UPDATE）合法但本端不消费，调用方可停止缓存。
+pub fn parsePeerControlStream(data: []const u8, settings: *PeerSettings) ControlParseResult {
+    if (settings.parsed) return .parsed;
+    if (data.len == 0) return .incomplete;
+
+    const ty_res = decodeVarInt(data) catch return .malformed;
+    if (ty_res.val != StreamType.CONTROL) return .malformed;
+
+    var pos: usize = ty_res.len;
+    while (pos < data.len) {
+        const fr = decodeFrame(data[pos..]) catch |err| switch (err) {
+            error.IncompleteFrame, error.UnexpectedEof => return .incomplete,
+            else => return .malformed,
+        };
+        pos += fr.read_len;
+        if (fr.frame_type != FrameType.SETTINGS) {
+            // HEADERS/DATA 出现在控制流上属于协议违例（RFC 9114 §7.2.4.1）
+            if (fr.frame_type == FrameType.HEADERS or fr.frame_type == FrameType.DATA) return .malformed;
+            continue;
+        }
+
+        var off: usize = 0;
+        while (off < fr.payload.len) {
+            // 帧负载已完整（decodeFrame 只在整帧到齐时返回），故其中 varint 残缺
+            // 属于对端编码畸形，不能当成"还没收到"而无限等待。
+            const id_res = decodeVarInt(fr.payload[off..]) catch return .malformed;
+            const after_id = off + id_res.len;
+            if (after_id >= fr.payload.len) return .malformed;
+            const val_res = decodeVarInt(fr.payload[after_id..]) catch return .malformed;
+            settings.apply(.{ .id = id_res.val, .value = val_res.val });
+            off = after_id + val_res.len;
+        }
+        settings.parsed = true;
+        return .parsed;
+    }
+    return .incomplete;
+}
+
+/// RFC 9204 §4.2/§4.3：每个端点都必须各自发起 QPACK 编码器流与解码器流。
+/// 本端宣告 capacity=0，两条流只写类型字节、不发任何指令，但严格对端会校验其存在性。
+pub const QPACK_ENCODER_STREAM_INIT = [_]u8{@intCast(StreamType.QPACK_ENCODER)};
+pub const QPACK_DECODER_STREAM_INIT = [_]u8{@intCast(StreamType.QPACK_DECODER)};
+
 /// 编码控制流初始序列（Stream Type + SETTINGS 帧）
 /// 支持可配置 QPACK 动态表容量
 pub fn encodeControlStreamInit(
@@ -299,6 +561,25 @@ pub fn encodeControlStreamInitWithDyn(
         .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = qpack_blocked_streams },
     };
     try encodeSettingsFrame(&default_settings, out, allocator);
+}
+
+/// 编码 HTTP/3 GOAWAY 帧（RFC 9114 §7.2.6：type=0x07，负载为单个 varint 标识符）。
+/// 该帧只能落在控制流上（§7.2.6 "always sent on the control stream"），调用方负责
+/// 追加到本端控制流的待发字节序列末尾（SETTINGS 之后，帧与帧天然顺序拼接）。
+pub fn encodeGoaway(id: u64, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    // 帧结构 = varint(type) + varint(length) + varint(id)：负载就那一个 varint，
+    // 长度按编码规则直接算出来，不必先编进临时缓冲再量长度（也就不必为它分配内存）。
+    try encodeVarInt(FrameType.GOAWAY, out, allocator);
+    try encodeVarInt(varIntEncodedLen(id), out, allocator);
+    try encodeVarInt(id, out, allocator);
+}
+
+/// QUIC varint 编码后的字节数（RFC 9000 §16：2-bit 前缀决定 1/2/4/8 字节）。
+pub fn varIntEncodedLen(val: u64) u64 {
+    if (val <= 0x3f) return 1;
+    if (val <= 0x3fff) return 2;
+    if (val <= 0x3fffffff) return 4;
+    return 8;
 }
 
 /// 将 HTTP/3 响应编码为完整的 Stream 字节序列（HEADERS 帧 + DATA 帧）
@@ -358,15 +639,29 @@ pub fn encodeResponse(
     }
 }
 
-/// 从 Stream 字节流中解析 HTTP/3 请求
-/// P1-5: 添加 MAX_HEADER_LIST_SIZE 限制和伪头部完整性验证
+/// 从 Stream 字节流中解析 HTTP/3 请求。
+///
+/// 帧序列按 RFC 9114 §4.1 裁决：HEADERS 必须最先且只允许一次；DATA 可以有任意多帧，
+/// **全部**拼进 body（旧实现是"后一帧覆盖前一帧"，请求体一旦被分帧就整段丢头）；
+/// DATA 之后允许恰好一个 HEADERS 作为 trailers。
+/// 体积/条数上限见 SETTINGS_MAX_HEADER_LIST_SIZE 与 MAX_HEADER_COUNT；
+/// 带 content-length 时按 §4.1.1 校验与实际 DATA 字节数一致，不符即判畸形。
 pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
     var req: Request = .{};
+    errdefer req.deinit(allocator);
+
     var offset: usize = 0;
     var total_header_size: u64 = 0;
+    var headers_seen = false;
+    var trailers_seen = false;
     var has_method = false;
     var has_path = false;
     var has_scheme = false;
+
+    // 请求体：单帧保持零拷贝（指向流重组缓冲），多帧才落到一块拼接缓冲
+    var body_first: []const u8 = &.{};
+    var body_acc: ?std.ArrayListUnmanaged(u8) = null;
+    defer if (body_acc) |*acc| acc.deinit(allocator);
 
     while (offset < data.len) {
         const frame = try decodeFrame(data[offset..]);
@@ -374,33 +669,82 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
 
         switch (frame.frame_type) {
             FrameType.HEADERS => {
+                if (trailers_seen) return error.TooManyHeadersFrames;
                 total_header_size += frame.payload.len;
-                // P1-5: 请求头总大小限制，防止内存耗尽攻击
-                if (total_header_size > SETTINGS_MAX_HEADER_LIST_SIZE) {
-                    return error.HeaderListTooLarge;
-                }
-                try qpack.decodeHeaders(frame.payload, &req.headers, &req.allocated_strings, allocator);
-                for (req.headers.items) |h| {
-                    if (std.mem.eql(u8, h.name, ":method")) { req.method = h.value; has_method = true; }
-                    if (std.mem.eql(u8, h.name, ":path")) { req.path = h.value; has_path = true; }
-                    if (std.mem.eql(u8, h.name, ":scheme")) { req.scheme = h.value; has_scheme = true; }
-                    if (std.mem.eql(u8, h.name, ":authority")) req.authority = h.value;
+                if (total_header_size > SETTINGS_MAX_HEADER_LIST_SIZE) return error.HeaderListTooLarge;
+
+                const dst = if (headers_seen) &req.trailers else &req.headers;
+                try qpack.decodeHeaders(frame.payload, dst, &req.allocated_strings, allocator);
+                if (dst.items.len > MAX_HEADER_COUNT) return error.TooManyHeaders;
+
+                if (headers_seen) {
+                    trailers_seen = true; // trailers 不含伪头部，不再扫描
+                } else {
+                    for (req.headers.items) |h| {
+                        if (std.mem.eql(u8, h.name, ":method")) {
+                            req.method = h.value;
+                            has_method = true;
+                        }
+                        if (std.mem.eql(u8, h.name, ":path")) {
+                            req.path = h.value;
+                            has_path = true;
+                        }
+                        if (std.mem.eql(u8, h.name, ":scheme")) {
+                            req.scheme = h.value;
+                            has_scheme = true;
+                        }
+                        if (std.mem.eql(u8, h.name, ":authority")) req.authority = h.value;
+                    }
+                    headers_seen = true;
                 }
             },
             FrameType.DATA => {
-                req.body = frame.payload;
+                // HEADERS 之前出现 DATA 属于违例
+                if (!headers_seen) return error.BodyBeforeHeaders;
+                if (frame.payload.len == 0) continue;
+                if (body_first.len == 0 and body_acc == null) {
+                    body_first = frame.payload;
+                } else {
+                    if (body_acc == null) {
+                        var acc = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                        errdefer acc.deinit(allocator);
+                        try acc.appendSlice(allocator, body_first);
+                        body_acc = acc;
+                    }
+                    try body_acc.?.appendSlice(allocator, frame.payload);
+                }
             },
             else => {
-                // 忽略非关键控制帧（如 SETTINGS, CANCEL_PUSH）
+                // 未知/非请求帧（SETTINGS、CANCEL_PUSH 等）按 RFC 9114 §7.2.1 忽略
             },
         }
     }
 
-    // P1-5: 伪头部完整性验证 (RFC 9114 §4.3.1)
-    // CONNECT 方法可以省略 :path 和 :scheme
+    if (body_acc) |*acc| {
+        const owned = try acc.toOwnedSlice(allocator);
+        errdefer allocator.free(owned);
+        // 所有权挂到 allocated_strings，由 Request.deinit 统一回收，不新增释放路径
+        try req.allocated_strings.append(allocator, owned);
+        req.body = owned;
+        body_acc = null;
+    } else {
+        req.body = body_first;
+    }
+
+    // 伪头部完整性验证 (RFC 9114 §4.3.1)；CONNECT 可省略 :path 和 :scheme
     if (!has_method) return error.MissingPseudoHeaderMethod;
     if (!has_path and !std.mem.eql(u8, req.method, "CONNECT")) return error.MissingPseudoHeaderPath;
     if (!has_scheme and !std.mem.eql(u8, req.method, "CONNECT")) return error.MissingPseudoHeaderScheme;
+
+    // content-length 与实际 DATA 字节数一致性（框帧矛盾必须判畸形，否则留下请求走私面）
+    if (req.headers.items.len > 0) {
+        for (req.headers.items) |h| {
+            if (!std.mem.eql(u8, h.name, "content-length")) continue;
+            const declared = std.fmt.parseInt(u64, h.value, 10) catch return error.InvalidContentLength;
+            if (declared != req.body.len) return error.ContentLengthMismatch;
+            break;
+        }
+    }
 
     return req;
 }
@@ -408,6 +752,138 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
 // ============================================================================
 // 单元测试
 // ============================================================================
+test "parseRequest 多 DATA 帧必须全量拼接，且不丢 trailers/帧序违例" {
+    const allocator = std.testing.allocator;
+
+    // 单个 HEADERS 帧 + 两个 DATA 帧（模拟客户端按帧切分的请求体）
+    var req_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer req_buf.deinit(allocator);
+    var hdr: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer hdr.deinit(allocator);
+    try hdr.append(allocator, .{ .name = ":method", .value = "POST" });
+    try hdr.append(allocator, .{ .name = ":path", .value = "/echo" });
+    try hdr.append(allocator, .{ .name = ":scheme", .value = "https" });
+    try hdr.append(allocator, .{ .name = "content-length", .value = "10" });
+    var blk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer blk.deinit(allocator);
+    try qpack.encodeHeaders(hdr.items, &blk, allocator);
+    try encodeFrame(FrameType.HEADERS, blk.items, &req_buf, allocator);
+    try encodeFrame(FrameType.DATA, "abcde", &req_buf, allocator);
+    try encodeFrame(FrameType.DATA, "fghij", &req_buf, allocator);
+
+    var req = try parseRequest(req_buf.items, allocator);
+    defer req.deinit(allocator);
+    // 旧实现在这里只会得到 "fghij"（后帧覆盖前帧）
+    try std.testing.expectEqualStrings("abcdefghij", req.body);
+    try std.testing.expectEqualStrings("/echo", req.path);
+
+    // trailers：DATA 之后的第二个 HEADERS 落到 req.trailers，不再覆盖 headers
+    var tlr: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer tlr.deinit(allocator);
+    try tlr.append(allocator, .{ .name = "x-checksum", .value = "ok" });
+    var tblk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer tblk.deinit(allocator);
+    try qpack.encodeHeaders(tlr.items, &tblk, allocator);
+    try encodeFrame(FrameType.HEADERS, tblk.items, &req_buf, allocator);
+    var req2 = try parseRequest(req_buf.items, allocator);
+    defer req2.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), req2.trailers.items.len);
+    try std.testing.expectEqualStrings("x-checksum", req2.trailers.items[0].name);
+
+    // 违例：第三个 HEADERS 帧
+    try encodeFrame(FrameType.HEADERS, tblk.items, &req_buf, allocator);
+    try std.testing.expectError(error.TooManyHeadersFrames, parseRequest(req_buf.items, allocator));
+}
+
+test "parseRequest 拒绝帧序违例、content-length 矛盾与超量头部" {
+    const allocator = std.testing.allocator;
+
+    // DATA 先于 HEADERS
+    var pre: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer pre.deinit(allocator);
+    try encodeFrame(FrameType.DATA, "body", &pre, allocator);
+    try std.testing.expectError(error.BodyBeforeHeaders, parseRequest(pre.items, allocator));
+
+    // content-length 与实际字节数不符（多报/少报都必须拒绝）
+    for ([_]usize{ 9, 11 }) |declared| {
+        var buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer buf.deinit(allocator);
+        var hdr: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer hdr.deinit(allocator);
+        try hdr.append(allocator, .{ .name = ":method", .value = "POST" });
+        try hdr.append(allocator, .{ .name = ":path", .value = "/" });
+        try hdr.append(allocator, .{ .name = ":scheme", .value = "https" });
+        const cl = try std.fmt.allocPrint(allocator, "{d}", .{declared});
+        defer allocator.free(cl);
+        try hdr.append(allocator, .{ .name = "content-length", .value = cl });
+        var blk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer blk.deinit(allocator);
+        try qpack.encodeHeaders(hdr.items, &blk, allocator);
+        try encodeFrame(FrameType.HEADERS, blk.items, &buf, allocator);
+        try encodeFrame(FrameType.DATA, "abcdefghij", &buf, allocator);
+        try std.testing.expectError(error.ContentLengthMismatch, parseRequest(buf.items, allocator));
+    }
+
+    // 非数字 content-length
+    var bad: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer bad.deinit(allocator);
+    var bhdr: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer bhdr.deinit(allocator);
+    try bhdr.append(allocator, .{ .name = ":method", .value = "GET" });
+    try bhdr.append(allocator, .{ .name = ":path", .value = "/" });
+    try bhdr.append(allocator, .{ .name = ":scheme", .value = "https" });
+    try bhdr.append(allocator, .{ .name = "content-length", .value = "abc" });
+    var bblk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer bblk.deinit(allocator);
+    try qpack.encodeHeaders(bhdr.items, &bblk, allocator);
+    try encodeFrame(FrameType.HEADERS, bblk.items, &bad, allocator);
+    try std.testing.expectError(error.InvalidContentLength, parseRequest(bad.items, allocator));
+}
+
+test "parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
+    const allocator = std.testing.allocator;
+
+    // 1. 完整序列：type 0x00 + SETTINGS
+    var ctrl: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer ctrl.deinit(allocator);
+    try encodeControlStreamInit(&ctrl, allocator);
+    var ps = PeerSettings{};
+    try std.testing.expectEqual(ControlParseResult.parsed, parsePeerControlStream(ctrl.items, &ps));
+    try std.testing.expect(ps.parsed);
+    try std.testing.expectEqual(SETTINGS_QPACK_MAX_TABLE_CAPACITY, ps.qpack_max_table_capacity);
+    try std.testing.expectEqual(SETTINGS_MAX_HEADER_LIST_SIZE, ps.max_header_list_size);
+
+    // 2. 截断：只给类型字节 → incomplete（不得误判为已解析）
+    var ps2 = PeerSettings{};
+    try std.testing.expectEqual(ControlParseResult.incomplete, parsePeerControlStream(&[_]u8{@intCast(StreamType.CONTROL)}, &ps2));
+    try std.testing.expect(!ps2.parsed);
+
+    // 3. 非控制流类型 → malformed
+    var ps3 = PeerSettings{};
+    try std.testing.expectEqual(ControlParseResult.malformed, parsePeerControlStream(&[_]u8{ 0x02, 0x00 }, &ps3));
+
+    // 4. 控制流上出现 HEADERS 帧 → malformed
+    var bad: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer bad.deinit(allocator);
+    try encodeVarInt(StreamType.CONTROL, &bad, allocator);
+    try encodeFrame(FrameType.HEADERS, &[_]u8{0x01}, &bad, allocator);
+    var ps4 = PeerSettings{};
+    try std.testing.expectEqual(ControlParseResult.malformed, parsePeerControlStream(bad.items, &ps4));
+
+    // 5. 未知设置标识符被忽略而非报错（RFC 9114 §7.2.4.2）
+    var unk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer unk.deinit(allocator);
+    try encodeVarInt(StreamType.CONTROL, &unk, allocator);
+    var payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer payload.deinit(allocator);
+    try encodeVarInt(0x0909, &payload, allocator);
+    try encodeVarInt(7, &payload, allocator);
+    try encodeFrame(FrameType.SETTINGS, payload.items, &unk, allocator);
+    var ps5 = PeerSettings{};
+    try std.testing.expectEqual(ControlParseResult.parsed, parsePeerControlStream(unk.items, &ps5));
+    try std.testing.expectEqual(@as(u64, 65535), ps5.max_field_section_size);
+}
+
 test "HTTP/3 VarInt roundtrip" {
     const allocator = std.testing.allocator;
     const test_values = [_]u64{ 0, 1, 63, 64, 16383, 16384, 1073741823, 1073741824, 4611686018427387903 };
@@ -496,6 +972,40 @@ test "HTTP/3 Control Stream and Settings Frame encode/decode" {
     try std.testing.expectEqual(SETTINGS_QPACK_MAX_TABLE_CAPACITY, settings.items[1].value);
 }
 
+test "PeerSettings 头部额度：字段块与未压缩列表分别裁决" {
+    const h = [_]Header{.{ .name = "content-type", .value = "text/plain" }};
+    var ps = PeerSettings{};
+    // 默认额度放行。字节账：:status = 10 未压缩 / 42 字段块；
+    // content-type+text/plain = 22 未压缩 / 54 字段块 → 合计 32 / 96。
+    try std.testing.expect(ps.acceptsFieldSection(&h));
+    ps.max_field_section_size = 95;
+    try std.testing.expect(!ps.acceptsFieldSection(&h));
+    ps.max_field_section_size = 96;
+    try std.testing.expect(ps.acceptsFieldSection(&h));
+    ps.max_header_list_size = 31;
+    try std.testing.expect(!ps.acceptsFieldSection(&h));
+    ps.max_header_list_size = 32;
+    try std.testing.expect(ps.acceptsFieldSection(&h));
+    // 额度为 0 的对端：连裸 :status 都装不下
+    ps.max_field_section_size = 0;
+    ps.max_header_list_size = 0;
+    try std.testing.expect(!ps.acceptsFieldSection(&h));
+    try std.testing.expect(!ps.acceptsFieldSection(&.{}));
+}
+
+test "encodeGoaway 产出 RFC 9114 §7.2.6 的帧字节" {
+    var out = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+    defer out.deinit(std.testing.allocator);
+
+    try encodeGoaway(0, &out, std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x07, 0x01, 0x00 }, out.items);
+
+    out.clearRetainingCapacity();
+    // 1020 落在双字节 varint 区间：(1020|0x4000) 大端 = 0x43FC
+    try encodeGoaway(1020, &out, std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x07, 0x02, 0x43, 0xfc }, out.items);
+}
+
 test "HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
     const allocator = std.testing.allocator;
     const default_headers = [_]Header{
@@ -579,4 +1089,99 @@ test "SETTINGS frame with dynamic table capacity" {
         }
     }
     try std.testing.expect(has_dyn_cap);
+}
+test "恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界、泄漏或谎报成功" {
+    // 确定性语料 + 固定种子位翻转：不吃随机数、不吃环境，任何一次失败都能原样复现。
+    // 被测的不是"报什么错"，而是三条底线：不越界、不泄漏（testing.allocator 兜底）、
+    // 不把畸形输入当成一个可用响应返回。
+    const huffman = @import("huffman.zig");
+    const alloc = std.testing.allocator;
+
+    const Probe = struct {
+        fn frame(bytes: []const u8) !void {
+            const f = decodeFrame(bytes) catch return;
+            try std.testing.expect(f.read_len <= bytes.len);
+            try std.testing.expect(f.payload.len <= bytes.len);
+        }
+
+        fn request(bytes: []const u8) !void {
+            var req = parseRequest(bytes, alloc) catch return;
+            defer req.deinit(alloc);
+            // 走到这里说明伪头部齐全：那请求行就必须真的可用，不能是空壳
+            try std.testing.expect(req.method.len > 0);
+            try std.testing.expect(req.headers.items.len <= MAX_HEADER_COUNT);
+            try std.testing.expect(req.body.len <= bytes.len);
+        }
+
+        fn headerBlock(bytes: []const u8) !void {
+            var hdrs: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+            defer hdrs.deinit(alloc);
+            var strs: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+            defer {
+                for (strs.items) |s| alloc.free(s);
+                strs.deinit(alloc);
+            }
+            qpack.decodeHeaders(bytes, &hdrs, &strs, alloc) catch return;
+            // 每条字段行至少占 1 字节：解码条数不可能超过输入字节数
+            try std.testing.expect(hdrs.items.len <= bytes.len);
+            for (hdrs.items) |h| try std.testing.expect(h.name.len > 0);
+        }
+
+        fn huff(bytes: []const u8) !void {
+            var out: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+            defer out.deinit(alloc);
+            huffman.decodeHuffman(bytes, &out, alloc) catch return;
+            // Huffman 最坏情况每比特一个符号，输出长度必须有界
+            try std.testing.expect(out.items.len <= bytes.len * 8 + 1);
+        }
+
+        fn all(bytes: []const u8) !void {
+            try frame(bytes);
+            try request(bytes);
+            try headerBlock(bytes);
+            try huff(bytes);
+        }
+    };
+
+    const seeds = [_][]const u8{
+        &.{},
+        &.{0x00},
+        &.{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+        &.{ 0x01, 0x40, 0xFF, 0xFF, 0xFF, 0xFF }, // HEADERS + 声称 >1MB 的载荷长度
+        &.{ 0x00, 0x04, 0x00 }, // 声明 4 字节、实剩 1 字节的 DATA 帧
+        &.{ 0x00, 0x00 }, // QPACK 前缀后无内容
+        &.{ 0xC0, 0xFF, 0xFF, 0xFF }, // Literal + Huffman 长度溢出
+        &.{ 0xFF, 0xFF }, // Huffman：填充非法且缺 EOS
+        &.{ 0x01, 0x02, 0x81, 0x1f }, // HEADERS 帧：索引型字段行
+        "GET / HTTP/3",
+    };
+
+    for (seeds) |seed| try Probe.all(seed);
+
+    var prng: u16 = 0x2a17;
+    for (seeds, 0..) |seed, si| {
+        var buf: [64]u8 = undefined;
+        @memset(&buf, 0);
+        const n = @min(seed.len, buf.len);
+        @memcpy(buf[0..n], seed[0..n]);
+        var round: usize = 0;
+        while (round < 96) : (round += 1) {
+            prng ^= prng << 7;
+            prng ^= prng >> 9;
+            prng ^= prng << 8;
+            const flips: usize = @as(usize, prng & 3) + 1;
+            var k: usize = 0;
+            while (k < flips) : (k += 1) {
+                const pos = (@as(usize, prng) *% (k + 7)) % buf.len;
+                const bit: u3 = @truncate(prng >> 3);
+                buf[pos] ^= @as(u8, 1) << bit;
+                prng ^= prng << 5;
+            }
+            const cut = @as(usize, prng >> 4) % (n + 1);
+            Probe.all(buf[0..cut]) catch |err| {
+                std.debug.print("fuzz-lite 不变式不成立 seed[{d}] round={d} bytes={x}\n", .{ si, round, buf[0..cut] });
+                return err;
+            };
+        }
+    }
 }

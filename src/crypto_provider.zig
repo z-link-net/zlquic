@@ -12,6 +12,8 @@
 
 const std = @import("std");
 
+const logging = @import("logging.zig");
+
 /// AEAD 算法类型
 pub const AeadAlgorithm = enum {
     aes_128_gcm,
@@ -600,34 +602,171 @@ pub const DefaultCryptoProvider = struct {
 
     fn randomBytes(ptr: *anyopaque, out: []u8) void {
         _ = ptr;
-        _ = std.os.linux.getrandom(out.ptr, out.len, 0);
+        // vtable 返回类型为 void（zlcore 侧同一接口），无法传播错误；
+        // 走 fillRandomBestEffort：失败时降级填充 + 打错误日志，绝不静默留下未初始化字节。
+        _ = fillRandomBestEffort(out);
     }
 };
+
+/// 熵源不可用。可传播错误的边界（如 ngtcp2 回调返回码）应据此判定失败，
+/// 而不是带着低质量随机数继续跑协议。
+pub const EntropyError = error{EntropyUnavailable};
+
+/// 用内核 CSPRNG 填满 buf：处理短读与 EINTR，其余 errno 归为熵源不可用。
+/// 旧实现是 `_ = getrandom(out.ptr, out.len, 0)` —— 返回值被丢弃，短读时 out 尾部
+/// 保持 undefined 字节并被当作密钥/IV 使用（静默弱随机），属密码学硬缺陷。
+pub fn fillRandom(buf: []u8) EntropyError!void {
+    var i: usize = 0;
+    while (i < buf.len) {
+        const rest = buf[i..];
+        const rc = std.os.linux.getrandom(rest.ptr, rest.len, 0);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue; // 信号打断：原地重试，不算失败
+        if (err != .SUCCESS) return error.EntropyUnavailable;
+        if (rc == 0) return error.EntropyUnavailable; // 请求长度 > 0 时内核不应返回 0
+        i += @intCast(rc);
+    }
+}
+
+var entropy_fallback_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+/// 熵源降级日志的进程级限流器：getrandom 失败是进程级状况（不隶属某个引擎），
+/// 而每次新建连接都会取随机数，叠加连接风暴时这条 err 会按对端速率刷屏。
+var entropy_fallback_log: logging.LogThrottle = .{};
+
+inline fn splitmix64(x: *u64) u64 {
+    x.* +%= 0x9E3779B97F4A7C15;
+    var z = x.*;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+/// 降级填充：仅在无法传播错误的边界（void 返回的 C 回调）使用。
+/// 目标不是密码学强度，而是对冲两种更坏结果 —— 把未初始化字节送进协议，
+/// 或在 C 栈帧里 panic 直接 abort 整个进程。调用方必须记日志（本函数已记）。
+fn fillRandomFallback(buf: []u8) void {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    var state: u64 = @as(u64, @intCast(ts.sec)) *% 1_000_000_000 +% @as(u64, @intCast(ts.nsec));
+    state ^= @intFromPtr(buf.ptr);
+    state ^= @as(u64, @intCast(std.os.linux.getpid()));
+    state +%= entropy_fallback_seq.fetchAdd(1, .monotonic) *% 0x9E3779B97F4A7C15;
+    var i: usize = 0;
+    while (i < buf.len) {
+        const v = splitmix64(&state);
+        const n = @min(buf.len - i, @sizeOf(u64));
+        const bytes = std.mem.asBytes(&v);
+        @memcpy(buf[i..][0..n], bytes[0..n]);
+        i += n;
+    }
+}
+
+/// 尽力而为的填充：返回 true 表示内核熵源可用；false 表示已降级填充（并已打 err 日志）。
+pub fn fillRandomBestEffort(buf: []u8) bool {
+    fillRandom(buf) catch |err| {
+        entropy_fallback_log.log(.err, "[ENTROPY_FALLBACK] getrandom 失败({s})，本次 {} 字节使用降级填充；" ++
+            "连接 ID / 密钥 / PATH_CHALLENGE 的可预测性风险已上升，请检查内核熵源", .{ @errorName(err), buf.len });
+        fillRandomFallback(buf);
+        return false;
+    };
+    return true;
+}
 
 // ============================================================================
 // 单元测试
 // ============================================================================
+test "fillRandom 填满请求长度且跨调用不复用同一字节" {
+    // 旧实现丢弃 getrandom 返回值：短读时尾部保持未初始化。用整段哨兵值锁定
+    // "缓冲区每个位置都必须被改写"（32 字节全同的概率约 2^-220，不会造成 flaky）。
+    var a: [32]u8 = [_]u8{0xA5} ** 32;
+    var b: [32]u8 = [_]u8{0x5A} ** 32;
+    try fillRandom(&a);
+    try fillRandom(&b);
+    try std.testing.expect(!std.mem.allEqual(u8, &a, 0xA5));
+    try std.testing.expect(!std.mem.allEqual(u8, &b, 0x5A));
+    try std.testing.expect(!std.mem.eql(u8, &a, &b));
+    try fillRandom(&[_]u8{}); // 零长度：不进循环，直接成功
+    // 边界入口：内核熵源可用时应返回 true（false 分支代表已降级填充，只允许出现在日志里）
+    var c: [16]u8 = [_]u8{0xEE} ** 16;
+    try std.testing.expect(fillRandomBestEffort(&c));
+    try std.testing.expect(!std.mem.allEqual(u8, &c, 0xEE));
+}
+
 test "DefaultCryptoProvider RFC 9001 Appendix A Initial Secrets Vector" {
     const allocator = std.testing.allocator;
     var dcp = DefaultCryptoProvider.init(allocator);
     const provider = dcp.provider();
 
+    // RFC 9001 §A.1：8 字节客户端 chosen DCID
     const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
-    const sec = try deriveInitialSecrets(provider, &dcid);
 
-    // Client Key Vector: 1f369613dd76d5467730efcbe3b1a22d
+    // 中间值 1：initial_secret = HKDF-Extract(initial_salt, cid)
+    // 锁住 salt 常量本身 —— salt 抄错时末端 key 也会错，但错误定位会困难得多。
+    var initial_secret: [32]u8 = undefined;
+    _ = try provider.hkdfExtract(.sha256, &initial_secret, &QUIC_V1_INITIAL_SALT, &dcid);
+    const exp_initial_secret = [_]u8{
+        0x7d, 0xb5, 0xdf, 0x06, 0xe7, 0xa6, 0x9e, 0x43, 0x24, 0x96, 0xad, 0xed, 0xb0, 0x08, 0x51, 0x92,
+        0x35, 0x95, 0x22, 0x15, 0x96, 0xae, 0x2a, 0xe9, 0xfb, 0x81, 0x15, 0xc1, 0xe9, 0xed, 0x0a, 0x44,
+    };
+    try std.testing.expectEqualSlices(u8, &exp_initial_secret, &initial_secret);
+
+    // 中间值 2/3：client/server initial secret。这两个值只在 deriveInitialSecrets
+    // 内部出现，单独派生一次可以把"HKDF-Expand-Label 的 HkdfLabel 构造"与
+    // "末端 key/iv/hp 长度"两类错误分开定位。
+    var client_secret: [32]u8 = undefined;
+    var server_secret: [32]u8 = undefined;
+    try hkdfExpandLabel(provider, &client_secret, &initial_secret, "client in", "");
+    try hkdfExpandLabel(provider, &server_secret, &initial_secret, "server in", "");
+    const exp_client_secret = [_]u8{
+        0xc0, 0x0c, 0xf1, 0x51, 0xca, 0x5b, 0xe0, 0x75, 0xed, 0x0e, 0xbf, 0xb5, 0xc8, 0x03, 0x23, 0xc4,
+        0x2d, 0x6b, 0x7d, 0xb6, 0x78, 0x81, 0x28, 0x9a, 0xf4, 0x00, 0x8f, 0x1f, 0x6c, 0x35, 0x7a, 0xea,
+    };
+    const exp_server_secret = [_]u8{
+        0x3c, 0x19, 0x98, 0x28, 0xfd, 0x13, 0x9e, 0xfd, 0x21, 0x6c, 0x15, 0x5a, 0xd8, 0x44, 0xcc, 0x81,
+        0xfb, 0x82, 0xfa, 0x8d, 0x74, 0x46, 0xfa, 0x7d, 0x78, 0xbe, 0x80, 0x3a, 0xcd, 0xda, 0x95, 0x1b,
+    };
+    try std.testing.expectEqualSlices(u8, &exp_client_secret, &client_secret);
+    try std.testing.expectEqualSlices(u8, &exp_server_secret, &server_secret);
+
+    var sec = try deriveInitialSecrets(provider, &dcid);
+
+    // client key / iv / hp
     const exp_client_key = [_]u8{
         0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46,
         0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1, 0xa2, 0x2d,
     };
-    try std.testing.expectEqualSlices(u8, &exp_client_key, &sec.client_key);
-
-    // Server Key Vector: cf3a5331653c364c88f0f379b6067e37
+    const exp_client_iv = [_]u8{
+        0xfa, 0x04, 0x4b, 0x2f, 0x42, 0xa3, 0xfd, 0x3b, 0x46, 0xfb, 0x25, 0x5c,
+    };
+    const exp_client_hp = [_]u8{
+        0x9f, 0x50, 0x44, 0x9e, 0x04, 0xa0, 0xe8, 0x10,
+        0x28, 0x3a, 0x1e, 0x99, 0x33, 0xad, 0xed, 0xd2,
+    };
+    // server key / iv / hp
     const exp_server_key = [_]u8{
         0xcf, 0x3a, 0x53, 0x31, 0x65, 0x3c, 0x36, 0x4c,
         0x88, 0xf0, 0xf3, 0x79, 0xb6, 0x06, 0x7e, 0x37,
     };
+    const exp_server_iv = [_]u8{
+        0x0a, 0xc1, 0x49, 0x3c, 0xa1, 0x90, 0x58, 0x53, 0xb0, 0xbb, 0xa0, 0x3e,
+    };
+    const exp_server_hp = [_]u8{
+        0xc2, 0x06, 0xb8, 0xd9, 0xb9, 0xf0, 0xf3, 0x76,
+        0x44, 0x43, 0x0b, 0x49, 0x0e, 0xea, 0xa3, 0x14,
+    };
+    try std.testing.expectEqualSlices(u8, &exp_client_key, &sec.client_key);
+    try std.testing.expectEqualSlices(u8, &exp_client_iv, &sec.client_iv);
+    try std.testing.expectEqualSlices(u8, &exp_client_hp, &sec.client_hp);
     try std.testing.expectEqualSlices(u8, &exp_server_key, &sec.server_key);
+    try std.testing.expectEqualSlices(u8, &exp_server_iv, &sec.server_iv);
+    try std.testing.expectEqualSlices(u8, &exp_server_hp, &sec.server_hp);
+
+    // 派生结果不得与对侧相同：client/server 密钥混淆是静默故障，只能靠断言挡住
+    try std.testing.expect(!std.mem.eql(u8, &sec.client_key, &sec.server_key));
+    sec.secureClear();
+    try std.testing.expect(std.mem.allEqual(u8, &sec.client_key, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &sec.server_hp, 0));
 }
 
 test "DefaultCryptoProvider AEAD and HP mask roundtrip" {

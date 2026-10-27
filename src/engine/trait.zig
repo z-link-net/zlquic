@@ -75,12 +75,6 @@ pub const RemoteAddr = struct {
         return if (self.family == .ipv4) self.ip else 0;
     }
 
-    /// IPv4 网络字节序 u32（socket 直接使用）；IPv6 返回 0。
-    pub fn ipv4Net(self: RemoteAddr) u32 {
-        if (self.family != .ipv4) return 0;
-        return std.mem.nativeToBig(u32, self.ip);
-    }
-
     /// 判定同一地址（按 family 分支比较）。
     pub fn eql(l: RemoteAddr, r: RemoteAddr) bool {
         if (l.family != r.family) return false;
@@ -181,7 +175,9 @@ test "RemoteAddr default v4 backward-compat literal + family/ip6 eql dispatch" {
 
     // v6 字面量：family + ip6 网络序 16B；与同地址 v6 相等，与 v4 不等
     var ip6: [16]u8 = [_]u8{0} ** 16;
-    ip6[0] = 0x20; ip6[1] = 0x01; ip6[15] = 0x01; // 2001::1
+    ip6[0] = 0x20;
+    ip6[1] = 0x01;
+    ip6[15] = 0x01; // 2001::1
     const v6_a = RemoteAddr{ .port = 443, .family = .ipv6, .ip6 = ip6 };
     const v6_b = RemoteAddr{ .port = 443, .family = .ipv6, .ip6 = ip6 };
     try std.testing.expect(v6_a.eql(v6_b));

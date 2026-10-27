@@ -245,7 +245,7 @@ pub fn encodeHeaders(headers: []const Header, out: *std.ArrayListUnmanaged(u8), 
                 try out.append(allocator, 0x5f);
                 try encodeVarInt(n_idx - 15, out, allocator);
             }
-            // 写入 Value 长度 (不启用 Huffman，最高位 0) 与 Value 字符串
+            // Value 字面量：长度前缀 + 载荷（encodeString 内部逐字段择优 Huffman）
             try encodeString(h.value, out, allocator);
         } else {
             // 3. 键值均为字面量：Literal Field Line without Name Reference (001Nxxxx)
@@ -259,10 +259,12 @@ pub fn encodeHeaders(headers: []const Header, out: *std.ArrayListUnmanaged(u8), 
 
 /// 解码一组 HTTP/3 头部（静态表 only，向后兼容）
 /// dyn_table 为 null 时，收到动态表索引（0x80~0xbf）视为协议错误
+/// allocated_strings 必传：Huffman 字面量是解码期新分配的内存，只经此列表回传所有权；
+/// 传 null 等于把这段内存丢掉（Header 里的切片指向它），因此不再提供该选项。
 pub fn decodeHeaders(
     data: []const u8,
     out_headers: *std.ArrayListUnmanaged(Header),
-    allocated_strings: ?*std.ArrayListUnmanaged([]const u8),
+    allocated_strings: *std.ArrayListUnmanaged([]const u8),
     allocator: std.mem.Allocator,
 ) !void {
     return decodeHeadersWithDyn(data, out_headers, allocated_strings, allocator, null);
@@ -274,7 +276,7 @@ pub fn decodeHeaders(
 pub fn decodeHeadersWithDyn(
     data: []const u8,
     out_headers: *std.ArrayListUnmanaged(Header),
-    allocated_strings: ?*std.ArrayListUnmanaged([]const u8),
+    allocated_strings: *std.ArrayListUnmanaged([]const u8),
     allocator: std.mem.Allocator,
     dyn_table: ?*DynTable,
 ) !void {
@@ -388,14 +390,27 @@ pub fn decodeHeadersWithDyn(
 }
 
 fn encodeString(str: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
-    // 7-bit prefix 编码长度，最高位 0 (无 Huffman)
-    if (str.len < 128) {
-        try out.append(allocator, @as(u8, @intCast(str.len)));
+    // RFC 9204 §4.5.1 的 H 位：逐字段择优，只在 Huffman 真正缩短时才压缩。
+    // 收益来自小写字母与 0/1/2（5 位码）、常见符号（6~7 位）；而控制字符与多字节 UTF-8 是 20~30 位码，
+    // Huffman 反而膨胀（例如 "a\nb" 原文 3 字节 -> 编码 6 字节），这类字段必须保持原文。
+    // 长度前缀的字节数随长度单调不减，所以"载荷更短"必然推出"整体更短"，无需比较前缀开销。
+    const huff_len = huffman.encodedLength(str);
+    const use_huffman = huff_len < str.len;
+    const wire_len: usize = if (use_huffman) huff_len else str.len;
+
+    // 7-bit prefix 编码长度，Huffman 时最高位 H=1
+    if (wire_len < 128) {
+        const first: u8 = if (use_huffman) @intCast(0x80 | wire_len) else @intCast(wire_len);
+        try out.append(allocator, first);
     } else {
-        try out.append(allocator, 0x7f);
-        try encodeVarInt(str.len - 127, out, allocator);
+        try out.append(allocator, if (use_huffman) 0xff else 0x7f);
+        try encodeVarInt(wire_len - 127, out, allocator);
     }
-    try out.appendSlice(allocator, str);
+    if (use_huffman) {
+        try huffman.encodeHuffman(str, out, allocator);
+    } else {
+        try out.appendSlice(allocator, str);
+    }
 }
 
 const DecodeStringResult = struct {
@@ -405,7 +420,7 @@ const DecodeStringResult = struct {
 
 fn decodeString(
     data: []const u8,
-    allocated_strings: ?*std.ArrayListUnmanaged([]const u8),
+    allocated_strings: *std.ArrayListUnmanaged([]const u8),
     allocator: std.mem.Allocator,
 ) !DecodeStringResult {
     if (data.len == 0) return error.UnexpectedEof;
@@ -425,9 +440,7 @@ fn decodeString(
 
     if (is_huffman) {
         const decoded_str = try huffman.decodeHuffmanAlloc(raw_bytes, allocator);
-        if (allocated_strings) |list| {
-            try list.append(allocator, decoded_str);
-        }
+        try allocated_strings.append(allocator, decoded_str);
         return .{ .str = decoded_str, .read_len = offset };
     } else {
         return .{ .str = raw_bytes, .read_len = offset };
@@ -465,6 +478,14 @@ fn decodeVarInt(data: []const u8) !DecodeVarIntResult {
 // ============================================================================
 // 单元测试
 // ============================================================================
+
+/// Huffman 字面量的所有权由 decodeHeaders 经 allocated_strings 回传，测试里必须显式回收，
+/// 否则 std.testing.allocator 会把泄漏判为用例失败（这正是该参数不再允许传 null 的原因）。
+fn freeOwnedStrings(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]const u8)) void {
+    for (list.items) |s| allocator.free(s);
+    list.deinit(allocator);
+}
+
 test "QPACK static entry exact match" {
     const res = findStaticEntry(":method", "GET");
     try std.testing.expectEqual(@as(?usize, 17), res.exact);
@@ -490,13 +511,64 @@ test "QPACK encode and decode roundtrip" {
 
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
+    var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+    defer freeOwnedStrings(allocator, &owned);
 
-    try decodeHeaders(buf.items, &decoded, null, allocator);
+    try decodeHeaders(buf.items, &decoded, &owned, allocator);
     try std.testing.expectEqual(headers.len, decoded.items.len);
 
     for (headers, 0..) |expected, i| {
         try std.testing.expectEqualStrings(expected.name, decoded.items[i].name);
         try std.testing.expectEqualStrings(expected.value, decoded.items[i].value);
+    }
+}
+
+test "QPACK 发送侧逐字段择优 Huffman：H 位与净收益" {
+    // 这条用例锚定"择优"的两个方向：ASCII 字面量确实压短并置 H=1；
+    // 多字节 UTF-8 会膨胀，必须保持原文 H=0（否则对端解出来的字节和发送侧语义不一致、且白白多耗带宽）。
+    const allocator = std.testing.allocator;
+
+    // 1) name 15->11、value 18->13：整块从 38 字节（全原文）降到 29 字节
+    {
+        const headers = [_]Header{.{ .name = "x-custom-header", .value = "custom-value-12345" }};
+        var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer wire.deinit(allocator);
+        try encodeHeaders(&headers, &wire, allocator);
+
+        try std.testing.expectEqual(@as(usize, 29), wire.items.len);
+        try std.testing.expectEqual(@as(u8, 0x00), wire.items[0]); // Required Insert Count
+        try std.testing.expectEqual(@as(u8, 0x00), wire.items[1]); // Delta Base
+        try std.testing.expectEqual(@as(u8, 0x20), wire.items[2]); // Literal Field Line w/o Name Reference
+        try std.testing.expectEqual(@as(u8, 0x8b), wire.items[3]); // H=1, 名称长度 11
+        try std.testing.expectEqual(@as(u8, 0x8d), wire.items[15]); // H=1, 取值长度 13（3+1+11 之后）
+
+        var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer decoded.deinit(allocator);
+        var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+        defer freeOwnedStrings(allocator, &owned);
+        try decodeHeaders(wire.items, &decoded, &owned, allocator);
+        try std.testing.expectEqualStrings("x-custom-header", decoded.items[0].name);
+        try std.testing.expectEqualStrings("custom-value-12345", decoded.items[0].value);
+    }
+
+    // 2) "你好" 的 UTF-8 是 6 字节，Huffman 要 17 字节 -> 保持原文
+    {
+        const headers = [_]Header{.{ .name = "x-title", .value = "你好" }};
+        var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer wire.deinit(allocator);
+        try encodeHeaders(&headers, &wire, allocator);
+
+        try std.testing.expectEqual(@as(usize, 16), wire.items.len);
+        try std.testing.expectEqual(@as(u8, 0x85), wire.items[3]); // 名称仍走 Huffman（7->5）
+        try std.testing.expectEqual(@as(u8, 0x06), wire.items[9]); // 取值 H=0，长度 6
+        try std.testing.expectEqualStrings("你好", wire.items[10..]); // 原文字节逐字节可见
+
+        var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer decoded.deinit(allocator);
+        var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+        defer freeOwnedStrings(allocator, &owned);
+        try decodeHeaders(wire.items, &decoded, &owned, allocator);
+        try std.testing.expectEqualStrings("你好", decoded.items[0].value);
     }
 }
 
@@ -558,7 +630,9 @@ test "QPACK full 99-entry encode/decode roundtrip (wire format)" {
 
         var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
         defer decoded.deinit(allocator);
-        try decodeHeaders(wire.items, &decoded, null, allocator);
+        var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+        defer freeOwnedStrings(allocator, &owned);
+        try decodeHeaders(wire.items, &decoded, &owned, allocator);
 
         try std.testing.expectEqual(@as(usize, 1), decoded.items.len);
         try std.testing.expectEqualStrings(entry.name, decoded.items[0].name);
@@ -602,7 +676,9 @@ test "QPACK 6-bit prefix boundary idx=62/63/64 wire bytes" {
 
         var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
         defer decoded.deinit(allocator);
-        try decodeHeaders(wire.items, &decoded, null, allocator);
+        var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+        defer freeOwnedStrings(allocator, &owned);
+        try decodeHeaders(wire.items, &decoded, &owned, allocator);
         try std.testing.expectEqualStrings(STATIC_TABLE[63].name, decoded.items[0].name);
     }
 
@@ -620,7 +696,9 @@ test "QPACK 6-bit prefix boundary idx=62/63/64 wire bytes" {
 
         var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
         defer decoded.deinit(allocator);
-        try decodeHeaders(wire.items, &decoded, null, allocator);
+        var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+        defer freeOwnedStrings(allocator, &owned);
+        try decodeHeaders(wire.items, &decoded, &owned, allocator);
         try std.testing.expectEqualStrings(STATIC_TABLE[64].name, decoded.items[0].name);
         try std.testing.expectEqualStrings(STATIC_TABLE[64].value, decoded.items[0].value);
     }
@@ -630,9 +708,11 @@ test "QPACK decodeHeaders rejects over-large static index (idx >= 99)" {
     const allocator = std.testing.allocator;
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
+    var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+    defer freeOwnedStrings(allocator, &owned);
     // Section Prefix (0x00 0x00) + 0xff + varint(1000) → idx = 63 + 1000 = 1063 越界
     const bad = [_]u8{ 0x00, 0x00, 0xff, 0x3e, 0xe8 };
-    try std.testing.expectError(error.InvalidStaticIndex, decodeHeaders(&bad, &decoded, null, allocator));
+    try std.testing.expectError(error.InvalidStaticIndex, decodeHeaders(&bad, &decoded, &owned, allocator));
 }
 
 test "QPACK decodeHeaders rejects invalid instruction fail-closed" {
@@ -640,9 +720,11 @@ test "QPACK decodeHeaders rejects invalid instruction fail-closed" {
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
 
+    var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+    defer freeOwnedStrings(allocator, &owned);
     // 0x00 0x00 (前缀) + 0x10 (未定义的 0001xxxx 指令)
     const invalid_data = [_]u8{ 0x00, 0x00, 0x10 };
-    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeaders(&invalid_data, &decoded, null, allocator));
+    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeaders(&invalid_data, &decoded, &owned, allocator));
 }
 
 test "QPACK decodeHeadersWithDyn rejects dynamic index without dyn_table (fail-closed)" {
@@ -650,10 +732,12 @@ test "QPACK decodeHeadersWithDyn rejects dynamic index without dyn_table (fail-c
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
 
+    var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+    defer freeOwnedStrings(allocator, &owned);
     // 0x00 0x00 (前缀) + 0x80 (Indexed Field Line Dynamic, dyn_idx=0)
     // dyn_table 为 null 时应返回 error
     const dyn_data = [_]u8{ 0x00, 0x00, 0x80 };
-    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&dyn_data, &decoded, null, allocator, null));
+    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&dyn_data, &decoded, &owned, allocator, null));
 }
 
 test "QPACK decodeHeadersWithDyn with dynamic table" {
@@ -666,9 +750,11 @@ test "QPACK decodeHeadersWithDyn with dynamic table" {
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
 
+    var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+    defer freeOwnedStrings(allocator, &owned);
     // 0x00 0x00 (RIC=0, Delta Base=0) + 0x80 (Indexed Field Line Dynamic, dyn_idx=0)
     const dyn_data = [_]u8{ 0x00, 0x00, 0x80 };
-    try decodeHeadersWithDyn(&dyn_data, &decoded, null, allocator, &dyn_table);
+    try decodeHeadersWithDyn(&dyn_data, &decoded, &owned, allocator, &dyn_table);
     try std.testing.expectEqual(@as(usize, 1), decoded.items.len);
     try std.testing.expectEqualStrings("x-custom", decoded.items[0].name);
     try std.testing.expectEqualStrings("value123", decoded.items[0].value);

@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     if (std.mem.eql(u8, engine_type, "hybrid")) {
         lib_mod.link_libc = true;
         lib_mod.linkSystemLibrary("ngtcp2", .{});
-        lib_mod.addIncludePath(.{ .cwd_relative = "/usr/local/include" });
+        lib_mod.addIncludePath(.{ .cwd_relative = ngtcp2IncludeDir(b) });
         lib_mod.addIncludePath(b.path("src/engine/ngtcp2"));
         lib_mod.addCSourceFile(.{
             .file = b.path("src/engine/ngtcp2/log_helper.c"),
@@ -65,4 +65,36 @@ pub fn build(b: *std.Build) void {
     }
     const test_step = b.step("test", "Run library tests");
     test_step.dependOn(&run_main_tests.step);
+}
+
+/// ngtcp2 头文件目录解析优先级：
+///   1. `-Dngtcp2-includedir=<dir>`（显式指定，跨前缀/容器场景的唯一可靠入口）
+///   2. `pkg-config --cflags-only-I libngtcp2`（跟随实际安装位置）
+///   3. `/usr/local/include`（源码包默认 prefix 的兜底，仅在前两条都不可用时使用）
+/// 头文件搜索路径不再写死在构建脚本里：换安装前缀、换机器、CI 容器都不需要改源码。
+fn ngtcp2IncludeDir(b: *std.Build) []const u8 {
+    if (b.option([]const u8, "ngtcp2-includedir", "directory containing ngtcp2/ngtcp2.h")) |dir| {
+        if (std.fs.path.isAbsolute(dir)) return dir;
+        std.debug.print("WARNING: -Dngtcp2-includedir={s} 不是绝对路径，忽略并改用 pkg-config 探测\n", .{dir});
+    }
+
+    var code: u8 = undefined;
+    if (b.runAllowFail(
+        &.{ "pkg-config", "--cflags-only-I", "--silence-errors", "libngtcp2" },
+        &code,
+        .ignore,
+    )) |out| {
+        defer b.allocator.free(out);
+        var it = std.mem.tokenizeAny(u8, out, " \r\n");
+        while (it.next()) |arg| {
+            // pkg-config 可能给多个 -I；只取第一个绝对路径，其余由链接步骤负责。
+            if (std.mem.startsWith(u8, arg, "-I")) {
+                const dir = arg["-I".len..];
+                if (std.fs.path.isAbsolute(dir)) return b.dupePath(dir);
+            }
+        }
+    } else |_| {}
+
+    std.debug.print("NOTE: 未能通过 pkg-config 定位 libngtcp2 头文件，兜底使用 /usr/local/include；\n      如安装位置不同请用: zig build -Dngtcp2-includedir=/path/to/include\n", .{});
+    return "/usr/local/include"; // allow-hardcoded-path: pkg-config 与 -D 都不可用时的最后兜底
 }

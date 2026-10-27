@@ -6,16 +6,14 @@
 //   - 严格约束合法状态跃迁（isValidTransition / transitionTo），防护非法状态跳变
 //   - 提供基于单调时钟的超时生命周期模型（PTO、Idle Timeout、Draining Timeout 3*PTO）
 //   - 维护连接内的所有活跃 Stream，提供按 StreamId 的多路复用查找
-//   - 导出 ConnectionTable（路由表实现已解耦至 connection_table.zig）
+//
+// 连接→报文的 CID 路由由 engine 侧的 ConnectionMap 负责，本文件不再导出路由表。
 const std = @import("std");
 const stream_mod = @import("stream.zig");
 const Stream = stream_mod.Stream;
 const trait = @import("../engine/trait.zig");
 pub const ConnectionId = trait.ConnectionId;
 pub const RemoteAddr = trait.RemoteAddr;
-
-pub const connection_table = @import("connection_table.zig");
-pub const ConnectionTable = connection_table.ConnectionTable;
 
 /// QUIC 连接六态状态机（RFC 9000 §5）
 pub const ConnectionState = enum {
@@ -58,9 +56,9 @@ pub fn isValidTransition(from: ConnectionState, to: ConnectionState) bool {
 /// 定时器超时动作类型
 pub const TimeoutAction = enum {
     none,
-    send_probe,      // PTO 触发探测重传
-    enter_draining,  // closing 窗口耗尽进入 draining
-    close_idle,      // 空闲超时关闭连接
+    send_probe, // PTO 触发探测重传
+    enter_draining, // closing 窗口耗尽进入 draining
+    close_idle, // 空闲超时关闭连接
     destroy_drained, // draining 周期（3*PTO）结束，彻底销毁
 };
 
@@ -87,13 +85,13 @@ pub const Connection = struct {
 
     // RFC 9000 / RFC 9002 定时器与 RTT 状态
     idle_timeout_ns: i128 = 30_000_000_000, // 30 秒默认空闲超时 (RFC 9000 §10.1)
-    pto_ns: i128 = 1_000_000_000,          // 1 秒初始探测超时 PTO (RFC 9002 §6.2.1)
-    pto_count: u32 = 0,                     // 连续 PTO 触发次数（指数退避）
-    pto_deadline_ns: ?i128 = null,          // 当前待触发的 PTO 截止时间
-    closing_deadline_ns: ?i128 = null,      // closing 状态截止时间
-    draining_deadline_ns: ?i128 = null,     // draining 状态截止时间 (3 * PTO)
-    rtt_ns: i128 = 100_000_000,             // 平滑 RTT 预估值（默认 100ms）
-    rtt_var_ns: i128 = 50_000_000,          // RTT 方差预估值（默认 50ms）
+    pto_ns: i128 = 1_000_000_000, // 1 秒初始探测超时 PTO (RFC 9002 §6.2.1)
+    pto_count: u32 = 0, // 连续 PTO 触发次数（指数退避）
+    pto_deadline_ns: ?i128 = null, // 当前待触发的 PTO 截止时间
+    closing_deadline_ns: ?i128 = null, // closing 状态截止时间
+    draining_deadline_ns: ?i128 = null, // draining 状态截止时间 (3 * PTO)
+    rtt_ns: i128 = 100_000_000, // 平滑 RTT 预估值（默认 100ms）
+    rtt_var_ns: i128 = 50_000_000, // RTT 方差预估值（默认 50ms）
 
     // 用户业务上下文指针（供应用层挂载 RequestContext 等）
     user_data: ?*anyopaque = null,
@@ -108,18 +106,20 @@ pub const Connection = struct {
     // 活跃 H3 请求流 ID 队列：仅包含有待解析 HTTP/3 请求的流 ID，避免全量遍历 streams
     h3_pending_streams: std.ArrayListUnmanaged(i64) = .{ .items = &.{}, .capacity = 0 },
 
+    /// H3 队列双缓冲的另一半：drainH3PendingStreams 交换出来的快照缓冲区。
+    /// 由 finishH3PendingDrain 归还（只置 len，保留 capacity 复用）。
+    /// 之所以不能"返回 items 后把队列置空"：那会把已分配缓冲区所有权丢弃，
+    /// 每轮 drain 泄漏一块堆内存（见测试 "drainH3PendingStreams 不泄漏缓冲区"）。
+    h3_drained_streams: std.ArrayListUnmanaged(i64) = .{ .items = &.{}, .capacity = 0 },
+
     // 活跃 TX 流队列：仅包含有待发数据的流 ID，writePacket 仅扫描此队列替代全量遍历
     // tx_stream_rotate_idx 实现轮转调度（round-robin），避免低 ID 流饥饿
     tx_pending_streams: std.ArrayListUnmanaged(i64) = .{ .items = &.{}, .capacity = 0 },
     tx_stream_rotate_idx: usize = 0,
 
-    // 连接迁移验证状态（RFC 9000 §9.3）
-    // PATH_CHALLENGE 发送后等待 PATH_RESPONSE
-    path_challenge_pending: bool = false,
-    /// PATH_CHALLENGE 携带的 8 字节随机数据
-    path_challenge_data: [8]u8 = [_]u8{0} ** 8,
-    /// 新路径验证完成的时间戳
-    path_validated_ns: ?i128 = null,
+    /// 三条活跃队列入队失败（分配耗尽）的累计次数。
+    /// 队列丢弃必须可观测：静默 catch{} 会让"流失联"这种硬故障只表现为响应不发送。
+    pending_queue_drops: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -149,6 +149,7 @@ pub const Connection = struct {
         self.streams.deinit();
         self.closed_stream_ids.deinit(self.allocator);
         self.h3_pending_streams.deinit(self.allocator);
+        self.h3_drained_streams.deinit(self.allocator);
         self.tx_pending_streams.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -191,9 +192,15 @@ pub const Connection = struct {
     pub fn markStreamClosed(self: *Connection, stream_id: i64) void {
         if (self.getStream(stream_id)) |s| {
             if (s.is_closed_queued) return;
+            // 次序即正确性：入队成功后才置 flag。先置 flag 再 append 的话，一次分配
+            // 失败就让 flag 永久为真而队列里没有这个 ID —— 该流既不会被驱动也不会被
+            // 回收（僵尸流），后续 mark 还会被 flag 短路，永无补救机会。
+            self.closed_stream_ids.append(self.allocator, stream_id) catch {
+                self.pending_queue_drops +|= 1;
+                return;
+            };
             s.is_closed_queued = true;
         }
-        self.closed_stream_ids.append(self.allocator, stream_id) catch {};
     }
 
     /// 清理所有已关闭且无待发数据的流（从 closed_stream_ids 队列消费）
@@ -226,68 +233,53 @@ pub const Connection = struct {
         }
     }
 
-    /// 生成并发送 PATH_CHALLENGE（RFC 9000 §9.3）
-    /// 返回 8 字节随机挑战数据，应用层应将其封装在 QUIC PATH_CHALLENGE 帧中发送
-    pub fn initiatePathChallenge(self: *Connection) [8]u8 {
-        _ = std.os.linux.getrandom(&self.path_challenge_data, self.path_challenge_data.len, 0);
-        self.path_challenge_pending = true;
-        return self.path_challenge_data;
-    }
-
-    /// 验证收到的 PATH_RESPONSE 是否匹配待验证的 PATH_CHALLENGE（RFC 9000 §9.3）
-    pub fn handlePathResponse(self: *Connection, response_data: [8]u8) bool {
-        if (!self.path_challenge_pending) return false;
-        if (!std.mem.eql(u8, &self.path_challenge_data, &response_data)) return false;
-        self.path_challenge_pending = false;
-        self.path_validated_ns = blk: {
-            var ts: std.c.timespec = undefined;
-            if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0) {
-                break :blk @as(i128, @as(i64, ts.sec) * 1_000_000_000 + ts.nsec);
-            }
-            break :blk 0;
-        };
-        return true;
-    }
-
-    /// 处理收到的 PATH_CHALLENGE（RFC 9000 §9.3）
-    /// 应用层应立即回复 PATH_RESPONSE 帧携带相同的 8 字节数据
-    pub fn handlePathChallenge(challenge_data: [8]u8) [8]u8 {
-        return challenge_data; // Echo back
-    }
-
-    /// 检查连接迁移路径验证是否完成
-    pub fn isPathValidated(self: *const Connection) bool {
-        return self.path_validated_ns != null and !self.path_challenge_pending;
-    }
-
     /// 标记流有待发数据，加入活跃 TX 流队列（O(1) 标志位去重）
     pub fn markStreamTxPending(self: *Connection, stream_id: i64) void {
         if (self.getStream(stream_id)) |s| {
             if (s.is_tx_pending) return;
+            self.tx_pending_streams.append(self.allocator, stream_id) catch {
+                self.pending_queue_drops +|= 1;
+                return; // 不置 flag：下轮有数据时会重新入队
+            };
             s.is_tx_pending = true;
         }
-        self.tx_pending_streams.append(self.allocator, stream_id) catch {};
     }
 
     /// 标记流有待解析的 HTTP/3 请求数据，加入活跃 H3 流队列（O(1) 标志位去重）
     pub fn markH3StreamPending(self: *Connection, stream_id: i64) void {
         if (self.getStream(stream_id)) |s| {
             if (s.is_h3_pending) return;
+            self.h3_pending_streams.append(self.allocator, stream_id) catch {
+                self.pending_queue_drops +|= 1;
+                return;
+            };
             s.is_h3_pending = true;
         }
-        self.h3_pending_streams.append(self.allocator, stream_id) catch return;
     }
 
-    /// 消费并清空活跃 H3 流队列（处理后调用，重置队列并清除标志位）
+    /// 取出本轮待处理的 H3 流 ID 快照（双缓冲交换，零分配零泄漏）。
+    ///
+    /// 契约：返回切片在 `finishH3PendingDrain()` 之前有效且只读；
+    /// 调用方必须在处理完（含错误返回路径，建议用 defer）后调用 finish，
+    /// 否则下一轮 drain 会触发断言（防止快照被遗忘后缓冲持续累积）。
     pub fn drainH3PendingStreams(self: *Connection) []const i64 {
-        const items = self.h3_pending_streams.items;
-        for (items) |sid| {
+        std.debug.assert(self.h3_drained_streams.items.len == 0); // 上一轮快照必须已归还
+        for (self.h3_pending_streams.items) |sid| {
             if (self.getStream(sid)) |s| {
                 s.is_h3_pending = false;
             }
         }
-        self.h3_pending_streams = .{ .items = &.{}, .capacity = 0 };
-        return items;
+        // 交换两个缓冲区：pending 拿到上一轮已置空的缓冲（复用其 capacity），
+        // drained 持有本轮快照。
+        const pending = self.h3_pending_streams;
+        self.h3_pending_streams = self.h3_drained_streams;
+        self.h3_drained_streams = pending;
+        return self.h3_drained_streams.items;
+    }
+
+    /// 归还 H3 快照缓冲区（只清空长度，保留 capacity 供下轮复用）
+    pub fn finishH3PendingDrain(self: *Connection) void {
+        self.h3_drained_streams.items.len = 0;
     }
 
     /// 轮转获取下一个有待发数据的流 ID，同时清理已无数据的流
@@ -371,15 +363,6 @@ pub const Connection = struct {
     pub fn cancelPto(self: *Connection) void {
         self.pto_deadline_ns = null;
         self.pto_count = 0;
-    }
-
-    /// 基于采样 RTT 更新平滑 RTT 与 PTO 估算（RFC 9002 §5.3）
-    pub fn updateRtt(self: *Connection, sample_rtt_ns: i128) void {
-        if (sample_rtt_ns <= 0) return;
-        const diff = @abs(self.rtt_ns - sample_rtt_ns);
-        self.rtt_var_ns = @divTrunc(self.rtt_var_ns * 3 + @as(i128, @intCast(diff)), 4);
-        self.rtt_ns = @divTrunc(self.rtt_ns * 7 + sample_rtt_ns, 8);
-        self.pto_ns = self.rtt_ns + @max(self.rtt_var_ns * 4, 1_000_000);
     }
 
     /// 获取连接下一次需要唤醒的最近截止时间戳
@@ -516,7 +499,7 @@ test "Connection timer PTO and idle timeout drivers" {
     defer conn.deinit();
 
     conn.idle_timeout_ns = 5_000_000_000; // 5s idle timeout
-    conn.pto_ns = 200_000_000;            // 200ms PTO
+    conn.pto_ns = 200_000_000; // 200ms PTO
 
     // 调度 PTO
     conn.schedulePto(now);
@@ -565,31 +548,66 @@ test "Connection draining 3*PTO quiet destruction" {
     try std.testing.expectEqual(ConnectionState.closed, conn.state);
 }
 
-test "PATH_CHALLENGE / PATH_RESPONSE validation" {
-    const conn = try Connection.init(std.testing.allocator, .{ .len = 8, .data = [_]u8{1} ** 20 }, .{ .len = 8, .data = [_]u8{2} ** 20 }, .{ .ip = 0, .port = 0 }, 0);
+test "drainH3PendingStreams 不泄漏缓冲区（双缓冲容量复用）" {
+    // 1000 轮 mark→drain→finish：任何一轮丢弃缓冲都会被 testing.allocator 报为泄漏
+    const conn = try Connection.init(
+        std.testing.allocator,
+        .{ .len = 8, .data = [_]u8{1} ** 20 },
+        .{ .len = 8, .data = [_]u8{2} ** 20 },
+        .{},
+        0,
+    );
     defer conn.deinit();
 
-    // 初始状态：未验证
-    try std.testing.expect(!conn.isPathValidated());
+    var k: i64 = 0;
+    while (k < 7) : (k += 1) {
+        _ = try conn.getOrCreateStream(k);
+    }
 
-    // 发起 PATH_CHALLENGE
-    const challenge = conn.initiatePathChallenge();
-    try std.testing.expect(conn.path_challenge_pending);
-    try std.testing.expect(!conn.isPathValidated());
-
-    // 收到不匹配的 PATH_RESPONSE
-    const wrong_response: [8]u8 = [_]u8{0xFF} ** 8;
-    try std.testing.expect(!conn.handlePathResponse(wrong_response));
-    try std.testing.expect(!conn.isPathValidated());
-
-    // 收到匹配的 PATH_RESPONSE
-    try std.testing.expect(conn.handlePathResponse(challenge));
-    try std.testing.expect(!conn.path_challenge_pending);
-    try std.testing.expect(conn.isPathValidated());
+    var i: usize = 0;
+    while (i < 1000) : (i += 1) {
+        conn.markH3StreamPending(@intCast(i % 7));
+        const snapshot = conn.drainH3PendingStreams();
+        try std.testing.expect(snapshot.len > 0);
+        conn.finishH3PendingDrain();
+        // 队列必须已可继续 append（capacity 来自复用缓冲）
+        try std.testing.expectEqual(@as(usize, 0), conn.h3_pending_streams.items.len);
+    }
 }
 
-test "PATH_CHALLENGE echo" {
-    const challenge_data: [8]u8 = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
-    const response = Connection.handlePathChallenge(challenge_data);
-    try std.testing.expectEqualSlices(u8, &challenge_data, &response);
+test "mark* 入队失败不得置 flag（否则该流永久失联）" {
+    const conn = try Connection.init(
+        std.testing.allocator,
+        .{ .len = 8, .data = [_]u8{1} ** 20 },
+        .{ .len = 8, .data = [_]u8{2} ** 20 },
+        .{},
+        0,
+    );
+    defer conn.deinit();
+    const s = try conn.getOrCreateStream(0);
+
+    // 零预算分配器：模拟三条队列 append 失败
+    var backing: [0]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    const original = conn.allocator;
+    conn.allocator = fba.allocator();
+    conn.markStreamTxPending(0);
+    conn.markH3StreamPending(0);
+    conn.markStreamClosed(0);
+    conn.allocator = original;
+
+    try std.testing.expect(!s.is_tx_pending);
+    try std.testing.expect(!s.is_h3_pending);
+    try std.testing.expect(!s.is_closed_queued);
+    try std.testing.expectEqual(@as(usize, 0), conn.tx_pending_streams.items.len);
+    try std.testing.expectEqual(@as(usize, 0), conn.h3_pending_streams.items.len);
+    try std.testing.expectEqual(@as(usize, 0), conn.closed_stream_ids.items.len);
+    try std.testing.expectEqual(@as(u64, 3), conn.pending_queue_drops);
+
+    // flag 未被脏置位短路：分配恢复后按正常次序（write → mark）该流重新可被驱动
+    _ = try s.write("retry");
+    conn.markStreamTxPending(0);
+    try std.testing.expect(s.is_tx_pending);
+    try std.testing.expectEqual(@as(usize, 1), conn.tx_pending_streams.items.len);
+    try std.testing.expectEqual(@as(i64, 0), conn.getNextTxStream().?);
 }

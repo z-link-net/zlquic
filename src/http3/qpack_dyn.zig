@@ -33,25 +33,25 @@ pub const DynEntry = struct {
     size: u32 = 0,
 };
 
-    /// QPACK 动态表状态机
-    ///
-    /// 单线程使用（一个连接对应一个，回调不重入）。
-    /// 若为 null，表示不使用动态表（静态表 only 模式）。
-    pub const DynTable = struct {
-        /// 环形缓冲区：entries[insert_count % MAX_ENTRIES] 为最新插入
-        entries: [MAX_ENTRIES]DynEntry = [_]DynEntry{.{}} ** MAX_ENTRIES,
-        /// 已插入条目总数（RFC 9204 Insert Count）
-        insert_count: u64 = 0,
-        /// 当前表内字节数（含开销）
-        current_size: u32 = 0,
-        /// 表容量上限（由 SETTINGS 设置）
-        max_capacity: u32 = DEFAULT_MAX_TABLE_CAPACITY,
-        /// 已驱逐条目数（P2-2: 用于计算实际有效表长）
-        drained_count: u64 = 0,
-        /// 用于释放 encoder stream 分配的字符串
-        allocator: std.mem.Allocator = std.heap.page_allocator,
-        /// 已分配的字符串列表（deinit 时统一释放）
-        allocated: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
+/// QPACK 动态表状态机
+///
+/// 单线程使用（一个连接对应一个，回调不重入）。
+/// 若为 null，表示不使用动态表（静态表 only 模式）。
+pub const DynTable = struct {
+    /// 环形缓冲区：entries[insert_count % MAX_ENTRIES] 为最新插入
+    entries: [MAX_ENTRIES]DynEntry = [_]DynEntry{.{}} ** MAX_ENTRIES,
+    /// 已插入条目总数（RFC 9204 Insert Count）
+    insert_count: u64 = 0,
+    /// 当前表内字节数（含开销）
+    current_size: u32 = 0,
+    /// 表容量上限（由 SETTINGS 设置）
+    max_capacity: u32 = DEFAULT_MAX_TABLE_CAPACITY,
+    /// 已驱逐条目数（P2-2: 用于计算实际有效表长）
+    drained_count: u64 = 0,
+    /// 用于释放 encoder stream 分配的字符串
+    allocator: std.mem.Allocator = std.heap.page_allocator,
+    /// 已分配的字符串列表（deinit 时统一释放）
+    allocated: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
 
     /// 计算条目大小：name.len + value.len + 32（RFC 9204 §3.2.1）
     fn entrySize(name: []const u8, value: []const u8) u32 {

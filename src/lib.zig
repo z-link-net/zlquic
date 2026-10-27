@@ -17,7 +17,6 @@ pub const engine = struct {
 
 pub const quic = struct {
     pub const connection = @import("quic/connection.zig");
-    pub const connection_table = @import("quic/connection_table.zig");
     pub const stream = @import("quic/stream.zig");
 };
 
@@ -31,14 +30,14 @@ pub const http3 = struct {
 
 pub const transport = @import("transport.zig");
 pub const config = @import("config.zig");
-pub const @"error" = @import("error.zig");
 pub const errors = @import("errors.zig");
 pub const QuicError = errors.QuicError;
-pub const AmplificationLimit = errors.AmplificationLimit;
 pub const logging = @import("logging.zig");
-pub const retry_buffer = @import("retry_buffer.zig");
-pub const native_engine = @import("native_engine.zig");
-pub const zero_rtt = @import("zero_rtt.zig");
+// 已删除的死模块（无任何调用方，保留只会给出"功能已实现"的错觉）：
+//   retry_buffer.zig   —— Retry 报文缓冲：Retry 由 ngtcp2 内部处理
+//   zero_rtt.zig       —— 0-RTT：zlquic 无 early data 路径，ngtcp2 侧也未开启
+//   native_engine.zig  —— 自研引擎骨架：实际引擎只有 ngtcp2 一条实现
+//   connection_table.zig —— 连接路由表：engine 用自身 ConnectionMap，未引用此表
 
 test {
     std.testing.refAllDecls(@This());
@@ -49,7 +48,6 @@ test {
     _ = @import("engine/ngtcp2/engine.zig");
     _ = @import("quic/stream.zig");
     _ = @import("quic/connection.zig");
-    _ = @import("quic/connection_table.zig");
     _ = @import("http3/qpack.zig");
     _ = @import("http3/server.zig");
     _ = @import("http3/client.zig");
@@ -58,7 +56,4 @@ test {
     _ = @import("tls_provider.zig");
     _ = @import("errors.zig");
     _ = @import("logging.zig");
-    _ = @import("retry_buffer.zig");
-    _ = @import("native_engine.zig");
-    _ = @import("zero_rtt.zig");
 }

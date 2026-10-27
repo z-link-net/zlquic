@@ -99,66 +99,9 @@ pub const QuicError = enum(u64) {
     }
 };
 
-/// P2-9: 合并原 error.zig 的 Zig error set，消除同名歧义
-/// 用于 catch 路径的错误处理（与 QuicError enum 互补）
-pub const QuicErrorSet = error{
-    HandshakeFailed,
-    ConnectionClosed,
-    StreamLimitExceeded,
-    InvalidPacket,
-    ProtocolViolation,
-    InternalError,
-    Ngtcp2InitFailed,
-    CryptoInitFailed,
-    WouldBlock,
-    OutOfMemory,
-    BadFd,
-    ConnectionResetByPeer,
-    NotSupported,
-};
-
-/// Initial 报文放大限制状态（RFC 9000 §8.1）
-/// 服务端在收到客户端完成握手前，发送的数据不能超过接收数据的 3 倍
-pub const AmplificationLimit = struct {
-    /// 接收到的字节数
-    bytes_recv: u64 = 0,
-    /// 已发送的字节数
-    bytes_sent: u64 = 0,
-    /// 放大倍数限制（RFC 9000 §8.1: 3 倍）
-    const AMPLIFICATION_FACTOR: u64 = 3;
-
-    /// 检查是否允许发送更多数据
-    pub fn canSend(self: *const AmplificationLimit, additional_bytes: u64) bool {
-        return self.bytes_sent + additional_bytes <= self.bytes_recv * AMPLIFICATION_FACTOR;
-    }
-
-    /// 记录接收到的字节数
-    pub fn recordRecv(self: *AmplificationLimit, n: u64) void {
-        self.bytes_recv += n;
-    }
-
-    /// 记录已发送的字节数
-    pub fn recordSend(self: *AmplificationLimit, n: u64) void {
-        self.bytes_sent += n;
-    }
-
-    /// 返回剩余可发送字节数
-    pub fn remainingSendBudget(self: *const AmplificationLimit) u64 {
-        const budget = self.bytes_recv * AMPLIFICATION_FACTOR;
-        return if (budget > self.bytes_sent) budget - self.bytes_sent else 0;
-    }
-
-    /// 检查是否触发放大限制并输出告警日志
-    pub fn checkAndWarn(self: *const AmplificationLimit) bool {
-        if (self.bytes_sent >= self.bytes_recv * AMPLIFICATION_FACTOR) {
-            std.log.warn("[AMPLIFICATION] Anti-amplification limit reached: sent={} bytes, recv={} bytes, budget exhausted", .{
-                self.bytes_sent, self.bytes_recv,
-            });
-            return true; // 限制生效
-        }
-        return false;
-    }
-};
+// RFC 9000 §8.1 的 Initial 反放大限制由 ngtcp2 内部实现并在写包时强制执行
+// （见 ngtcp2_conn_writev_stream 的 transmission limit 语义），因此此处不再保留
+// 一份"看起来能配但数据路径从不查询"的自建计数器结构。
 
 // ============================================================================
 // 单元测试
@@ -168,22 +111,4 @@ test "QuicError description" {
     try std.testing.expectEqualStrings("No error", QuicError.no_error.description());
     try std.testing.expectEqualStrings("Protocol violation", QuicError.protocol_violation.description());
     try std.testing.expectEqualStrings("QPACK decompression failed", QuicError.qpack_decompression_failed.description());
-}
-
-test "AmplificationLimit basic" {
-    var lim = AmplificationLimit{};
-    lim.recordRecv(1000);
-    try std.testing.expect(lim.canSend(2999)); // 3*1000 = 3000, 2999 < 3000
-    try std.testing.expect(!lim.canSend(3001)); // 3001 > 3000
-    lim.recordSend(3000);
-    try std.testing.expectEqual(@as(u64, 0), lim.remainingSendBudget());
-}
-
-test "AmplificationLimit checkAndWarn" {
-    var lim = AmplificationLimit{};
-    lim.recordRecv(100);
-    lim.recordSend(300);
-    try std.testing.expect(lim.checkAndWarn()); // 300 >= 300, 限制生效
-    lim.recordRecv(100); // recv = 200, budget = 600
-    try std.testing.expect(!lim.checkAndWarn()); // 300 < 600, 限制不生效
 }

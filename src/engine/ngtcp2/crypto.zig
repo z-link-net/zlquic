@@ -33,15 +33,6 @@ pub const HpCtxWrapper = struct {
     hp_ctx: cp.HpCtx,
 };
 
-/// 设置默认 CryptoProvider（仅用于 zlbench 等不使用引擎封装的场景）
-/// 在引擎模式（Ngtcp2Engine）下不再需要调用此函数
-pub var default_crypto: ?cp.CryptoProvider = null;
-
-/// 注册 CryptoProvider（向后兼容：zlbench 客户端模式仍需调用）
-pub fn setCryptoProvider(provider: cp.CryptoProvider) void {
-    default_crypto = provider;
-}
-
 // ============================================================================
 // ngtcp2 回调实现 — 通过 CryptoProvider 接口委托 zlcore
 // ============================================================================
@@ -159,9 +150,9 @@ pub fn deleteCryptoAeadCtxCallback(
     const wrapper: *AeadCtxWrapper = @ptrCast(@alignCast(aead_ctx.*.native_handle));
     wrapper.provider.aeadDestroy(wrapper.aead_ctx);
 
-    // 使用 default_crypto 的 allocator 释放 wrapper（与 createAeadCtx 配对）
-    // wrapper 是通过 allocator.create() 分配的，但回调中没有 allocator。
-    // 方案：使用 C stdlib free（因为 wrapper 由 allocator.create 分配，底层是 malloc）
+    // 与 createAeadCtxAlgo 严格配对：该 wrapper 由 c_malloc 分配（ngtcp2 的
+    // delete_crypto_aead_ctx 回调拿不到 Zig allocator，故整条生命周期只用 C 堆），
+    // 这里用 free 释放。分配/释放实现只允许成对修改，混用 Zig allocator 会破坏堆一致性。
     c_free(@ptrCast(wrapper));
     aead_ctx.*.native_handle = null;
 }
@@ -266,7 +257,9 @@ pub fn createHpCtx(
     };
 }
 
-/// C stdlib malloc（用于分配 wrapper，因为回调中 delete 需要 free）
+/// C stdlib malloc —— 仅用于 AeadCtxWrapper / HpCtxWrapper 这类
+/// "由 ngtcp2 持有、只能在 delete_* 回调里释放" 的小对象。
+/// 契约：这些结构的分配与释放必须都走 C 堆；Zig allocator 分配的对象绝不进入这里。
 extern "c" fn malloc(size: usize) ?*anyopaque;
 
 fn c_malloc(size: usize) ?*anyopaque {

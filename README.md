@@ -131,7 +131,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 ## 依赖
 
 - **Zig**: >= 0.16.0
-- **ngtcp2**: 系统库（仅 hybrid 模式，QUIC 协议库）
+- **ngtcp2**: 系统库（仅 hybrid 模式，QUIC 协议库）；CI 与本地统一用 `./scripts/install_ngtcp2.sh` 安装钉死的 v1.25.0（发行版包版本过旧）
 - **不依赖 OpenSSL**: 加密通过 CryptoProvider 由 zlcore 注入
 - **不依赖 zlcore**: 依赖方向已反转，zlcore 引用 zlquic
 
@@ -141,7 +141,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 # 本地 fail-closed 门禁（改动必跑：静态检查 + 全量回归 + 99项QPACK覆盖 + Huffman填充校验 + 边界审计）
 ./scripts/ci_gate.sh
 
-# 运行全量单元与协议测试 (47 tests：QPACK 99 项全表 roundtrip + 6-bit 边界 + 手工 AES-128-GCM NIST/FIPS KAT + std.crypto 差分 + config 边界)
+# 运行全量单元与协议测试 (91 tests：QPACK 99 项全表 roundtrip + 6-bit 边界 + 手工 AES-128-GCM NIST/FIPS KAT + std.crypto 差分 + config 边界)
 zig build test
 
 # 按关键词过滤测试
