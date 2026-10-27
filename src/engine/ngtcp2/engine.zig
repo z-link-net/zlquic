@@ -217,8 +217,8 @@ pub fn initNgtcp2Path(
     };
 }
 
-/// 单轮 TX 打包上界：一次 sendmmsg 最多带走的报文数。
-const TX_PKT_BATCH = 16;
+/// 单轮 TX 打包上界：一次 sendmmsg 最多带走的报文数（与底层 SHM 批量契约 64 对齐）。
+const TX_PKT_BATCH = 64;
 /// 单个 QUIC 数据报缓冲上限（沿用既有实现：每槽 1500 字节）。
 const TX_PKT_SIZE = 1500;
 

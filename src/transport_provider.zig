@@ -19,6 +19,12 @@ pub const UdpHandle = u64;
 pub const AddrFamily = trait_mod.AddrFamily;
 pub const RemoteAddr = trait_mod.RemoteAddr;
 
+/// 批量发送消息
+pub const BatchMsg = struct {
+    data: []const u8,
+    dst: RemoteAddr,
+};
+
 /// 接收到的数据报视图
 pub const UdpDatagram = struct {
     data: []const u8,
@@ -104,10 +110,16 @@ pub const TransportProvider = struct {
         /// 零拷贝直接接收数据报（可选）
         recvDatagram: ?*const fn (*anyopaque, UdpHandle) anyerror!UdpDatagram = null,
 
+        /// 批量接收数据报（可选，如用户态驱动的 RX 批量拉取）
+        recvBatch: ?*const fn (*anyopaque, UdpHandle, []UdpDatagram) anyerror!usize = null,
+
         /// 面向 RemoteAddr 的发送（可选）。
         /// 若实现则 engine 会优先使用此入口，支持 IPv4/IPv6 分发；
         /// 若未实现（null），engine 回退到 sendTo(dst_ip, dst_port, data)（v4-only 兼容路径）。
         sendToAddr: ?*const fn (*anyopaque, UdpHandle, RemoteAddr, []const u8) anyerror!usize = null,
+
+        /// 批量发送多个数据报（可选，如用户态驱动的 TX 批量推送或 GSO）
+        sendBatch: ?*const fn (*anyopaque, UdpHandle, []const BatchMsg) usize = null,
 
         /// 刷出发送队列或通知对端（可选，如用户态驱动的 eventfd 通知）
         flushTx: ?*const fn (*anyopaque, UdpHandle) void = null,
@@ -149,5 +161,18 @@ pub const TransportProvider = struct {
         if (self.vtable.flushTx) |f| {
             f(self.ptr, handle);
         }
+    }
+
+    /// 批量发送多个数据报
+    pub fn sendBatch(self: TransportProvider, handle: UdpHandle, msgs: []const BatchMsg) usize {
+        if (self.vtable.sendBatch) |f| {
+            return f(self.ptr, handle, msgs);
+        }
+        var sent: usize = 0;
+        for (msgs) |m| {
+            _ = self.sendToAddr(handle, m.dst, m.data) catch break;
+            sent += 1;
+        }
+        return sent;
     }
 };

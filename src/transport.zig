@@ -65,13 +65,10 @@ pub const UdpTransport = struct {
 
     const RECV_BUF_SIZE = 65536;
     /// 单次批量收包上界：把"每报文一次 recvfrom"摊薄成 1/N。
-    const RECV_BATCH = 8;
+    const RECV_BATCH = 64;
 
     /// GSO 批量发送消息
-    pub const BatchMsg = struct {
-        data: []const u8,
-        dst: transport_provider.RemoteAddr,
-    };
+    pub const BatchMsg = transport_provider.BatchMsg;
 
     pub fn initWithProvider(p: TransportProvider, port: u16) !UdpTransport {
         const handle = try p.open(port);
@@ -304,13 +301,7 @@ pub const UdpTransport = struct {
     /// 返回成功发送的数据报数量
     pub fn sendmmsgBatch(self: *UdpTransport, msgs: []const BatchMsg) usize {
         if (self.provider) |p| {
-            // provider 路径：逐个发送（provider 可能不支持 GSO）
-            var sent: usize = 0;
-            for (msgs) |m| {
-                _ = p.sendToAddr(self.udp_handle, m.dst, m.data) catch break;
-                sent += 1;
-            }
-            return sent;
+            return p.sendBatch(self.udp_handle, msgs);
         }
 
         // 原生路径：使用 sendmmsg 系统调用批量发送
@@ -468,6 +459,11 @@ pub const UdpTransport = struct {
     pub fn recvBatch(self: *UdpTransport, out: []UdpDatagramView) !usize {
         if (out.len == 0) return 0;
         if (self.provider) |p| {
+            if (p.vtable.recvBatch) |rb| {
+                const count = try rb(p.ptr, self.udp_handle, out);
+                if (count > 0) return count;
+                return error.WouldBlock;
+            }
             if (p.vtable.recvDatagram) |rd| {
                 out[0] = try rd(p.ptr, self.udp_handle);
                 return 1;
