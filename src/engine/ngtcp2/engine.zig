@@ -291,6 +291,9 @@ pub const Ngtcp2Engine = struct {
 
     pub const ResetRegistry = std.HashMap(AddrKey, [c.NGTCP2_STATELESS_RESET_TOKENLEN]u8, AddrKeyContext, std.hash_map.default_max_load_percentage);
 
+    /// 已关闭连接的 Stateless Reset 墓碑保留容量上限
+    pub const MAX_RESET_TOMBSTONES = 1024;
+
     /// 引擎级计数器（只增不清，供 zlstat / 日志 / 稳定性回归读取）。
     pub const EngineCounters = struct {
         /// 回注的 Stateless Reset 报文数
@@ -384,14 +387,17 @@ pub const Ngtcp2Engine = struct {
 
     /// Stateless Reset 登记表：对端地址 → 本端发放给它的 token（RFC 9000 §10.3）。
     /// 只有登记过的地址才会被回注复位报文，避免对任意源地址滥发。
-    /// 已知简化：同一远端地址并发多条连接时后登记者覆盖，撤销时按 token 比对，
-    /// 最坏情况是该地址暂时得不到复位应答（不影响正确性，只影响收敛速度）。
     reset_registry: ResetRegistry,
+
+    /// 已关闭连接的 Stateless Reset 墓碑环形缓存（保留最近 MAX_RESET_TOMBSTONES 条死连接 token 供重传复位）
+    reset_tombstones: [MAX_RESET_TOMBSTONES]?AddrKey = [_]?AddrKey{null} ** MAX_RESET_TOMBSTONES,
+    reset_tombstone_idx: usize = 0,
 
     /// 引擎级降级/丢弃计数：静默丢弃必须可观测，否则内存压力下的丢队列会永久隐身。
     counters: EngineCounters = .{},
 
-    // P0-2: tx_pkt_buf 移为 driveConnectionTx 局部栈分配，消除多连接并发竞争
+    /// 单连接 TX 驱动复用发送缓冲池（堆上 engine 持有，消除 96KB 栈分配溢出风险）
+    tx_pkt_pool: [TX_PKT_BATCH][TX_PKT_SIZE]u8 = undefined,
     // P1-4: QPACK 动态表按连接存储（惰性创建）
     // P2-12: RetryTracker 按连接存储（惰性创建）
 
@@ -643,9 +649,15 @@ pub const Ngtcp2Engine = struct {
 
             if (ctx.reset_token_registered) {
                 const key = AddrKey{ .addr = ctx.remote_addr };
-                if (self.reset_registry.get(key)) |stored| {
-                    if (std.mem.eql(u8, &stored, &ctx.reset_token)) _ = self.reset_registry.remove(key);
+                // 放入墓碑环形缓冲，保留最近 MAX_RESET_TOMBSTONES 个已关闭连接的复位 token。
+                // 淘汰最老墓碑以严格控制内存占用，同时确保死连接重传能收到 Stateless Reset 快速收敛。
+                if (self.reset_tombstones[self.reset_tombstone_idx]) |old_key| {
+                    if (!AddrKey.eql(old_key, key)) {
+                        _ = self.reset_registry.remove(old_key);
+                    }
                 }
+                self.reset_tombstones[self.reset_tombstone_idx] = key;
+                self.reset_tombstone_idx = (self.reset_tombstone_idx + 1) % MAX_RESET_TOMBSTONES;
                 ctx.reset_token_registered = false;
             }
 
@@ -1217,11 +1229,9 @@ pub const Ngtcp2Engine = struct {
 
         var drive = TxDrive{};
         const burst_limit = self.config.max_tx_burst;
-        // P0-2: 报文缓冲留在本帧栈上（不进引擎级共享缓冲区），避免多连接并发竞争；
-        // 性能-1: 按槽位成批写入，攒满一批后一次 sendmmsg 发出。max_tx_burst 默认 256，
-        // 逐个 sendto 时一个大响应就是 256 次 syscall；按 16 打包后同量数据只需 16 次。
-        // 24KB 栈开销只在单轮驱动内存在，writePacket 直接写进槽位，不额外 memcpy。
-        var pkt_pool: [TX_PKT_BATCH][TX_PKT_SIZE]u8 = undefined;
+        // 性能-1: 按槽位成批写入，攒满一批后一次 sendmmsg 发出。
+        // 复用 engine 级发送缓冲池（堆上持有），彻底消除 96KB 栈开销；writePacket 直接写进槽位，不额外 memcpy。
+        const pkt_pool = &self.tx_pkt_pool;
         var pkt_lens: [TX_PKT_BATCH]usize = undefined;
         const batch_cap = @min(TX_PKT_BATCH, burst_limit);
         var batch_len: usize = 0;
@@ -1231,7 +1241,7 @@ pub const Ngtcp2Engine = struct {
             batch_len += 1;
             if (batch_len < batch_cap) continue;
 
-            const flushed = flushTxPackets(sender, ctx.remote_addr, &pkt_pool, pkt_lens[0..batch_len]) catch |err| {
+            const flushed = flushTxPackets(sender, ctx.remote_addr, pkt_pool, pkt_lens[0..batch_len]) catch |err| {
                 self.peer_log.drive_tx_err.log(.err, "[QUIC_DRIVE_TX_ERR] sender.flush ip=0x{x} port={} family={any} queued={} failed: {any}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, ctx.remote_addr.family, batch_len, err });
                 return err;
             };
@@ -1252,7 +1262,7 @@ pub const Ngtcp2Engine = struct {
         // 收尾：不足一批的余量。走到这里 batch_len 只可能在"writePacket 已无更多报文"
         // 时非零（阻塞/截断两条 break 路径都在整批 flush 之后，batch_len 已归零）。
         if (batch_len > 0) {
-            const flushed = flushTxPackets(sender, ctx.remote_addr, &pkt_pool, pkt_lens[0..batch_len]) catch |err| {
+            const flushed = flushTxPackets(sender, ctx.remote_addr, pkt_pool, pkt_lens[0..batch_len]) catch |err| {
                 self.peer_log.drive_tx_err.log(.err, "[QUIC_DRIVE_TX_ERR] sender.flush_tail ip=0x{x} port={} family={any} queued={}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, ctx.remote_addr.family, batch_len });
                 return err;
             };
@@ -2514,6 +2524,37 @@ test "Stateless Reset：仅对已登记地址的足长报文回注，尾部 16 �
     // 5) 计数器：应答 1 次、跳过（1/2/4 三种闸门）至少 3 次
     try std.testing.expectEqual(@as(u64, 1), eng.counters.stateless_reset_sent);
     try std.testing.expect(eng.counters.stateless_reset_skipped >= 3);
+}
+
+test "Stateless Reset: closed connection token retained in tombstone cache" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const eng = try Ngtcp2Engine.init(arena.allocator(), Config{});
+    defer eng.deinit();
+
+    const cid = trait.ConnectionId.init(&[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const addr = trait.RemoteAddr{ .ip = 0x0a00_0005, .port = 4433 };
+    const tklen = c.NGTCP2_STATELESS_RESET_TOKENLEN;
+
+    // 建立并关闭连接模拟
+    const ctx = try eng.createConnectionCtx(cid, null, addr, null);
+    const issued_token = ctx.reset_token;
+
+    // 验证连接活跃时 token 已登记
+    try std.testing.expect(eng.reset_registry.get(.{ .addr = addr }) != null);
+
+    // 关闭连接：触发 tombstone 缓存转移，不直接丢失
+    eng.closeConnection(cid);
+    try std.testing.expectEqual(@as(usize, 0), eng.connections.count());
+
+    // 验证关闭后 token 仍在 tombstone 覆盖期内，收到无法关联的重传包时依然能生成 Stateless Reset
+    var in_buf: [1200]u8 = undefined;
+    @memset(&in_buf, 0x55);
+    var out: [1200 + tklen]u8 = undefined;
+    const n = eng.buildStatelessReset(&in_buf, addr, &out);
+    try std.testing.expect(n != null);
+    try std.testing.expectEqual(@as(usize, 1200), n.?);
+    try std.testing.expectEqualSlices(u8, &issued_token, out[n.? - tklen .. n.?]);
 }
 
 /// 只记账的 mock sender：driveConnectionTx 会调 flushTx，因此两个方法都必须存在，

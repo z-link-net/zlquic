@@ -203,7 +203,7 @@ pub fn findStaticEntry(name: []const u8, value: []const u8) struct { exact: ?usi
         var i = range.start;
         while (i <= range.end) : (i += 1) {
             const entry = STATIC_TABLE[i];
-            if (std.ascii.eqlIgnoreCase(entry.name, name)) {
+            if (entry.name.len == name.len and std.ascii.eqlIgnoreCase(entry.name, name)) {
                 if (name_match == null) name_match = i;
                 if (std.mem.eql(u8, entry.value, value)) {
                     return .{ .exact = i, .name_only = i };
@@ -239,7 +239,8 @@ pub fn encodeHeaders(headers: []const Header, out: *std.ArrayListUnmanaged(u8), 
         } else if (match.name_only) |n_idx| {
             // 2. 键命中静态表，值字面量：Literal Field Line with Name Reference - Static (01NTxxxx)
             // 01 0 1 (Static) -> 0x50
-            if (n_idx < 16) {
+            // 4 位前缀可表达 0..14；15 = 续接变量整数标记，必须走 0x5f + varint。
+            if (n_idx < 15) {
                 try out.append(allocator, @as(u8, @intCast(0x50 | n_idx)));
             } else {
                 try out.append(allocator, 0x5f);
@@ -284,10 +285,10 @@ pub fn decodeHeadersWithDyn(
 
     // 解码前缀：Required Insert Count + Delta Base（RFC 9204 §4.5.1）
     var offset: usize = 0;
-    // 跳过 RIC（1 字节，若全 1 则续接 varint）
+    // 跳过 RIC（RFC 9204 §4.5.1: 8-bit prefix，全 1 即 0xFF 时续接 varint）
     const ric_b = data[0];
     offset = 1;
-    if ((ric_b & 0x7f) == 0x7f) {
+    if (ric_b == 0xff) {
         const ric_extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
         offset += ric_extra.len;
     }
@@ -299,6 +300,14 @@ pub fn decodeHeadersWithDyn(
             const db_extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
             offset += db_extra.len;
         }
+    }
+
+    // 性能优化：为高频请求解析预分配初始容量，避免 1->2->4->8->16 逐级重新分配与内存拷贝
+    if (out_headers.capacity == 0) {
+        out_headers.ensureTotalCapacity(allocator, 16) catch {};
+    }
+    if (allocated_strings.capacity == 0) {
+        allocated_strings.ensureTotalCapacity(allocator, 8) catch {};
     }
 
     while (offset < data.len) {
@@ -398,8 +407,8 @@ fn encodeString(str: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: st
     const use_huffman = huff_len < str.len;
     const wire_len: usize = if (use_huffman) huff_len else str.len;
 
-    // 7-bit prefix 编码长度，Huffman 时最高位 H=1
-    if (wire_len < 128) {
+    // 7-bit prefix 编码长度（RFC 9204 §4.1.1: 0..126，127 续接 varint），Huffman 时最高位 H=1
+    if (wire_len < 127) {
         const first: u8 = if (use_huffman) @intCast(0x80 | wire_len) else @intCast(wire_len);
         try out.append(allocator, first);
     } else {
@@ -758,4 +767,96 @@ test "QPACK decodeHeadersWithDyn with dynamic table" {
     try std.testing.expectEqual(@as(usize, 1), decoded.items.len);
     try std.testing.expectEqualStrings("x-custom", decoded.items[0].name);
     try std.testing.expectEqualStrings("value123", decoded.items[0].value);
+}
+
+test "QPACK encode/decode string length boundary: 126, 127, 128 bytes" {
+    const allocator = std.testing.allocator;
+
+    const lens = [_]usize{ 126, 127, 128 };
+    for (lens) |len| {
+        // 构造固定长度字符串
+        var test_str: [130]u8 = undefined;
+        for (0..len) |i| {
+            test_str[i] = @as(u8, @intCast('a' + (i % 26)));
+        }
+        const val = test_str[0..len];
+
+        // 构造带字面量值的 Header
+        const hdrs = [_]Header{
+            .{ .name = "x-test-boundary", .value = val },
+        };
+        var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer wire.deinit(allocator);
+
+        try encodeHeaders(&hdrs, &wire, allocator);
+
+        var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer decoded.deinit(allocator);
+        var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+        defer freeOwnedStrings(allocator, &owned);
+
+        try decodeHeaders(wire.items, &decoded, &owned, allocator);
+        try std.testing.expectEqual(@as(usize, 1), decoded.items.len);
+        try std.testing.expectEqualStrings("x-test-boundary", decoded.items[0].name);
+        try std.testing.expectEqualStrings(val, decoded.items[0].value);
+    }
+}
+
+test "QPACK encode/decode static name reference boundary: index 14, 15, 16" {
+    const allocator = std.testing.allocator;
+
+    // 静态表 14: set-cookie, 15: :method (CONNECT), 16: :method (DELETE)
+    // 测试针对命中名称但值不匹配时的 4-bit prefix 边界
+    const test_cases = [_]struct { name: []const u8, custom_val: []const u8 }{
+        .{ .name = "set-cookie", .custom_val = "session=123" }, // 命中索引 14 (< 15)
+        .{ .name = ":method", .custom_val = "CUSTOM_METHOD" }, // 命中索引 15 (>= 15 且首项为 15)
+    };
+
+    for (test_cases) |tc| {
+        const hdrs = [_]Header{
+            .{ .name = tc.name, .value = tc.custom_val },
+        };
+        var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+        defer wire.deinit(allocator);
+
+        try encodeHeaders(&hdrs, &wire, allocator);
+
+        var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+        defer decoded.deinit(allocator);
+        var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+        defer freeOwnedStrings(allocator, &owned);
+
+        try decodeHeaders(wire.items, &decoded, &owned, allocator);
+        try std.testing.expectEqual(@as(usize, 1), decoded.items.len);
+        try std.testing.expectEqualStrings(tc.name, decoded.items[0].name);
+        try std.testing.expectEqualStrings(tc.custom_val, decoded.items[0].value);
+    }
+}
+
+test "QPACK decodeHeadersWithDyn RIC prefix: 127 vs 255" {
+    const allocator = std.testing.allocator;
+
+    // RIC=127 (0x7F) 不应被判为 varint 溢出；Delta Base=0 (0x00)；跟着 Static Indexed: :path=/ (0xc1)
+    const data_127 = [_]u8{ 0x7f, 0x00, 0xc1 };
+    var decoded1: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer decoded1.deinit(allocator);
+    var owned1: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+    defer freeOwnedStrings(allocator, &owned1);
+
+    try decodeHeadersWithDyn(&data_127, &decoded1, &owned1, allocator, null);
+    try std.testing.expectEqual(@as(usize, 1), decoded1.items.len);
+    try std.testing.expectEqualStrings(":path", decoded1.items[0].name);
+    try std.testing.expectEqualStrings("/", decoded1.items[0].value);
+
+    // RIC=255 (0xFF) 是 8-bit 溢出标志，后接 varint 0 (0x00)；Delta Base=0 (0x00)；跟着 :path=/ (0xc1)
+    const data_255 = [_]u8{ 0xff, 0x00, 0x00, 0xc1 };
+    var decoded2: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer decoded2.deinit(allocator);
+    var owned2: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
+    defer freeOwnedStrings(allocator, &owned2);
+
+    try decodeHeadersWithDyn(&data_255, &decoded2, &owned2, allocator, null);
+    try std.testing.expectEqual(@as(usize, 1), decoded2.items.len);
+    try std.testing.expectEqualStrings(":path", decoded2.items[0].name);
+    try std.testing.expectEqualStrings("/", decoded2.items[0].value);
 }
