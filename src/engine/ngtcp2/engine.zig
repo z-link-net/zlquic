@@ -364,6 +364,9 @@ pub const Ngtcp2Engine = struct {
     callbacks: c.ngtcp2_callbacks,
     config: @import("../../config.zig").QuicConfig,
 
+    /// ConnectionContext 专用 Slab/MemoryPool 池化分配器
+    ctx_pool: std.heap.MemoryPool(ConnectionContext) = .empty,
+
     // 活跃 TX 连接队列：仅包含有待发送数据的连接，避免全量扫描
     tx_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
 
@@ -422,6 +425,7 @@ pub const Ngtcp2Engine = struct {
             .connections = ConnectionMap.init(allocator),
             .callbacks = undefined,
             .config = config,
+            .ctx_pool = .empty,
             .crypto_provider = crypto_provider,
             .owned_crypto_provider = null,
             .reset_registry = ResetRegistry.init(allocator),
@@ -509,9 +513,10 @@ pub const Ngtcp2Engine = struct {
                 ctx.quic_conn.?.deinit();
             }
             c.ngtcp2_conn_del(ctx.conn);
-            self.allocator.destroy(ctx);
+            self.ctx_pool.destroy(ctx);
         }
         self.connections.deinit();
+        self.ctx_pool.deinit(self.allocator);
         self.reset_registry.deinit();
         self.tx_pending_conns.deinit(self.allocator);
         self.expiry_pending_conns.deinit(self.allocator);
@@ -542,8 +547,8 @@ pub const Ngtcp2Engine = struct {
             return error.ConnectionTableFull;
         }
 
-        const ctx = try self.allocator.create(ConnectionContext);
-        errdefer self.allocator.destroy(ctx);
+        const ctx = try self.ctx_pool.create(self.allocator);
+        errdefer self.ctx_pool.destroy(ctx);
 
         var quic_conn = existing_quic_conn;
         var owned = false;
@@ -622,7 +627,7 @@ pub const Ngtcp2Engine = struct {
 
         if (rv != 0) {
             if (owned and quic_conn != null) quic_conn.?.deinit();
-            self.allocator.destroy(ctx);
+            self.ctx_pool.destroy(ctx);
             return error.Ngtcp2InitFailed;
         }
 
@@ -705,7 +710,7 @@ pub const Ngtcp2Engine = struct {
             }
             ctx.secondary_cids.deinit(self.allocator);
             c.ngtcp2_conn_del(ctx.conn);
-            self.allocator.destroy(ctx);
+            self.ctx_pool.destroy(ctx);
         }
     }
 
