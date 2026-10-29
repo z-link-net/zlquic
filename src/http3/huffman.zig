@@ -185,6 +185,39 @@ pub fn buildTrie() TrieTable {
 
 pub const TRIE: TrieTable = buildTrie();
 
+const FastRootEntry = struct {
+    sym: u16,
+    nbits: u8,
+};
+
+/// 8-bit 根节点快速查找表：利用 Comptime 预演 256 种字节前缀，当处于根节点时，
+/// 1 次数组查表直接命中 <= 8 位的常见符号，消除逐比特 Trie 树遍历与分支跳转。
+pub const FAST_ROOT: [256]FastRootEntry = blk: {
+    @setEvalBranchQuota(100000);
+    var table = [_]FastRootEntry{.{ .sym = 0xFFFF, .nbits = 0 }} ** 256;
+    for (0..256) |byte_val| {
+        const byte: u8 = @intCast(byte_val);
+        var curr: u16 = 0;
+        var bit_idx: usize = 8;
+        while (bit_idx > 0) {
+            bit_idx -= 1;
+            const shift: u3 = @intCast(bit_idx);
+            const bit: u1 = @truncate((byte >> shift) & 1);
+            curr = TRIE.nodes[curr].children[bit];
+            if (curr == 0) break;
+            const sym = TRIE.nodes[curr].sym;
+            if (sym != 0xFFFF) {
+                table[byte_val] = .{
+                    .sym = sym,
+                    .nbits = @intCast(8 - bit_idx),
+                };
+                break;
+            }
+        }
+    }
+    break :blk table;
+};
+
 /// RFC 7541 §5.2: 校验尾部填充节点是否属于合法的 EOS 前缀路径（全 1 且长度 <= 7 位）
 pub fn isValidPaddingNode(node: u16) bool {
     var n: u16 = 0;
@@ -208,6 +241,17 @@ pub fn decodeHuffman(src: []const u8, out: *std.ArrayListUnmanaged(u8), allocato
     for (src) |byte| {
         var bit_idx: usize = 8;
         while (bit_idx > 0) {
+            // 8-bit 表驱动快路径：当处于根节点且剩余 8 位完整时，单次查表直接命中 <= 8 位符号
+            if (curr == 0 and bit_idx == 8) {
+                const fast = FAST_ROOT[byte];
+                if (fast.nbits > 0) {
+                    if (fast.sym == 256) return error.EosInHuffmanString;
+                    out.appendAssumeCapacity(@as(u8, @truncate(fast.sym)));
+                    bit_idx -= fast.nbits;
+                    continue;
+                }
+            }
+
             bit_idx -= 1;
             const shift: u3 = @intCast(bit_idx);
             const bit: u1 = @truncate((byte >> shift) & 1);
