@@ -40,24 +40,83 @@ pub const PriorityField = struct {
     incremental: bool = false,
 };
 
-/// 解析 PRIORITY_UPDATE 帧 payload（RFC 9218 §2.2）
+/// 解析 PRIORITY_UPDATE 帧 payload（RFC 9218 §2.2 & §7.1）
 pub fn parsePriorityUpdate(payload: []const u8) !PriorityField {
     if (payload.len == 0) return error.IncompleteFrame;
     var pos: usize = 0;
     const id_res = try decodeVarInt(payload[pos..]);
     pos += id_res.len;
     var pf = PriorityField{ .element_id = id_res.val };
-    // 剩余字节为优先级字段值（RFC 9218 §2.3）
+    // 剩余字节为 Priority Field Value（RFC 9218 §2.2 / §7.1: ASCII 结构化字典）
     if (pos < payload.len) {
-        // urgency (varint) + incremental ('?1' 或 '?0')
-        const prio_res = try decodeVarInt(payload[pos..]);
-        pf.urgency = @intCast(@min(prio_res.val, 7));
-        pos += prio_res.len;
-        if (pos < payload.len and payload[pos] == 'i') {
-            pf.incremental = true;
-        }
+        parsePriorityFieldValue(payload[pos..], &pf);
     }
     return pf;
+}
+
+/// 解析 RFC 9218 §2 结构化字段字典（Structured Field Dictionary, RFC 8941）
+/// 支持 "u=5, i", "u=0", "i=?1", "i=?0", "u=3", 以及兼容历史二进制格式
+pub fn parsePriorityFieldValue(text: []const u8, pf: *PriorityField) void {
+    if (text.len == 0) return;
+
+    // 兼容历史遗留的纯数字格式（如果首字节 < 8 且无 '=' 或 'i'，当做旧二进制 urgency 读）
+    if (text[0] < 8 and std.mem.indexOfScalar(u8, text, '=') == null and std.mem.indexOfScalar(u8, text, 'i') == null) {
+        pf.urgency = text[0];
+        return;
+    }
+
+    var it = std.mem.tokenizeScalar(u8, text, ',');
+    while (it.next()) |raw_member| {
+        const member = std.mem.trim(u8, raw_member, " \t\r\n");
+        if (member.len == 0) continue;
+
+        if (std.mem.startsWith(u8, member, "u=")) {
+            const val_str = std.mem.trim(u8, member[2..], " \t");
+            if (val_str.len > 0 and val_str[0] >= '0' and val_str[0] <= '7') {
+                pf.urgency = @intCast(val_str[0] - '0');
+            }
+        } else if (std.mem.eql(u8, member, "i") or std.mem.eql(u8, member, "i=?1")) {
+            pf.incremental = true;
+        } else if (std.mem.eql(u8, member, "i=?0")) {
+            pf.incremental = false;
+        }
+    }
+}
+
+/// 编码 PRIORITY_UPDATE 帧（RFC 9218 §7.1）
+pub fn encodePriorityUpdate(
+    pf: PriorityField,
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    const frame_type = if (pf.element_type == 0)
+        FrameType.PRIORITY_UPDATE_REQUEST
+    else
+        FrameType.PRIORITY_UPDATE_PUSH;
+
+    var payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer payload.deinit(allocator);
+
+    try encodeVarInt(pf.element_id, &payload, allocator);
+
+    // ASCII 格式 Dictionary: "u={d}" / "u={d}, i" / "i"
+    var dict_buf: [16]u8 = undefined;
+    var dict_len: usize = 0;
+    if (pf.urgency != 3 and pf.incremental) {
+        const s = try std.fmt.bufPrint(&dict_buf, "u={d}, i", .{pf.urgency});
+        dict_len = s.len;
+    } else if (pf.urgency != 3) {
+        const s = try std.fmt.bufPrint(&dict_buf, "u={d}", .{pf.urgency});
+        dict_len = s.len;
+    } else if (pf.incremental) {
+        const s = try std.fmt.bufPrint(&dict_buf, "i", .{});
+        dict_len = s.len;
+    }
+    if (dict_len > 0) {
+        try payload.appendSlice(allocator, dict_buf[0..dict_len]);
+    }
+
+    try encodeFrame(frame_type, payload.items, out, allocator);
 }
 pub const StreamType = struct {
     pub const CONTROL: u64 = 0x00;
@@ -419,15 +478,33 @@ pub fn encodeSettingsFrame(
     out: *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
 ) !void {
+    var buf: [256]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
     var payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer payload.deinit(allocator);
-
+    var used_fba = true;
     for (settings) |s| {
-        try encodeVarInt(s.id, &payload, allocator);
-        try encodeVarInt(s.value, &payload, allocator);
+        encodeVarInt(s.id, &payload, fba.allocator()) catch {
+            used_fba = false;
+            break;
+        };
+        encodeVarInt(s.value, &payload, fba.allocator()) catch {
+            used_fba = false;
+            break;
+        };
+    }
+    if (used_fba) {
+        try encodeFrame(FrameType.SETTINGS, payload.items, out, allocator);
+        return;
     }
 
-    try encodeFrame(FrameType.SETTINGS, payload.items, out, allocator);
+    // 极大 settings 集合回退路径
+    var heap_payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer heap_payload.deinit(allocator);
+    for (settings) |s| {
+        try encodeVarInt(s.id, &heap_payload, allocator);
+        try encodeVarInt(s.value, &heap_payload, allocator);
+    }
+    try encodeFrame(FrameType.SETTINGS, heap_payload.items, out, allocator);
 }
 
 /// 解码 HTTP/3 SETTINGS 帧负载
@@ -620,23 +697,10 @@ pub fn encodeResponse(
     }
 
     // 3. 动态通用路径：用于任意状态码和自定义响应头
-    var headers_list: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
-    defer headers_list.deinit(allocator);
-
-    // 格式化状态码
-    var status_buf: [8]u8 = undefined;
-    const status_str = try std.fmt.bufPrint(&status_buf, "{d}", .{resp.status});
-    try headers_list.append(allocator, .{ .name = ":status", .value = status_str });
-
-    // 追加用户自定义响应头
-    for (resp.headers) |h| {
-        try headers_list.append(allocator, h);
-    }
-
-    // QPACK 压缩 HEADERS payload
+    // QPACK 压缩 HEADERS payload（流式编码前置 :status，消除中间 headers_list 堆分配）
     var qpack_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
     defer qpack_buf.deinit(allocator);
-    try qpack.encodeHeaders(headers_list.items, &qpack_buf, allocator);
+    try qpack.encodeResponseHeaders(resp.status, resp.headers, &qpack_buf, allocator);
 
     // 写入 HEADERS 帧
     try encodeFrame(FrameType.HEADERS, qpack_buf.items, out, allocator);
@@ -727,8 +791,12 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                     try body_acc.?.appendSlice(allocator, frame.payload);
                 }
             },
+            FrameType.SETTINGS, FrameType.GOAWAY, FrameType.CANCEL_PUSH, FrameType.MAX_PUSH_ID, FrameType.PRIORITY_UPDATE_REQUEST, FrameType.PRIORITY_UPDATE_PUSH => {
+                // RFC 9114 §7.2.4.1 / §7.2.6 / RFC 9218 §7.1: 控制类帧严禁出现在双向请求流上
+                return error.FrameUnexpected;
+            },
             else => {
-                // 未知/非请求帧（SETTINGS、CANCEL_PUSH 等）按 RFC 9114 §7.2.1 忽略
+                // RFC 9114 §7.2.1: 未知扩展帧类型必须忽略
             },
         }
     }
@@ -1114,12 +1182,67 @@ test "GOAWAY frame parse large ID" {
 }
 
 test "PRIORITY_UPDATE frame parse" {
-    // element_id = 0, urgency = 3 (default)
+    // 1. 兼容旧二进制格式
     const payload = [_]u8{ 0x00, 0x03 };
     const pf = try parsePriorityUpdate(&payload);
     try std.testing.expectEqual(@as(u64, 0), pf.element_id);
     try std.testing.expectEqual(@as(u8, 3), pf.urgency);
     try std.testing.expect(!pf.incremental);
+
+    // 2. RFC 9218 §2 标准 ASCII 字典: "u=5, i"
+    const p2 = "\x04u=5, i";
+    const pf2 = try parsePriorityUpdate(p2);
+    try std.testing.expectEqual(@as(u64, 4), pf2.element_id);
+    try std.testing.expectEqual(@as(u8, 5), pf2.urgency);
+    try std.testing.expect(pf2.incremental);
+
+    // 3. RFC 9218 §2 标准 ASCII 字典: "u=0"
+    const p3 = "\x08u=0";
+    const pf3 = try parsePriorityUpdate(p3);
+    try std.testing.expectEqual(@as(u64, 8), pf3.element_id);
+    try std.testing.expectEqual(@as(u8, 0), pf3.urgency);
+    try std.testing.expect(!pf3.incremental);
+
+    // 4. RFC 9218 §2 标准 ASCII 字典: "i=?1"
+    const p4 = "\x00i=?1";
+    const pf4 = try parsePriorityUpdate(p4);
+    try std.testing.expectEqual(@as(u64, 0), pf4.element_id);
+    try std.testing.expectEqual(@as(u8, 3), pf4.urgency); // 默认 3
+    try std.testing.expect(pf4.incremental);
+
+    // 5. 往返编解码验证
+    var out: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer out.deinit(std.testing.allocator);
+    try encodePriorityUpdate(.{ .element_id = 12, .urgency = 2, .incremental = true }, &out, std.testing.allocator);
+    const decoded_fr = try decodeFrame(out.items);
+    try std.testing.expectEqual(FrameType.PRIORITY_UPDATE_REQUEST, decoded_fr.frame_type);
+    const pf_rt = try parsePriorityUpdate(decoded_fr.payload);
+    try std.testing.expectEqual(@as(u64, 12), pf_rt.element_id);
+    try std.testing.expectEqual(@as(u8, 2), pf_rt.urgency);
+    try std.testing.expect(pf_rt.incremental);
+}
+
+test "parseRequest 拒绝在双向请求流上出现控制帧 (RFC 9114 §7.2.4.1 / H3_FRAME_UNEXPECTED)" {
+    const allocator = std.testing.allocator;
+    // 构造合法的 HEADERS 帧，后面非法插入 SETTINGS 帧
+    var req_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer req_buf.deinit(allocator);
+
+    var hdr: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer hdr.deinit(allocator);
+    try hdr.append(allocator, .{ .name = ":method", .value = "GET" });
+    try hdr.append(allocator, .{ .name = ":path", .value = "/" });
+    try hdr.append(allocator, .{ .name = ":scheme", .value = "https" });
+
+    var blk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer blk.deinit(allocator);
+    try qpack.encodeHeaders(hdr.items, &blk, allocator);
+    try encodeFrame(FrameType.HEADERS, blk.items, &req_buf, allocator);
+
+    // 错误插入 SETTINGS 帧
+    try encodeFrame(FrameType.SETTINGS, &[_]u8{ 0x06, 0x00 }, &req_buf, allocator);
+
+    try std.testing.expectError(error.FrameUnexpected, parseRequest(req_buf.items, allocator));
 }
 
 test "SETTINGS frame with dynamic table capacity" {

@@ -199,6 +199,11 @@ pub fn isValidPaddingNode(node: u16) bool {
 
 /// 将 RFC 7541 / RFC 9204 Huffman 编码字节流解码为 UTF-8 字符串
 pub fn decodeHuffman(src: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    if (src.len == 0) return;
+    // 性能优化：按最紧凑 5 位符号预估最大字符数，一次性确保容量，消除循环内逐字符 realloc 与边界检查
+    const max_chars = (src.len * 8 / 5) + 2;
+    try out.ensureTotalCapacity(allocator, out.items.len + max_chars);
+
     var curr: u16 = 0;
     for (src) |byte| {
         var bit_idx: usize = 8;
@@ -214,7 +219,7 @@ pub fn decodeHuffman(src: []const u8, out: *std.ArrayListUnmanaged(u8), allocato
                     // RFC 7541 §5.2: 字符串中出现 EOS 必须视为解码错误
                     return error.EosInHuffmanString;
                 }
-                try out.append(allocator, @as(u8, @truncate(sym)));
+                out.appendAssumeCapacity(@as(u8, @truncate(sym)));
                 curr = 0;
             }
         }

@@ -753,7 +753,7 @@ pub const Ngtcp2Engine = struct {
     ) ?usize {
         const tklen = c.NGTCP2_STATELESS_RESET_TOKENLEN;
         if (!self.config.enable_stateless_reset) return null;
-        if (in.len < 1200 or out.len < 1200 + tklen) {
+        if (in.len < 1200 or out.len < 1200) {
             self.counters.stateless_reset_skipped +|= 1;
             return null;
         }
@@ -786,7 +786,7 @@ pub const Ngtcp2Engine = struct {
     /// 发送 Stateless Reset。sender 复用 driveConnectionTx 的编译期能力探测：
     /// 支持 sendToAddr 走 v4/v6 通用路径，老 sender 回退 v4 sendTo。
     fn sendStatelessReset(self: *Ngtcp2Engine, in: []const u8, addr: trait.RemoteAddr, sender: anytype) void {
-        var buf: [1200 + c.NGTCP2_STATELESS_RESET_TOKENLEN]u8 = undefined;
+        var buf: [1200]u8 = undefined;
         const n = self.buildStatelessReset(in, addr, &buf) orelse return;
         _ = senderSendTo(sender, addr, buf[0..n]);
     }
@@ -1886,6 +1886,9 @@ fn recvCryptoDataCallback(
             std.log.debug("[H3_HANDSHAKE] install keys rv1={} rv2={}, submit handshake flight len={} rv={}", .{ rv1, rv2, flight.handshake_flight.len, rv });
             if (rv != 0) return rv;
         }
+        // ClientHello 已完全消费并派生握手密钥，释放缓冲节省内存
+        ctx.ch_buf.deinit(engine.allocator);
+        ctx.ch_buf = .{ .items = &.{}, .capacity = 0 };
         return 0;
     }
 
@@ -1923,6 +1926,9 @@ fn recvCryptoDataCallback(
             qc.state = .established;
         }
         c.ngtcp2_conn_tls_handshake_completed(conn.?);
+        // 客户端 Finished 已消费，握手全部完成，释放 Finished 缓冲节省内存
+        ctx.client_finished_buf.deinit(engine.allocator);
+        ctx.client_finished_buf = .{ .items = &.{}, .capacity = 0 };
         return 0;
     }
 
@@ -2297,13 +2303,25 @@ fn updateKeyCallback(
         cp.hkdfExpandLabelWithHash(provider, tx_iv[0..cp.IV_LEN], new_tx_sec, "quic iv", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
+    var new_rx_wrap: ?c.ngtcp2_crypto_aead_ctx = null;
     if (rx_aead_ctx != null) {
-        const wrap = crypto.createAeadCtxAlgo(provider, new_rx_key[0..key_len], false, suite.aeadAlgorithm()) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
-        rx_aead_ctx.* = wrap;
+        new_rx_wrap = crypto.createAeadCtxAlgo(provider, new_rx_key[0..key_len], false, suite.aeadAlgorithm()) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
     }
+    var new_tx_wrap: ?c.ngtcp2_crypto_aead_ctx = null;
     if (tx_aead_ctx != null) {
-        const wrap = crypto.createAeadCtxAlgo(provider, new_tx_key[0..key_len], true, suite.aeadAlgorithm()) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
-        tx_aead_ctx.* = wrap;
+        new_tx_wrap = crypto.createAeadCtxAlgo(provider, new_tx_key[0..key_len], true, suite.aeadAlgorithm()) orelse {
+            if (new_rx_wrap) |*wrap| {
+                crypto.deleteCryptoAeadCtxCallback(null, wrap, null);
+            }
+            return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        };
+    }
+
+    if (rx_aead_ctx != null and new_rx_wrap != null) {
+        rx_aead_ctx.* = new_rx_wrap.?;
+    }
+    if (tx_aead_ctx != null and new_tx_wrap != null) {
+        tx_aead_ctx.* = new_tx_wrap.?;
     }
 
     // P2-4: 安全清零栈上的密钥材料，防止内存残留泄露
@@ -2550,7 +2568,8 @@ test "Stateless Reset: closed connection token retained in tombstone cache" {
     // 验证关闭后 token 仍在 tombstone 覆盖期内，收到无法关联的重传包时依然能生成 Stateless Reset
     var in_buf: [1200]u8 = undefined;
     @memset(&in_buf, 0x55);
-    var out: [1200 + tklen]u8 = undefined;
+    var out: [1200]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, null), eng.buildStatelessReset(&in_buf, addr, out[0..1199]));
     const n = eng.buildStatelessReset(&in_buf, addr, &out);
     try std.testing.expect(n != null);
     try std.testing.expectEqual(@as(usize, 1200), n.?);

@@ -26,6 +26,7 @@ pub const ClientRequest = struct {
 pub const ClientResponse = struct {
     status: u16 = 0,
     headers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
+    trailers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
     allocated_strings: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 },
     body: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
     /// GOAWAY 帧信息（若收到）
@@ -39,6 +40,7 @@ pub const ClientResponse = struct {
         }
         self.allocated_strings.deinit(allocator);
         self.headers.deinit(allocator);
+        self.trailers.deinit(allocator);
         self.body.deinit(allocator);
     }
 };
@@ -97,6 +99,8 @@ pub const HttpClient3 = struct {
         var resp: ClientResponse = .{};
         errdefer resp.deinit(self.allocator);
 
+        var headers_seen = false;
+        var trailers_seen = false;
         var offset: usize = 0;
         while (offset < data.len) {
             const frame = try server.decodeFrame(data[offset..]);
@@ -104,16 +108,23 @@ pub const HttpClient3 = struct {
 
             switch (frame.frame_type) {
                 server.FrameType.HEADERS => {
+                    if (trailers_seen) return error.TooManyHeadersFrames;
+                    const dst = if (headers_seen) &resp.trailers else &resp.headers;
                     try qpack.decodeHeaders(
                         frame.payload,
-                        &resp.headers,
+                        dst,
                         &resp.allocated_strings,
                         self.allocator,
                     );
-                    for (resp.headers.items) |h| {
-                        if (std.mem.eql(u8, h.name, ":status")) {
-                            resp.status = std.fmt.parseInt(u16, h.value, 10) catch 0;
+                    if (headers_seen) {
+                        trailers_seen = true;
+                    } else {
+                        for (resp.headers.items) |h| {
+                            if (std.mem.eql(u8, h.name, ":status")) {
+                                resp.status = std.fmt.parseInt(u16, h.value, 10) catch 0;
+                            }
                         }
+                        headers_seen = true;
                     }
                 },
                 server.FrameType.DATA => {
@@ -204,4 +215,44 @@ test "HttpClient3 control stream and QPACK stream init" {
     try client.encodeQpackStreamInit(server.StreamType.QPACK_DECODER, &dec_buf);
     try std.testing.expectEqual(@as(usize, 1), dec_buf.items.len);
     try std.testing.expectEqual(@as(u8, 0x03), dec_buf.items[0]);
+}
+
+test "HttpClient3 decodeResponse with DATA and trailers" {
+    const allocator = std.testing.allocator;
+    var client = HttpClient3.init(allocator);
+
+    var resp_wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer resp_wire.deinit(allocator);
+
+    // 1. Initial HEADERS frame with :status: 200
+    var hdrs: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer hdrs.deinit(allocator);
+    try hdrs.append(allocator, .{ .name = ":status", .value = "200" });
+    try hdrs.append(allocator, .{ .name = "content-type", .value = "application/grpc" });
+    var h_blk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer h_blk.deinit(allocator);
+    try qpack.encodeHeaders(hdrs.items, &h_blk, allocator);
+    try server.encodeFrame(server.FrameType.HEADERS, h_blk.items, &resp_wire, allocator);
+
+    // 2. DATA frame
+    try server.encodeFrame(server.FrameType.DATA, "grpc-payload-bytes", &resp_wire, allocator);
+
+    // 3. Trailers HEADERS frame
+    var tlrs: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
+    defer tlrs.deinit(allocator);
+    try tlrs.append(allocator, .{ .name = "grpc-status", .value = "0" });
+    var t_blk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer t_blk.deinit(allocator);
+    try qpack.encodeHeaders(tlrs.items, &t_blk, allocator);
+    try server.encodeFrame(server.FrameType.HEADERS, t_blk.items, &resp_wire, allocator);
+
+    var resp = try client.decodeResponse(resp_wire.items);
+    defer resp.deinit(allocator);
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("grpc-payload-bytes", resp.body.items);
+    try std.testing.expectEqual(@as(usize, 2), resp.headers.items.len);
+    try std.testing.expectEqual(@as(usize, 1), resp.trailers.items.len);
+    try std.testing.expectEqualStrings("grpc-status", resp.trailers.items[0].name);
+    try std.testing.expectEqualStrings("0", resp.trailers.items[0].value);
 }

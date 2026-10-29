@@ -93,26 +93,27 @@ pub const DynTable = struct {
                 pos = val_str.next;
                 try self.insert(name, val_str.bytes);
             } else if ((b & 0xc0) == 0x40) {
-                // 01xxxxxx: Insert With Literal Name (RFC 9204 §4.3.1)
-                const name_str = try decodeString(data, pos + 1, self.allocator, &self.allocated);
+                // 01xxxxxx: Insert With Literal Name (RFC 9204 §4.3.3)
+                // 首字节: 01H + 5-bit Name Length
+                const name_str = try decodePrefixedString(data, pos, 5, self.allocator, &self.allocated);
                 pos = name_str.next;
-                const val_str = try decodeString(data, pos, self.allocator, &self.allocated);
+                // 值: H + 7-bit Value Length
+                const val_str = try decodePrefixedString(data, pos, 7, self.allocator, &self.allocated);
                 pos = val_str.next;
                 try self.insert(name_str.bytes, val_str.bytes);
             } else if ((b & 0xe0) == 0x20) {
-                // 001xxxxx: Set Dynamic Table Capacity (RFC 9204 §4.3.3)
+                // 001xxxxx: Set Dynamic Table Capacity (RFC 9204 §4.3.1)
                 const cap_int = try decodePrefixedInteger(data, pos, 5);
                 pos = cap_int.next;
                 self.max_capacity = @intCast(cap_int.value);
                 self.evict();
-            } else if (b == 0x00) {
-                // 0x00: Duplicate (RFC 9204 §4.3.4)
-                // 格式: 0x00 + varint 索引（指向要复制的动态表条目）
-                pos += 1;
-                const dup_idx_int = try decodeVarInt(data[pos..]);
-                pos += dup_idx_int.len;
-                if (dup_idx_int.val >= self.tableLen()) return error.InvalidQpackIndex;
-                const dup = self.lookup(dup_idx_int.val) orelse return error.InvalidQpackIndex;
+            } else if ((b & 0xe0) == 0x00) {
+                // 000xxxxx: Duplicate (RFC 9204 §4.3.4)
+                // 格式: 000 + 5-bit Duplicate Index
+                const dup_idx_int = try decodePrefixedInteger(data, pos, 5);
+                pos = dup_idx_int.next;
+                if (dup_idx_int.value >= self.tableLen()) return error.InvalidQpackIndex;
+                const dup = self.lookup(dup_idx_int.value) orelse return error.InvalidQpackIndex;
                 try self.insert(dup.name, dup.value);
             } else {
                 return error.InvalidQpackInstruction;
@@ -243,15 +244,26 @@ fn decodeVarInt(data: []const u8) !VarIntResult {
 
 const DecodedString = struct { bytes: []const u8, next: usize };
 
-fn decodeString(data: []const u8, start: usize, allocator: std.mem.Allocator, allocated: *std.ArrayListUnmanaged([]const u8)) !DecodedString {
-    const encoded = try decodePrefixedInteger(data, start, 7);
-    const is_huffman = (data[start] & 0x80) != 0;
+fn decodePrefixedString(
+    data: []const u8,
+    start: usize,
+    prefix_bits: u4,
+    allocator: std.mem.Allocator,
+    allocated: *std.ArrayListUnmanaged([]const u8),
+) !DecodedString {
+    const encoded = try decodePrefixedInteger(data, start, prefix_bits);
+    const huffman_mask: u8 = @as(u8, 1) << @as(u3, @intCast(prefix_bits));
+    const is_huffman = (data[start] & huffman_mask) != 0;
     if (encoded.value > data.len - encoded.next) return error.TruncatedQpack;
     const raw = data[encoded.next .. encoded.next + encoded.value];
     if (!is_huffman) return .{ .bytes = raw, .next = encoded.next + encoded.value };
     const decoded = try huffman.decodeHuffmanAlloc(raw, allocator);
     try allocated.append(allocator, decoded);
     return .{ .bytes = decoded, .next = encoded.next + encoded.value };
+}
+
+fn decodeString(data: []const u8, start: usize, allocator: std.mem.Allocator, allocated: *std.ArrayListUnmanaged([]const u8)) !DecodedString {
+    return decodePrefixedString(data, start, 7, allocator, allocated);
 }
 
 // ============================================================================
@@ -293,12 +305,33 @@ test "DynTable eviction on capacity exceeded" {
 test "DynTable feedEncoderStream with literal name insert" {
     var dt = DynTable.init(std.testing.allocator);
     defer dt.deinit();
-    // 01000000 (literal name insert, prefix=0) + name "x" (0x01 'x') + value "y" (0x01 'y')
-    const instr = [_]u8{ 0x40, 0x01, 'x', 0x01, 'y' };
+    // RFC 9204 §4.3.3: 01H + 5-bit Name Length (010_00001 = 0x41) + name "x" + 00000001 (0x01) + value "y"
+    const instr = [_]u8{ 0x41, 'x', 0x01, 'y' };
     const consumed = try dt.feedEncoderStream(&instr);
-    try std.testing.expectEqual(@as(usize, 5), consumed);
+    try std.testing.expectEqual(@as(usize, 4), consumed);
     try std.testing.expectEqual(@as(u64, 1), dt.insert_count);
     const e = dt.lookup(0).?;
     try std.testing.expectEqualStrings("x", e.name);
     try std.testing.expectEqualStrings("y", e.value);
+}
+
+test "DynTable feedEncoderStream duplicate instruction" {
+    var dt = DynTable.init(std.testing.allocator);
+    defer dt.deinit();
+    try dt.insert("host", "example.com");
+
+    // RFC 9204 §4.3.4: Duplicate index 0 (000_00000 = 0x00)
+    const instr0 = [_]u8{0x00};
+    const c0 = try dt.feedEncoderStream(&instr0);
+    try std.testing.expectEqual(@as(usize, 1), c0);
+    try std.testing.expectEqual(@as(u64, 2), dt.insert_count);
+    const e0 = dt.lookup(0).?;
+    try std.testing.expectEqualStrings("host", e0.name);
+    try std.testing.expectEqualStrings("example.com", e0.value);
+
+    // Duplicate index 1 (000_00001 = 0x01)
+    const instr1 = [_]u8{0x01};
+    const c1 = try dt.feedEncoderStream(&instr1);
+    try std.testing.expectEqual(@as(usize, 1), c1);
+    try std.testing.expectEqual(@as(u64, 3), dt.insert_count);
 }

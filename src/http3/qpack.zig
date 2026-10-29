@@ -214,6 +214,41 @@ pub fn findStaticEntry(name: []const u8, value: []const u8) struct { exact: ?usi
     return .{ .exact = null, .name_only = name_match };
 }
 
+/// 编码单个 HTTP/3 头部字段
+pub fn encodeHeaderField(h: Header, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    const match = findStaticEntry(h.name, h.value);
+    if (match.exact) |idx| {
+        // 1. 完全命中静态表：Indexed Field Line - Static (11xxxxxx)
+        // 首位 1，T=1 (Static)，6-bit Index
+        // RFC 9204 §4.5.2 Indexed Field Line Section Prefix (6 bits)
+        // 6 位前缀可表达 0..62；63 = 续接变量整数标记，必须走 0xff + varint。
+        if (idx < 63) {
+            try out.append(allocator, @as(u8, @intCast(0xc0 | idx)));
+        } else {
+            try out.append(allocator, 0xff);
+            try encodeVarInt(idx - 63, out, allocator);
+        }
+    } else if (match.name_only) |n_idx| {
+        // 2. 键命中静态表，值字面量：Literal Field Line with Name Reference - Static (01NTxxxx)
+        // 01 0 1 (Static) -> 0x50
+        // 4 位前缀可表达 0..14；15 = 续接变量整数标记，必须走 0x5f + varint。
+        if (n_idx < 15) {
+            try out.append(allocator, @as(u8, @intCast(0x50 | n_idx)));
+        } else {
+            try out.append(allocator, 0x5f);
+            try encodeVarInt(n_idx - 15, out, allocator);
+        }
+        // Value 字面量：长度前缀 + 载荷（encodeString 内部逐字段择优 Huffman）
+        try encodeString(h.value, out, allocator);
+    } else {
+        // 3. 键值均为字面量：Literal Field Line without Name Reference (001Nxxxx)
+        // 001 0 (N=0) -> 0x20
+        try out.append(allocator, 0x20);
+        try encodeString(h.name, out, allocator);
+        try encodeString(h.value, out, allocator);
+    }
+}
+
 /// 编码一组 HTTP/3 头部到缓冲区
 /// 输出格式：
 ///   - 2 字节前缀：Required Insert Count (0) + Delta Base (0) -> 0x00, 0x00
@@ -224,37 +259,28 @@ pub fn encodeHeaders(headers: []const Header, out: *std.ArrayListUnmanaged(u8), 
     try out.append(allocator, 0x00);
 
     for (headers) |h| {
-        const match = findStaticEntry(h.name, h.value);
-        if (match.exact) |idx| {
-            // 1. 完全命中静态表：Indexed Field Line - Static (11xxxxxx)
-            // 首位 1，T=1 (Static)，6-bit Index
-            // RFC 9204 §4.5.2 Indexed Field Line Section Prefix (6 bits)
-            // 6 位前缀可表达 0..62；63 = 续接变量整数标记，必须走 0xff + varint。
-            if (idx < 63) {
-                try out.append(allocator, @as(u8, @intCast(0xc0 | idx)));
-            } else {
-                try out.append(allocator, 0xff);
-                try encodeVarInt(idx - 63, out, allocator);
-            }
-        } else if (match.name_only) |n_idx| {
-            // 2. 键命中静态表，值字面量：Literal Field Line with Name Reference - Static (01NTxxxx)
-            // 01 0 1 (Static) -> 0x50
-            // 4 位前缀可表达 0..14；15 = 续接变量整数标记，必须走 0x5f + varint。
-            if (n_idx < 15) {
-                try out.append(allocator, @as(u8, @intCast(0x50 | n_idx)));
-            } else {
-                try out.append(allocator, 0x5f);
-                try encodeVarInt(n_idx - 15, out, allocator);
-            }
-            // Value 字面量：长度前缀 + 载荷（encodeString 内部逐字段择优 Huffman）
-            try encodeString(h.value, out, allocator);
-        } else {
-            // 3. 键值均为字面量：Literal Field Line without Name Reference (001Nxxxx)
-            // 001 0 (N=0) -> 0x20
-            try out.append(allocator, 0x20);
-            try encodeString(h.name, out, allocator);
-            try encodeString(h.value, out, allocator);
-        }
+        try encodeHeaderField(h, out, allocator);
+    }
+}
+
+/// 编码 HTTP/3 响应头集合（直接前置编码 :status 伪头，避免临时 ArrayList 分配）
+pub fn encodeResponseHeaders(
+    status: u16,
+    headers: []const Header,
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    // 写入前缀：RIC=0 (1B), Sign & Delta Base=0 (1B)
+    try out.append(allocator, 0x00);
+    try out.append(allocator, 0x00);
+
+    // 格式化状态码并编码 :status 伪头
+    var status_buf: [8]u8 = undefined;
+    const status_str = try std.fmt.bufPrint(&status_buf, "{d}", .{status});
+    try encodeHeaderField(.{ .name = ":status", .value = status_str }, out, allocator);
+
+    for (headers) |h| {
+        try encodeHeaderField(h, out, allocator);
     }
 }
 
