@@ -2,16 +2,19 @@
 
 高性能 QUIC 协议库，基于 Zig 开发，支持 ngtcp2 混合引擎和自研原生引擎双模式。
 
+> 📖 完整技术文档见 Repo Wiki：[docs/wiki/00-Home.md](docs/wiki/00-Home.md)（架构、Provider 接口、引擎、连接与流、传输、HTTP/3、QPACK、配置、构建门禁、API 参考、集成指南、源码地图、安全审计、协议合规共 15 篇）。
+
 ## 架构
 
 ```
 zlquic/
 ├── src/
 │   ├── lib.zig                    # 模块入口
-│   ├── config.zig                 # QUIC 配置（25 个参数，含流控/拥塞/ACK/MTU）
-│   ├── error.zig                  # 错误定义（13 个错误码）
+│   ├── config.zig                 # QUIC 配置（24 个参数，含流控/拥塞/ACK/MTU）
+│   ├── errors.zig                 # 错误定义（QuicError，37 个错误码）
 │   ├── crypto_provider.zig        # 加密提供者接口（CryptoProvider VTable）
 │   ├── transport_provider.zig     # 传输提供者接口（TransportProvider VTable）
+│   ├── tls_provider.zig           # TLS 握手提供者接口（TlsHandshakeProvider VTable）
 │   ├── transport.zig              # UDP 传输层（基于 TransportProvider 接口）
 │   ├── engine/
 │   │   ├── trait.zig              # QUIC 引擎抽象（VTable 模式）
@@ -26,6 +29,7 @@ zlquic/
 │       ├── server.zig             # HTTP/3 服务器
 │       ├── client.zig             # HTTP/3 客户端
 │       ├── qpack.zig              # QPACK 编解码（99 项静态表 + 首字符分发）
+│       ├── qpack_dyn.zig          # QPACK 动态表状态机（尚未接主路径）
 │       └── huffman.zig            # Comptime Huffman Trie 解码
 ```
 
@@ -95,13 +99,14 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 
 | 模块 | 状态 | 说明 |
 |------|------|------|
-| `config.zig` | ✅ 完成 | 27 个配置参数，含 validate() 校验；`handshake_timeout_ms` / `initial_rtt_ms` / `congestion_control` 已接线到 ngtcp2 settings |
-| `error.zig` | ✅ 完成 | 13 个错误码 |
+| `config.zig` | ✅ 完成 | 24 个配置参数，含 validate() 校验；`handshake_timeout_ms` / `initial_rtt_ms` / `congestion_control` 已接线到 ngtcp2 settings |
+| `errors.zig` | ✅ 完成 | QuicError 枚举，37 个错误码（传输/CRYPTO/HTTP3/QPACK 四分区） |
 | `crypto_provider.zig` | ✅ 完成 | CryptoProvider VTable 接口 |
 | `transport_provider.zig` | ✅ 完成 | TransportProvider VTable 接口 |
+| `tls_provider.zig` | ✅ 完成 | TlsHandshakeProvider VTable 接口（processClientHello/Finished） |
 | `transport.zig` | ✅ 完成 | 基于 TransportProvider 的 UDP 传输 |
 | `engine/trait.zig` | ✅ 完成 | VTable 接口（create/close/onUdpPacket/stats） |
-| `engine/ngtcp2/engine.zig` | ✅ 完成 | ngtcp2 集成，22 个回调已注册 |
+| `engine/ngtcp2/engine.zig` | ✅ 完成 | ngtcp2 集成，18 个回调已注册 |
 | `engine/ngtcp2/binding.zig` | ✅ 完成 | @cImport ngtcp2.h（不含 OpenSSL） |
 | `engine/ngtcp2/crypto.zig` | ✅ 完成 | ngtcp2 加密回调通过 CryptoProvider 委托 |
 | `quic/connection.zig` | ✅ 完成 | QUIC 连接状态机 |
@@ -116,7 +121,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 |----|------|------|
 | 引擎 | 只有 hybrid (ngtcp2 1.25.0) | `-Dengine=native` 构建期 fail-closed，`build.zig` 直接 @panic；native 路径未落地 |
 | AEAD 数据面 | AES-128-GCM | `createAeadCtx` 当前按 16 字节密钥建 AES-128；AES-256/ChaCha20-Poly1305 需要 zlcore TLS 层先协商并派生 32B key 才能端到端生效 |
-| 传输地址族 | IPv4 only | `engine.zig` sockaddr_in；RemoteAddr.ip 为 u32。IPv6 需要 trait/tls/transport 三处协同扩宽 |
+| 传输地址族 | 双栈监听 | `transport.zig` 用 AF_INET6 + IPV6_V6ONLY=0 单 socket 同时收 v4/v6（内核无 IPv6 时回退 AF_INET）；RemoteAddr 带 ipv6 字段，v4 以 v4-mapped 呈现 |
 | QPACK 动态表 | 未实现 | 宣告 `qpack_max_table_capacity=0`；`decodeHeaders` 收到 0x80~0xbf 直接 fail-closed |
 | 精确重传计数 | ngtcp2 conn_info 未暴露 | `Stats.retransmissions` 为 `bytes_in_flight / MTU` 上界近似 |
 
@@ -141,7 +146,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 # 本地 fail-closed 门禁（改动必跑：静态检查 + 全量回归 + 99项QPACK覆盖 + Huffman填充校验 + 边界审计）
 ./scripts/ci_gate.sh
 
-# 运行全量单元与协议测试 (91 tests：QPACK 99 项全表 roundtrip + 6-bit 边界 + 手工 AES-128-GCM NIST/FIPS KAT + std.crypto 差分 + config 边界)
+# 运行全量单元与协议测试（共 100 个 test、其中 99 具名：QPACK 99 项全表 roundtrip + 6-bit 边界 + 手工 AES-128-GCM NIST/FIPS KAT + std.crypto 差分 + config 边界）
 zig build test
 
 # 按关键词过滤测试
