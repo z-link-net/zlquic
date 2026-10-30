@@ -1,0 +1,113 @@
+# 14 · 协议合规与实现边界
+
+本页把"支持哪些协议、实现到什么程度、哪些明确没做"讲清楚——用于互操作评估、能力宣告核对与选型判断。所有结论均可回到源码。
+
+## 1. 协议版本
+
+- **仅 QUIC v1**（`NGTCP2_PROTO_VER_V1`）。版本协商回调收到非 v1 请求时记 `[QUIC_VERSION_NEGOTIATION_UNSUPPORTED]` 并终止该连接——**不支持 QUIC v2 / 任何 draft**。落地点：[engine.zig](../../src/engine/ngtcp2/engine.zig)（`versionNegotiationCallback`）。
+- TLS 1.3（RFC 8446）本身**不由 zlquic 实现**：握手交 `TlsHandshakeProvider`，加密原语交 `CryptoProvider`（见 [02-Provider-Interfaces.md](02-Provider-Interfaces.md)）。
+
+## 2. RFC 覆盖矩阵
+
+| RFC | 主题 | 实现程度 | 落地点 |
+|-----|------|----------|--------|
+| RFC 9000 | QUIC 传输 | ✅ 经 ngtcp2 完整承担：连接 ID、流、流控、路径校验、连接迁移(§9, 可关)、无状态复位(§10.3)、空闲超时、版本协商 | [engine.zig](../../src/engine/ngtcp2/engine.zig) / [connection.zig](../../src/quic/connection.zig) |
+| RFC 9001 | TLS 与密钥 | ✅ Initial Secrets 本端派生；1-RTT 密钥轮换(§6) 经 `updateKeyCallback`；AEAD/HKDF/HP 委托 provider | [crypto_provider.zig](../../src/crypto_provider.zig) / [tls_provider.zig](../../src/tls_provider.zig) |
+| RFC 9002 | 丢包与拥塞 | ✅ 由 ngtcp2 承担（PTO、拥塞控制算法选择） | ngtcp2 |
+| RFC 9114 | HTTP/3 | ✅ 服务端 + 客户端：帧编解码、SETTINGS、控制流、GOAWAY(§5.2)；**不实现 Push** | [server.zig](../../src/http3/server.zig) / [client.zig](../../src/http3/client.zig) |
+| RFC 9204 | QPACK | ⚠️ **仅静态表**（99 项）；动态表已实现但未接主路径，宣告 capacity=0 | [qpack.zig](../../src/http3/qpack.zig) / [qpack_dyn.zig](../../src/http3/qpack_dyn.zig) |
+| RFC 7541 | HPACK Huffman | ✅ 头部字符串的 Huffman 编解码 + 填充校验 | [huffman.zig](../../src/http3/huffman.zig) |
+| RFC 9218 | 可扩展优先级 | ✅ `PRIORITY_UPDATE`(request/push) 解析与编码（结构化字段文本） | [server.zig](../../src/http3/server.zig) `parsePriorityUpdate` |
+| RFC 8941 | 结构化字段 | ✅ 仅用于优先级字段值解析 | [server.zig](../../src/http3/server.zig) `parsePriorityFieldValue` |
+| RFC 9221 | QUIC DATAGRAM | ❌ **未实现**，且显式**不宣告** `max_datagram_frame_size` | 见 §4 |
+
+## 3. 已落地特性（可核对）
+
+| 特性 | 依据 |
+|------|------|
+| 无状态复位（RFC 9000 §10.3） | `ResetRegistry`（对端地址→token）+ 墓碑环缓存 + `buildStatelessReset`；`config.enable_stateless_reset`（默认 true） |
+| 连接迁移（RFC 9000 §9） | `params.disable_active_migration = enable_connection_migration ? 0 : 1`（默认允许）；路径迁移时 reset token 重绑定 |
+| 密钥轮换（RFC 9001 §6） | `updateKeyCallback` 安装新 1-RTT 密钥 |
+| PMTUD | `config.enable_pmtud`（默认 false）→ `settings.no_pmtud` 取反 + `PMTUD_PROBE_SIZES={1252,1452,1972,4096,8192}` |
+| 版本协商 | `versionNegotiationCallback` 为新版本装 Initial 密钥，非 v1 拒绝 |
+| HTTP/3 GOAWAY 优雅停机 | `beginDrain`（幂等）+ `drain_floor_id` 冻结受理下界，`stream.id >= floor` 的新请求拒答 |
+| CONNECT 方法 | `parseRequest` 允许省略 `:path`/`:scheme`（RFC 9114 §4.3.1） |
+| Retry | 由 ngtcp2 内部处理；本端 `RetryTracker` 按连接存储 |
+
+## 4. 明确未实现 / 降级项
+
+| 项 | 状态 | 原因 / 影响 | 位置 |
+|----|------|-------------|------|
+| **DATAGRAM（RFC 9221）** | 未实现 | 缺 `recv_datagram/send_datagram` 回调与写接口；**绝不宣告** `max_datagram_frame_size`（宣告能力 > 实现能力是互操作硬伤）。测试断言该值为 0 | [engine.zig](../../src/engine/ngtcp2/engine.zig) `applyConfig` |
+| **0-RTT / early data** | 删除 | 无 early data 路径，ngtcp2 侧未开启；`zero_rtt.zig` 已作为死模块移除 | [lib.zig](../../src/lib.zig) |
+| **HTTP/3 Push** | 不实现 | 仅定义 `PUSH_PROMISE`/`MAX_PUSH_ID` 帧类型与 Push 流类型常量；控制帧可被识别但不消费 | [server.zig](../../src/http3/server.zig) |
+| **QPACK 动态表** | 部分 | 数据结构+指令解析已落地，未接请求解码主路径；宣告 `qpack_max_table_capacity=0`、`QPACK_BLOCKED_STREAMS=0`。对端若发 `10xxxxxx`/`0100xxxx` 本端 fail-closed | [06](06-HTTP3.md) §1 / [07](07-QPACK-Huffman.md) §5 |
+| **QUIC v2 / draft** | 不支持 | 仅 `NGTCP2_PROTO_VER_V1` | §1 |
+| **原生纯 Zig 引擎** | 未落地 | `-Dengine=native` 构建期 `@panic` fail-closed（不自研假引擎） | [09](09-Building-and-Testing.md) §1 |
+
+## 5. "如实宣告"原则
+
+能力宣告必须 ≤ 实际实现，宁可少宣告也不能多发能力（否则对端合法使用而本端解不出 → 连接被断）：
+
+- SETTINGS 只宣告真实能力：`QPACK_MAX_TABLE_CAPACITY=0`、`QPACK_BLOCKED_STREAMS=0`、`MAX_HEADER_LIST_SIZE=65536`（[06](06-HTTP3.md) §1）；
+- 传输参数不宣告未实现的 `max_datagram_frame_size`（RFC 9221）；`max_udp_payload_size` 严格等于 **RX 通道真实单报文上限**（[08](08-Config-Errors-Logging.md) §1）；
+- `-Dengine=native` 直接 `@panic`，而不是给出一个"能编译但跑不通"的半成品。
+
+## 6. 互操作提示
+
+- 对端只能走 **QUIC v1**；
+- 对端不得使用 QPACK 动态表（本端 capacity=0）；
+- 对端不得依赖 DATAGRAM 扩展；
+- HTTP/3 服务端不接收 Push/CANCEL_PUSH 语义（识别为控制帧但不消费）。
+
+## 7. 对端行为矩阵（对端宣告/发帧 → 本端反应）
+
+用于互操作排障：给定对端的某种行为，本端的反应是确定的（均源于 `parsePeerControlStream` / `decodeHeaders` / `acceptsFieldSection` / `processConnectionHttp3Streams` / 版本与复位回调）。
+
+### 7.1 HTTP/3 控制流与 SETTINGS
+
+| 对端行为 | 本端反应 |
+|----------|----------|
+| SETTINGS 帧完整解析 | 采纳 `max_field_section_size`（缺省 65535）/ `max_header_list_size`（缺省 65536）/ `qpack_max_table_capacity`（缺省 0）；`parsed=true`，停止缓存并 `discardRx` 释放缓冲 |
+| 类型字节（offset 0）未到齐 | 不缓存后续，等重传补齐 |
+| SETTINGS 已到手后对端又开新控制流 | 每端仅允许一条控制流（RFC 9114 §7.2.4.1），后续同类流不再解析，丢弃 |
+| 控制流上出现 HEADERS/DATA | 判违例 `malformed` |
+| SETTINGS 帧内 varint 残缺 | 判 `malformed`（不当"还没收到"而无限等） |
+| 未知 SETTINGS 标识符 | 忽略（RFC 9114 §7.2.4.2，`settings.apply` 的 `else => {}`） |
+| 控制流帧结构畸形 | 丢弃 + 限流 warn `h3_peer_ctrl_malformed`，**不断链**（避免畸形帧成远程 DoS 触发点） |
+
+### 7.2 QPACK 头部块
+
+| 对端行为 | 本端反应 |
+|----------|----------|
+| 请求头用静态表（`11xxxxxx`/`0101xxxx`/`00xxxxxx`） | 正常解码 |
+| 请求头用动态表索引 `10xxxxxx` / `0100xxxx` | **fail-closed** `error.InvalidQpackInstruction`（本端宣告 capacity=0 且未接 DynTable） |
+| 有表但 dyn_idx 越界/未命中 | `error.InvalidQpackIndex` |
+| 静态索引 ≥ 99 | `error.InvalidStaticIndex` |
+| 头部块数据不足 | `error.IncompleteHeaderBlock`（归为"未收全"而非结构违例） |
+
+### 7.3 请求帧序 / 体积
+
+| 对端行为 | 本端反应 |
+|----------|----------|
+| 帧序/超限/伪头部缺失/content-length 矛盾等结构违例 | 400 Bad Request，计 `h3_malformed_request` |
+| 仅"还没收全"（未收到 FIN） | 不谎报 400，重新标记下轮等后续（`parseErrorIsIncomplete`） |
+| 小请求超 4096B 栈缓冲溢出 | 回退引擎 allocator 重解（OOM 除外） |
+| GOAWAY 已发 + `stream.id ≥ drain_floor` | 拒答：503 Service Unavailable，计 `h3_rejected_draining` |
+| 未注册 dispatcher | 501 Not Implemented（引擎不代替业务作答），计 `h3_no_dispatcher` |
+
+### 7.4 响应侧对端额度
+
+| 对端宣告 | 本端反应 |
+|----------|----------|
+| `max_field_section_size` / `max_header_list_size` 装不下待发响应头 | 降级为不带业务头的 **500**（仅 `content-type`），计 `h3_header_limit_exceeded`——避免被严格对端判 `H3_EXCESSIVE_LOAD` 断掉整条连接 |
+
+### 7.5 握手 / 版本 / 复位
+
+| 对端行为 | 本端反应 |
+|----------|----------|
+| 请求非 v1 版本 | `version_negotiation` 回调拒绝并终止连接，限流 warn `[QUIC_VERSION_NEGOTIATION_UNSUPPORTED]` |
+| 发来 Stateless Reset | 计 `stateless_reset_recv` +1，限流 warn `[QUIC_RECV_STATELESS_RESET]`（本连接被对端复位） |
+| 发 DATAGRAM 帧（RFC 9221） | 本端未宣告 `max_datagram_frame_size`，正常对端不会发；能力未实现，见 §4 |
+
+下一步阅读：[00-Home.md](00-Home.md)。
