@@ -74,6 +74,8 @@ pub const Connection = struct {
 
     // 连接内部的流集合（按 StreamId 索引）
     streams: std.AutoHashMap(i64, *Stream),
+    last_stream_id: i64 = -1,
+    last_stream: ?*Stream = null,
 
     // 活跃统计与时间戳（纳秒）
     created_at_ns: i128,
@@ -173,18 +175,28 @@ pub const Connection = struct {
 
     /// 获取或创建指定 ID 的流
     pub fn getOrCreateStream(self: *Connection, stream_id: i64) !*Stream {
+        if (stream_id == self.last_stream_id and self.last_stream != null) {
+            return self.last_stream.?;
+        }
         if (self.streams.get(stream_id)) |s| {
+            self.last_stream_id = stream_id;
+            self.last_stream = s;
             return s;
         }
 
         const s = try Stream.init(self.allocator, stream_id);
         errdefer s.deinit();
         try self.streams.put(stream_id, s);
+        self.last_stream_id = stream_id;
+        self.last_stream = s;
         return s;
     }
 
     /// 查询流
     pub fn getStream(self: *const Connection, stream_id: i64) ?*Stream {
+        if (stream_id == self.last_stream_id) {
+            return self.last_stream;
+        }
         return self.streams.get(stream_id);
     }
 
@@ -213,6 +225,10 @@ pub const Connection = struct {
                     if (self.control_stream_id == null or id != self.control_stream_id.?) {
                         // 可以安全清理
                         if (self.streams.fetchRemove(id)) |entry| {
+                            if (id == self.last_stream_id) {
+                                self.last_stream_id = -1;
+                                self.last_stream = null;
+                            }
                             entry.value.deinit();
                         }
                         continue; // 不保留到 write_idx
