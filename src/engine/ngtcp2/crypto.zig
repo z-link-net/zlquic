@@ -54,7 +54,9 @@ pub fn encryptCallback(
     ad: [*c]const u8,
     adlen: usize,
 ) callconv(.c) c_int {
+    std.log.warn("[CB_ENTRY] encryptCallback ptlen={}", .{plaintextlen});
     if (aead_ctx == null or aead_ctx.*.native_handle == null) {
+        std.log.warn("[DEBUG_CB_FAIL] encryptCallback aead_ctx is null", .{});
         return c.NGTCP2_ERR_CALLBACK_FAILURE;
     }
     if (aead != null) {} // ngtcp2 传入的 AEAD 参数描述符，CryptoProvider 自带算法选择
@@ -69,7 +71,8 @@ pub fn encryptCallback(
     const aad_slice = if (adlen > 0) ad[0..adlen] else &[_]u8{};
     const nonce_slice = nonce[0..noncelen];
 
-    _ = provider.aeadEncrypt(aead_context, out_slice, pt_slice, aad_slice, nonce_slice) catch {
+    _ = provider.aeadEncrypt(aead_context, out_slice, pt_slice, aad_slice, nonce_slice) catch |err| {
+        std.log.warn("[DEBUG_CB_FAIL] encryptCallback failed: {any}", .{err});
         return c.NGTCP2_ERR_CALLBACK_FAILURE;
     };
     return 0;
@@ -89,9 +92,13 @@ pub fn decryptCallback(
     ad: [*c]const u8,
     adlen: usize,
 ) callconv(.c) c_int {
+    std.log.warn("[CB_ENTRY] decryptCallback ctlen={}", .{ciphertextlen});
     if (aead != null) {}
     if (ciphertextlen < cp.TAG_LEN) return c.NGTCP2_ERR_DECRYPT;
-    if (aead_ctx == null or aead_ctx.*.native_handle == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    if (aead_ctx == null or aead_ctx.*.native_handle == null) {
+        std.log.warn("[DEBUG_CB_FAIL] decryptCallback aead_ctx is null", .{});
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
 
     // L-1: 从 native_handle 提取 AeadCtxWrapper，获取 CryptoProvider
     const wrapper: *AeadCtxWrapper = @ptrCast(@alignCast(aead_ctx.*.native_handle));
@@ -117,8 +124,10 @@ pub fn hpMaskCallback(
     hp_ctx: [*c]const c.ngtcp2_crypto_cipher_ctx,
     sample: [*c]const u8,
 ) callconv(.c) c_int {
+    std.log.warn("[CB_ENTRY] hpMaskCallback", .{});
     _ = hp;
     if (hp_ctx == null or hp_ctx.*.native_handle == null) {
+        std.log.warn("[DEBUG_CB_FAIL] hpMaskCallback null native_handle", .{});
         return c.NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
@@ -128,7 +137,8 @@ pub fn hpMaskCallback(
     const hp_context = wrapper.hp_ctx;
 
     var mask: [5]u8 = undefined;
-    provider.hpMask(hp_context, sample[0..16], &mask) catch {
+    provider.hpMask(hp_context, sample[0..16], &mask) catch |err| {
+        std.log.warn("[DEBUG_CB_FAIL] hpMaskCallback hpMask failed: {any}", .{err});
         return c.NGTCP2_ERR_CALLBACK_FAILURE;
     };
     @memcpy(dest[0..5], &mask);

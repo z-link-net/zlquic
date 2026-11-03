@@ -70,6 +70,10 @@ pub const QuicConfig = struct {
     /// 故默认值保持 8 以不改变现网报文格式。
     max_connection_id_length: u8 = 8,
 
+    /// 当前 Worker 标识（0..=255），用于在服务端签发的 Connection ID 首字节编码本核编号，
+    /// 实现与 1-RTT 短包头 DCID 的 O(1) Worker 亲和性，避免跨核转发与误拆连接。
+    worker_id: u8 = 0,
+
     /// 数据面收发与 H3 alt-svc/响应模板的端口基准，必须与实际监听端口一致。
     /// （TLS 证书路径不在 zlquic 配置内：加密与握手由 zlcore 注入的 provider 负责）
     local_port: u16 = 4433,

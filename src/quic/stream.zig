@@ -53,6 +53,8 @@ pub const Stream = struct {
     rx_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
     rx_read_offset: usize = 0,
     rx_contiguous_offset: u64 = 0, // 当前已连续交付的最大数据偏移
+    /// 零拷贝直接引用的接收切片（同轮未分段连续到达时直通应用层解析，避免首层 memcpy）
+    direct_rx_slice: ?[]const u8 = null,
 
     // 乱序数据暂存区（有空洞 Hole 时缓存）
     buffered_chunks: std.ArrayListUnmanaged(ReassemblyChunk) = .{ .items = &.{}, .capacity = 0 },
@@ -65,6 +67,8 @@ pub const Stream = struct {
     inline_tx_len: u16 = 0,
     tx_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
     tx_sent_offset: usize = 0,
+    /// 零拷贝直接引用的发送切片（应用层静态模板或已持久化缓冲，避免 memcpy 入 tx_buf）
+    direct_tx_slice: ?[]const u8 = null,
 
     // RFC 9000 §4.1 流级流量控制参数
     max_rx_data: u64 = 256 * 1024, // 对端可向本流发送的最大累计偏移
@@ -106,6 +110,8 @@ pub const Stream = struct {
     }
 
     pub fn deinit(self: *Stream) void {
+        self.direct_rx_slice = null;
+        self.direct_tx_slice = null;
         for (self.buffered_chunks.items) |chunk| {
             self.allocator.free(chunk.data);
         }
@@ -191,6 +197,11 @@ pub const Stream = struct {
         // 流控校验：超出当前允许上限时拒绝
         if (offset + data.len > self.max_rx_data) {
             return error.FlowControlViolation;
+        }
+
+        if (self.direct_rx_slice) |drs| {
+            try self.appendRxSlice(drs);
+            self.direct_rx_slice = null;
         }
 
         if (offset == self.rx_contiguous_offset) {
@@ -294,6 +305,7 @@ pub const Stream = struct {
     /// 丢弃已缓存的接收字节（保留流控计数与连续偏移，只释放存储）。
     /// 用于 HTTP/3 控制流 SETTINGS 解析完成后回收，以及后序数据早于类型字节到达的场景。
     pub fn discardRx(self: *Stream) void {
+        self.direct_rx_slice = null;
         for (self.buffered_chunks.items) |chunk| self.allocator.free(chunk.data);
         self.buffered_chunks.clearRetainingCapacity();
         self.buffered_bytes = 0;
@@ -304,6 +316,10 @@ pub const Stream = struct {
 
     /// 获取当前已接收且重组完毕的连续数据切片
     pub fn getRxData(self: *const Stream) []const u8 {
+        if (self.direct_rx_slice) |drs| {
+            if (self.rx_read_offset >= drs.len) return &.{};
+            return drs[self.rx_read_offset..];
+        }
         if (self.rx_buf.items.len == 0) {
             if (self.rx_read_offset >= self.inline_rx_len) return &.{};
             return self.inline_rx[self.rx_read_offset..self.inline_rx_len];
@@ -315,6 +331,23 @@ pub const Stream = struct {
 
     /// 应用层读取流数据并递增消费计数
     pub fn read(self: *Stream, out: []u8) usize {
+        if (self.direct_rx_slice) |drs| {
+            const available = drs.len - @min(self.rx_read_offset, drs.len);
+            if (available == 0) return 0;
+
+            const to_read = @min(out.len, available);
+            @memcpy(out[0..to_read], drs[self.rx_read_offset .. self.rx_read_offset + to_read]);
+            self.rx_read_offset += to_read;
+            self.rx_bytes_consumed += to_read;
+
+            if (self.rx_read_offset >= drs.len) {
+                self.rx_read_offset = 0;
+                self.direct_rx_slice = null;
+            }
+
+            return to_read;
+        }
+
         if (self.rx_buf.items.len == 0) {
             const available = self.inline_rx_len - @min(self.rx_read_offset, self.inline_rx_len);
             if (available == 0) return 0;
@@ -364,6 +397,20 @@ pub const Stream = struct {
         return null;
     }
 
+    /// 零拷贝写入：直接引用具有持久生命周期的切片（例如预生成的 HTTP/3 静态响应模板或共享只读切片），
+    /// 彻底消除向 inline_tx / tx_buf 的 memcpy。
+    pub fn writeDirect(self: *Stream, data: []const u8) !usize {
+        if (self.state == .half_closed_local or self.state == .closed or self.state == .reset) {
+            return error.StreamClosed;
+        }
+        if (self.tx_sent_offset != 0 or self.inline_tx_len != 0 or self.tx_buf.items.len != 0 or self.direct_tx_slice != null) {
+            // 已有排队数据时退化到标准写以保序
+            return self.write(data);
+        }
+        self.direct_tx_slice = data;
+        return data.len;
+    }
+
     /// 应用层写入流数据：整段暂存到本流发送缓冲，由引擎逐轮喂给 ngtcp2。
     ///
     /// 这里刻意不做流控门控：对端真实额度由 ngtcp2 依据 MAX_DATA/MAX_STREAM_DATA 在
@@ -374,6 +421,16 @@ pub const Stream = struct {
     pub fn write(self: *Stream, data: []const u8) !usize {
         if (self.state == .half_closed_local or self.state == .closed or self.state == .reset) {
             return error.StreamClosed;
+        }
+
+        // 若此前存在 direct_tx_slice，先将其剩余部分固化进 tx_buf
+        if (self.direct_tx_slice) |dts| {
+            const remaining = if (self.tx_sent_offset < dts.len) dts[self.tx_sent_offset..] else &.{};
+            self.direct_tx_slice = null;
+            self.tx_sent_offset = 0;
+            if (remaining.len > 0) {
+                try self.tx_buf.appendSlice(self.allocator, remaining);
+            }
         }
 
         if (self.tx_buf.items.len == 0 and (self.inline_tx_len + data.len) <= self.inline_tx.len) {
@@ -391,6 +448,10 @@ pub const Stream = struct {
 
     /// 获取待发出的流数据切片
     pub fn getPendingTxData(self: *const Stream) []const u8 {
+        if (self.direct_tx_slice) |dts| {
+            if (self.tx_sent_offset >= dts.len) return &.{};
+            return dts[self.tx_sent_offset..];
+        }
         if (self.tx_buf.items.len == 0) {
             if (self.tx_sent_offset >= self.inline_tx_len) return &.{};
             return self.inline_tx[self.tx_sent_offset..self.inline_tx_len];
@@ -402,6 +463,15 @@ pub const Stream = struct {
 
     /// 标记已成功发出的字节数
     pub fn consumePendingTx(self: *Stream, bytes: usize) void {
+        if (self.direct_tx_slice) |dts| {
+            const avail = dts.len - @min(self.tx_sent_offset, dts.len);
+            self.tx_sent_offset += @min(bytes, avail);
+            if (self.tx_sent_offset >= dts.len) {
+                self.tx_sent_offset = 0;
+                self.direct_tx_slice = null;
+            }
+            return;
+        }
         if (self.tx_buf.items.len == 0) {
             const avail = self.inline_tx_len - @min(self.tx_sent_offset, self.inline_tx_len);
             self.tx_sent_offset += @min(bytes, avail);
@@ -435,6 +505,8 @@ pub const Stream = struct {
     /// 重置流
     pub fn reset(self: *Stream) void {
         self.state = .reset;
+        self.direct_rx_slice = null;
+        self.direct_tx_slice = null;
         for (self.buffered_chunks.items) |chunk| {
             self.allocator.free(chunk.data);
         }
@@ -640,4 +712,29 @@ test "Stream hybrid inline buffer <= 256 bytes and > 256 bytes spillover" {
     const n_read_big = stream.read(&rx_out);
     try std.testing.expectEqual(@as(usize, 100), n_read_big);
     try std.testing.expectEqualStrings(big_rx[0..100], rx_out[0..100]);
+}
+
+test "Stream writeDirect zero-copy and fallback lifecycle" {
+    const allocator = std.testing.allocator;
+    const stream = try Stream.init(allocator, 0);
+    defer stream.deinit();
+
+    // 零拷贝直通写入静态切片
+    const static_msg = "HTTP/3 200 OK Direct Slice Test Payload";
+    try std.testing.expectEqual(static_msg.len, try stream.writeDirect(static_msg));
+    try std.testing.expectEqual(@as(usize, 0), stream.tx_buf.items.len);
+    try std.testing.expectEqual(@as(u16, 0), stream.inline_tx_len);
+    try std.testing.expectEqualStrings(static_msg, stream.getPendingTxData());
+
+    // 消费一部分后，剩余部分仍可见
+    stream.consumePendingTx(7);
+    try std.testing.expectEqualStrings(static_msg[7..], stream.getPendingTxData());
+
+    // 当 direct_tx_slice 存在且再次进行标准 write 时，自动固化剩余数据并 append 新数据
+    const more_data = " - Appended Tail";
+    _ = try stream.write(more_data);
+    try std.testing.expect(stream.direct_tx_slice == null);
+    try std.testing.expectEqualStrings("200 OK Direct Slice Test Payload - Appended Tail", stream.getPendingTxData());
+    stream.consumePendingTx(stream.getPendingTxData().len);
+    try std.testing.expectEqual(@as(usize, 0), stream.getPendingTxData().len);
 }

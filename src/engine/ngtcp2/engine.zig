@@ -65,6 +65,7 @@ pub const ConnectionContext = struct {
     conn: *c.ngtcp2_conn,
     engine: *Ngtcp2Engine,
     cid: trait.ConnectionId,
+    server_scid: trait.ConnectionId = trait.ConnectionId.init(&.{}),
     remote_addr: trait.RemoteAddr,
     rx_key: ?KeyMaterial = null,
     tx_key: ?KeyMaterial = null,
@@ -593,8 +594,12 @@ pub const Ngtcp2Engine = struct {
         }
 
         var scid: c.ngtcp2_cid = undefined;
-        scid.datalen = conn_id.len;
-        @memcpy(scid.data[0..conn_id.len], conn_id.data[0..conn_id.len]);
+        const scid_len: u8 = @min(self.config.max_connection_id_length, 20);
+        scid.datalen = scid_len;
+        try cp.fillRandom(scid.data[0..scid_len]);
+        scid.data[0] = self.config.worker_id;
+        const server_scid = trait.ConnectionId.init(scid.data[0..scid_len]);
+        ctx.server_scid = server_scid;
 
         var orig_dcid: c.ngtcp2_cid = undefined;
         orig_dcid.datalen = conn_id.len;
@@ -640,6 +645,10 @@ pub const Ngtcp2Engine = struct {
         }
 
         try self.connections.put(conn_id, ctx);
+        if (!server_scid.eql(conn_id)) {
+            try self.connections.put(server_scid, ctx);
+            try ctx.secondary_cids.append(self.allocator, server_scid);
+        }
         return ctx;
     }
 
@@ -759,6 +768,12 @@ pub const Ngtcp2Engine = struct {
         const tklen = c.NGTCP2_STATELESS_RESET_TOKENLEN;
         if (!self.config.enable_stateless_reset) return null;
         if (in.len < 1200 or out.len < 1200) {
+            self.counters.stateless_reset_skipped +|= 1;
+            return null;
+        }
+        // RFC 9000 §10.3: An endpoint MUST NOT send a Stateless Reset in response to a packet
+        // that it is able to determine is a Long Header packet or is not a QUIC packet.
+        if (in[0] & 0x80 != 0) {
             self.counters.stateless_reset_skipped +|= 1;
             return null;
         }
@@ -947,6 +962,19 @@ pub const Ngtcp2Engine = struct {
         _ = try self.driveConnectionTx(ctx, sender);
         ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         // 标记连接需要超时检查
+        self.markExpiryPending(ctx);
+    }
+
+    /// 批量 Ingest 入口：解析报文并驱动流状态机，将命中连接排入活跃 TX 队列，但不立即逐包发送。
+    /// 由外层循环在批次（如 64 包）处理完成后统一由 driveAllTx 集中刷出，显著提高 sendmmsg 聚合比。
+    pub fn ingestPacketAndScheduleTx(self: *Ngtcp2Engine, data: []const u8, addr: trait.RemoteAddr, sender: anytype) !void {
+        const ctx = (try self.ingestPacket(data, addr)) orelse {
+            if (self.lookupConnection(data) == null) self.sendStatelessReset(data, addr, sender);
+            return;
+        };
+        _ = try self.processConnectionHttp3Streams(ctx);
+        self.markTxBusy(ctx);
+        ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         self.markExpiryPending(ctx);
     }
 
@@ -1571,12 +1599,12 @@ pub const Ngtcp2Engine = struct {
                         resp_headers_slice = resp_headers_buf[0..1];
                     }
 
-                    // 预编码模板快路径：若匹配标准模板，直接向 stream 写入 55 字节模板，零分配、零拷贝
+                    // 预编码模板快路径：若匹配标准模板，直接向 stream 零拷贝直通写入模板，零分配、零拷贝
                     if (self.h3_tpl.get(resp_status, resp_headers_slice, resp_body)) |tmpl| {
                         // 逐流隔离：drainH3PendingStreams 已清掉本轮快照里所有流的 flag，
                         // 这里 try 上抛会让快照里尚未处理的流永久失联（响应不再发也无人
                         // 重新标记）。写失败改为计数 + 重新标记本流，下一轮重试。
-                        _ = stream.write(tmpl) catch {
+                        _ = stream.writeDirect(tmpl) catch {
                             self.counters.noteDrop(&self.counters.h3_response_write_failed, "H3_RESP_WRITE_FAIL");
                             qc.markH3StreamPending(stream.id);
                             continue;
@@ -1819,8 +1847,8 @@ fn recvCryptoDataCallback(
         // 确保本端传输参数包含 initial_scid（RFC 9000 §18.2）
         const local_params_ptr = c.ngtcp2_conn_get_local_transport_params2(conn.?);
         var cur_params = local_params_ptr.*;
-        cur_params.initial_scid.datalen = ctx.cid.len;
-        @memcpy(cur_params.initial_scid.data[0..ctx.cid.len], ctx.cid.data[0..ctx.cid.len]);
+        cur_params.initial_scid.datalen = ctx.server_scid.len;
+        @memcpy(cur_params.initial_scid.data[0..ctx.server_scid.len], ctx.server_scid.data[0..ctx.server_scid.len]);
         cur_params.initial_scid_present = 1;
         const set_tp_rv = c.ngtcp2_conn_set_local_transport_params(conn.?, &cur_params);
         if (set_tp_rv != 0) {
@@ -1913,15 +1941,16 @@ fn recvCryptoDataCallback(
         const ap_key_len = secrets.cipher_suite.keyLen();
         const ap_hp_len = secrets.cipher_suite.hpKeyLen();
         const ap_algo = secrets.cipher_suite.aeadAlgorithm();
+        const ap_sec_len = secrets.cipher_suite.secretLen();
         const rx_aead = crypto.createAeadCtxAlgo(engine.crypto_provider, secrets.app_rx_key[0..ap_key_len], false, ap_algo) orelse return c.NGTCP2_ERR_CRYPTO;
         const rx_hp = crypto.createHpCtx(engine.crypto_provider, secrets.app_rx_hp[0..ap_hp_len]) orelse return c.NGTCP2_ERR_CRYPTO;
         const tx_aead = crypto.createAeadCtxAlgo(engine.crypto_provider, secrets.app_tx_key[0..ap_key_len], true, ap_algo) orelse return c.NGTCP2_ERR_CRYPTO;
         const tx_hp = crypto.createHpCtx(engine.crypto_provider, secrets.app_tx_hp[0..ap_hp_len]) orelse return c.NGTCP2_ERR_CRYPTO;
         ctx.cipher_suite = secrets.cipher_suite;
 
-        const rv1 = c.ngtcp2_conn_install_rx_key(conn.?, &secrets.app_rx_secret, secrets.app_rx_secret.len, &rx_aead, &secrets.app_rx_iv, secrets.app_rx_iv.len, &rx_hp);
+        const rv1 = c.ngtcp2_conn_install_rx_key(conn.?, &secrets.app_rx_secret, ap_sec_len, &rx_aead, &secrets.app_rx_iv, secrets.app_rx_iv.len, &rx_hp);
         if (rv1 != 0) return rv1;
-        const rv2 = c.ngtcp2_conn_install_tx_key(conn.?, &secrets.app_tx_secret, secrets.app_tx_secret.len, &tx_aead, &secrets.app_tx_iv, secrets.app_tx_iv.len, &tx_hp);
+        const rv2 = c.ngtcp2_conn_install_tx_key(conn.?, &secrets.app_tx_secret, ap_sec_len, &tx_aead, &secrets.app_tx_iv, secrets.app_tx_iv.len, &tx_hp);
         if (rv2 != 0) return rv2;
 
         secrets.secureClear(); // 密钥已安装到 ngtcp2，清零本地副本防止泄露
@@ -2112,6 +2141,10 @@ fn getNewConnectionIdCallback(
         const actual_len = @min(@min(cidlen, cap), 20);
         c_cid.datalen = @intCast(actual_len);
         cp.fillRandom(c_cid.data[0..actual_len]) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        if (actual_len > 0 and user_data != null) {
+            const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data.?));
+            c_cid.data[0] = ctx.engine.config.worker_id;
+        }
         if (user_data) |ud| {
             const ctx: *ConnectionContext = @ptrCast(@alignCast(ud));
             const new_conn_id = trait.ConnectionId.init(c_cid.data[0..actual_len]);
