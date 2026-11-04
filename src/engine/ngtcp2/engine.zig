@@ -403,6 +403,10 @@ pub const Ngtcp2Engine = struct {
 
     /// 单连接 TX 驱动复用发送缓冲池（堆上 engine 持有，消除 96KB 栈分配溢出风险）
     tx_pkt_pool: [TX_PKT_BATCH][TX_PKT_SIZE]u8 = undefined,
+    /// 单连接 H3 请求解析复用缓冲（堆上 engine 持有，消除每流 4KB 栈分配与抖动）
+    h3_parse_scratch: [4096]u8 = undefined,
+    /// 单连接 H3 响应编码复用缓冲（堆上 engine 持有，消除每流 4KB 栈分配与抖动）
+    h3_resp_scratch: [4096]u8 = undefined,
     // P1-4: QPACK 动态表按连接存储（惰性创建）
     // P2-12: RetryTracker 按连接存储（惰性创建）
 
@@ -1554,9 +1558,8 @@ pub const Ngtcp2Engine = struct {
 
                 const rx_data = stream.getRxData();
                 if (!stream.response_sent and rx_data.len > 0) {
-                    // FBA 快路径：小请求（<=4096B）零堆分配；溢出时回退到引擎 allocator
-                    var parse_buf: [4096]u8 = undefined;
-                    var fba_parse = std.heap.FixedBufferAllocator.init(&parse_buf);
+                    // FBA 快路径：小请求（<=4096B）复用 engine 级 scratch 缓冲，零栈分配、零堆分配
+                    var fba_parse = std.heap.FixedBufferAllocator.init(&self.h3_parse_scratch);
                     const parse_alloc = fba_parse.allocator();
 
                     var req: http3_server.Request = undefined;
@@ -1644,9 +1647,8 @@ pub const Ngtcp2Engine = struct {
                         continue;
                     }
 
-                    // FBA 快路径：小响应（<=4096B）零堆分配；溢出时回退到引擎 allocator
-                    var resp_buf: [4096]u8 = undefined;
-                    var fba = std.heap.FixedBufferAllocator.init(&resp_buf);
+                    // FBA 快路径：小响应（<=4096B）复用 engine 级 scratch 缓冲，零栈分配、零堆分配
+                    var fba = std.heap.FixedBufferAllocator.init(&self.h3_resp_scratch);
                     var resp_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
                     var resp_used_fba = true;
                     http3_server.encodeResponse(.{

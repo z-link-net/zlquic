@@ -258,6 +258,7 @@ const zeros: [16]u8 = [_]u8{0} ** 16;
 fn gcmEncryptWithCtx(
     comptime AesEnc: type,
     aes_ctx: AesEnc,
+    h: [16]u8,
     c: []u8,
     tag: *[16]u8,
     m: []const u8,
@@ -265,9 +266,6 @@ fn gcmEncryptWithCtx(
     npub: [12]u8,
 ) void {
     std.debug.assert(c.len == m.len);
-
-    var h: [16]u8 = undefined;
-    aes_ctx.encrypt(&h, &zeros);
 
     var t: [16]u8 = undefined;
     var j: [16]u8 = undefined;
@@ -299,6 +297,7 @@ fn gcmEncryptWithCtx(
 fn gcmDecryptWithCtx(
     comptime AesEnc: type,
     aes_ctx: AesEnc,
+    h: [16]u8,
     m: []u8,
     c: []const u8,
     tag: [16]u8,
@@ -306,9 +305,6 @@ fn gcmDecryptWithCtx(
     npub: [12]u8,
 ) !void {
     std.debug.assert(c.len == m.len);
-
-    var h: [16]u8 = undefined;
-    aes_ctx.encrypt(&h, &zeros);
 
     var t: [16]u8 = undefined;
     var j: [16]u8 = undefined;
@@ -352,9 +348,10 @@ pub const DefaultCryptoProvider = struct {
         key: [32]u8,
         key_len: usize,
         algo: AeadAlgorithm,
-        // P0-3: 缓存 AES key schedule，避免每次加解密重新构造
+        // P0-3: 缓存 AES key schedule 与 GHASH 子密钥 H = E_K(0)，避免每次加解密重新计算
         aes128_ctx: ?Aes128Enc = null,
         aes256_ctx: ?Aes256Enc = null,
+        h: [16]u8 = [_]u8{0} ** 16,
     };
 
     pub const HpAlgo = enum { aes_128_ecb, aes_256_ecb };
@@ -413,11 +410,15 @@ pub const DefaultCryptoProvider = struct {
         switch (algo) {
             .aes_128_gcm => {
                 const k16: [16]u8 = ctx.key[0..16].*;
-                ctx.aes128_ctx = Aes128Enc.init(k16);
+                const enc = Aes128Enc.init(k16);
+                enc.encrypt(&ctx.h, &zeros);
+                ctx.aes128_ctx = enc;
             },
             .aes_256_gcm => {
                 const k32: [32]u8 = ctx.key[0..32].*;
-                ctx.aes256_ctx = Aes256Enc.init(k32);
+                const enc = Aes256Enc.init(k32);
+                enc.encrypt(&ctx.h, &zeros);
+                ctx.aes256_ctx = enc;
             },
             .chacha20_poly1305 => {
                 // ChaCha20Poly1305 不需要预计算 key schedule
@@ -437,9 +438,9 @@ pub const DefaultCryptoProvider = struct {
 
         switch (c_impl.algo) {
             .aes_128_gcm => {
-                // P1-1: 复用预计算的 AES key schedule，避免每次 encrypt 重新构造
+                // P1-1: 复用预计算的 AES key schedule 与 GHASH 子密钥 H，避免每次加解密重新计算
                 if (c_impl.aes128_ctx) |aes_ctx| {
-                    gcmEncryptWithCtx(Aes128Enc, aes_ctx, out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed);
+                    gcmEncryptWithCtx(Aes128Enc, aes_ctx, c_impl.h, out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed);
                 } else {
                     const key: [16]u8 = c_impl.key[0..16].*;
                     std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
@@ -447,7 +448,7 @@ pub const DefaultCryptoProvider = struct {
             },
             .aes_256_gcm => {
                 if (c_impl.aes256_ctx) |aes_ctx| {
-                    gcmEncryptWithCtx(Aes256Enc, aes_ctx, out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed);
+                    gcmEncryptWithCtx(Aes256Enc, aes_ctx, c_impl.h, out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed);
                 } else {
                     const key: [32]u8 = c_impl.key[0..32].*;
                     std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, aad, nonce_fixed, key);
@@ -477,9 +478,9 @@ pub const DefaultCryptoProvider = struct {
 
         switch (c_impl.algo) {
             .aes_128_gcm => {
-                // P1-1: 复用预计算的 AES key schedule
+                // P1-1: 复用预计算的 AES key schedule 与 GHASH 子密钥 H
                 if (c_impl.aes128_ctx) |aes_ctx| {
-                    gcmDecryptWithCtx(Aes128Enc, aes_ctx, out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed) catch return error.AuthenticationFailed;
+                    gcmDecryptWithCtx(Aes128Enc, aes_ctx, c_impl.h, out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed) catch return error.AuthenticationFailed;
                 } else {
                     const key: [16]u8 = c_impl.key[0..16].*;
                     std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key) catch return error.AuthenticationFailed;
@@ -487,7 +488,7 @@ pub const DefaultCryptoProvider = struct {
             },
             .aes_256_gcm => {
                 if (c_impl.aes256_ctx) |aes_ctx| {
-                    gcmDecryptWithCtx(Aes256Enc, aes_ctx, out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed) catch return error.AuthenticationFailed;
+                    gcmDecryptWithCtx(Aes256Enc, aes_ctx, c_impl.h, out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed) catch return error.AuthenticationFailed;
                 } else {
                     const key: [32]u8 = c_impl.key[0..32].*;
                     std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out[0..plaintext_len], ciphertext[0..plaintext_len], tag, aad, nonce_fixed, key) catch return error.AuthenticationFailed;

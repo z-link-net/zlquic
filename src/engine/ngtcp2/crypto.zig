@@ -129,11 +129,9 @@ pub fn hpMaskCallback(
     const provider = wrapper.provider;
     const hp_context = wrapper.hp_ctx;
 
-    var mask: [5]u8 = undefined;
-    provider.hpMask(hp_context, sample[0..16], &mask) catch {
+    provider.hpMask(hp_context, sample[0..16], @ptrCast(dest)) catch {
         return c.NGTCP2_ERR_CALLBACK_FAILURE;
     };
-    @memcpy(dest[0..5], &mask);
     return 0;
 }
 
