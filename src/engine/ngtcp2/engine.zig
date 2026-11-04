@@ -137,7 +137,7 @@ pub const ConnectionContext = struct {
     reset_token_registered: bool = false,
 
     pub fn getMonotonicTs(self: *ConnectionContext) c.ngtcp2_tstamp {
-        const now = nanoTimestamp();
+        const now = self.engine.getTimestamp();
         const ts = @max(now, self.last_ts);
         self.last_ts = ts;
         return ts;
@@ -374,6 +374,7 @@ pub const Ngtcp2Engine = struct {
     // 待超时检查连接队列：仅包含需要 checkAndHandleAllExpiries 处理的连接
     // 由 ingestPacket 在报文处理后将连接入队，避免全量遍历 connections HashMap
     expiry_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
+    earliest_expiry: u64 = std.math.maxInt(u64),
 
     // 加密提供者（由 zlcore 注入或内部默认提供）
     crypto_provider: cp.CryptoProvider,
@@ -404,6 +405,24 @@ pub const Ngtcp2Engine = struct {
     tx_pkt_pool: [TX_PKT_BATCH][TX_PKT_SIZE]u8 = undefined,
     // P1-4: QPACK 动态表按连接存储（惰性创建）
     // P2-12: RetryTracker 按连接存储（惰性创建）
+
+    /// 批次单调时间戳缓存（纳秒）：单批报文处理共享时间戳，避免逐包调用 clock_gettime
+    cached_ts: c.ngtcp2_tstamp = 0,
+
+    pub fn updateTimestamp(self: *Ngtcp2Engine) c.ngtcp2_tstamp {
+        const ts = nanoTimestamp();
+        self.cached_ts = ts;
+        return ts;
+    }
+
+    pub fn getTimestamp(self: *Ngtcp2Engine) c.ngtcp2_tstamp {
+        if (self.cached_ts != 0) return self.cached_ts;
+        return self.updateTimestamp();
+    }
+
+    pub fn clearCachedTimestamp(self: *Ngtcp2Engine) void {
+        self.cached_ts = 0;
+    }
 
     pub fn setTlsHandshakeProvider(self: *Ngtcp2Engine, provider: tp.TlsHandshakeProvider) void {
         self.tls_handshake_provider = provider;
@@ -554,7 +573,7 @@ pub const Ngtcp2Engine = struct {
         var quic_conn = existing_quic_conn;
         var owned = false;
         if (quic_conn == null) {
-            const now_ns = @as(i128, @intCast(nanoTimestamp()));
+            const now_ns = @as(i128, @intCast(self.getTimestamp()));
             quic_conn = try Connection.init(self.allocator, conn_id, conn_id, remote_addr, now_ns);
             owned = true;
         }
@@ -578,7 +597,7 @@ pub const Ngtcp2Engine = struct {
         var params: c.ngtcp2_transport_params = undefined;
         c.ngtcp2_settings_default_versioned(c.NGTCP2_SETTINGS_VERSION, &settings);
         c.ngtcp2_transport_params_default_versioned(c.NGTCP2_TRANSPORT_PARAMS_VERSION, &params);
-        const init_ts = nanoTimestamp();
+        const init_ts = self.getTimestamp();
         ctx.last_ts = init_ts;
         settings.initial_ts = init_ts;
         // QuicConfig → ngtcp2 settings/params 的唯一映射入口（与客户端共用）
@@ -692,6 +711,9 @@ pub const Ngtcp2Engine = struct {
                         _ = self.expiry_pending_conns.swapRemove(idx);
                         break;
                     }
+                }
+                if (self.expiry_pending_conns.items.len == 0) {
+                    self.earliest_expiry = std.math.maxInt(u64);
                 }
             }
 
@@ -900,7 +922,7 @@ pub const Ngtcp2Engine = struct {
         }
         if (ctx.quic_conn) |qc| {
             qc.remote_addr = addr;
-            qc.touch(@as(i128, @intCast(nanoTimestamp())));
+            qc.touch(@as(i128, @intCast(self.getTimestamp())));
             qc.packets_recv += 1;
             qc.bytes_recv += data.len;
         }
@@ -1124,9 +1146,14 @@ pub const Ngtcp2Engine = struct {
     /// 扫描待超时检查的连接并处理超时，对发生超时/PTO的连接即时驱动 TX
     /// 仅扫描 expiry_pending_conns 活跃队列，避免全量遍历 connections HashMap
     pub fn checkAndHandleAllExpiries(self: *Ngtcp2Engine, now_ts: ?c.ngtcp2_tstamp, sender: anytype) usize {
-        const ts = now_ts orelse nanoTimestamp();
+        const ts = now_ts orelse self.getTimestamp();
         var expired_count: usize = 0;
-        if (self.expiry_pending_conns.items.len == 0) return 0;
+        if (self.expiry_pending_conns.items.len == 0) {
+            self.earliest_expiry = std.math.maxInt(u64);
+            return 0;
+        }
+
+        var next_earliest: u64 = std.math.maxInt(u64);
 
         // 定长栈批次，而不是堆上的 ArrayList：此前 `to_remove.append(...) catch {}`
         // 一旦分配失败，这条连接会被摘出待检查队列却永不关闭 —— ngtcp2 conn、CID
@@ -1163,6 +1190,7 @@ pub const Ngtcp2Engine = struct {
             if (ctx.cached_expiry != 0 and ctx.cached_expiry != std.math.maxInt(u64) and ts < ctx.cached_expiry) {
                 self.expiry_pending_conns.items[write_idx] = ctx;
                 write_idx += 1;
+                next_earliest = @min(next_earliest, ctx.cached_expiry);
                 continue;
             }
 
@@ -1213,11 +1241,15 @@ pub const Ngtcp2Engine = struct {
                 // 仍有待处理的超时定时器（如 PTO/ACK/Idle），保留在队列中继续监测
                 self.expiry_pending_conns.items[write_idx] = ctx;
                 write_idx += 1;
+                if (next_expiry != 0) {
+                    next_earliest = @min(next_earliest, next_expiry);
+                }
             } else {
                 ctx.is_expiry_pending = false;
             }
         }
         self.expiry_pending_conns.items.len = write_idx;
+        self.earliest_expiry = next_earliest;
 
         // 关闭动作统一放在压缩之后：closeConnection 会对 expiry_pending_conns 做
         // swapRemove，边压缩边关会打乱游标并漏掉后面的连接。
@@ -1326,6 +1358,7 @@ pub const Ngtcp2Engine = struct {
         var total: usize = 0;
         // 仅扫描活跃 TX 队列，避免全量连接扫描
         if (self.tx_pending_conns.items.len == 0) return 0;
+        _ = self.updateTimestamp();
 
         var i: usize = 0;
         var write_idx: usize = 0;
@@ -1377,6 +1410,9 @@ pub const Ngtcp2Engine = struct {
     /// 标记连接需要超时检查，加入待超时队列（O(1) 标志位去重）
     pub fn markExpiryPending(self: *Ngtcp2Engine, ctx: *ConnectionContext) void {
         ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
+        if (ctx.cached_expiry != 0 and ctx.cached_expiry != std.math.maxInt(u64)) {
+            self.earliest_expiry = @min(self.earliest_expiry, ctx.cached_expiry);
+        }
         if (ctx.is_expiry_pending) return;
         self.expiry_pending_conns.append(self.allocator, ctx) catch {
             self.counters.noteDrop(&self.counters.expiry_mark_dropped, "QUIC_EXPIRY_MARK_DROP");
@@ -1386,19 +1422,10 @@ pub const Ngtcp2Engine = struct {
     }
 
     /// 获取待超时队列中所有活跃连接的最早到期时间戳（纳秒）
-    /// 用于动态驱动 Worker 事件循环超时时间，消除硬编码定时器引起的重传长尾延迟
+    /// O(1) 维护的最早到期时间，消除每轮事件循环遍历所有连接的线性开销
     pub fn getEarliestExpiry(self: *const Ngtcp2Engine) ?u64 {
-        if (self.expiry_pending_conns.items.len == 0) return null;
-        var earliest: u64 = std.math.maxInt(u64);
-        for (self.expiry_pending_conns.items) |ctx| {
-            if (ctx.cached_expiry != 0 and ctx.cached_expiry != std.math.maxInt(u64)) {
-                if (ctx.cached_expiry < earliest) {
-                    earliest = ctx.cached_expiry;
-                }
-            }
-        }
-        if (earliest == std.math.maxInt(u64)) return null;
-        return earliest;
+        if (self.expiry_pending_conns.items.len == 0 or self.earliest_expiry == std.math.maxInt(u64)) return null;
+        return self.earliest_expiry;
     }
 
     /// 发起本端 QPACK 编码器流（type 0x02）与解码器流（type 0x03），各只写类型字节。
@@ -1974,11 +2001,13 @@ fn recvCryptoDataCallback(
 }
 
 fn streamOpenCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*anyopaque) callconv(.c) c_int {
-    _ = conn;
     if (user_data == null) return 0;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
     if (ctx.quic_conn) |qc| {
-        _ = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        const s = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        if (conn) |c_conn| {
+            _ = c.ngtcp2_conn_set_stream_user_data(c_conn, stream_id, s);
+        }
     }
     return 0;
 }
@@ -1993,12 +2022,15 @@ fn streamCloseCallback(
 ) callconv(.c) c_int {
     _ = flags;
     _ = app_error_code;
-    _ = stream_user_data;
     if (user_data == null) return 0;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
     if (ctx.quic_conn) |qc| {
-        if (qc.getStream(stream_id)) |s| {
-            s.state = .closed;
+        const s: ?*Stream = if (stream_user_data) |sud|
+            @ptrCast(@alignCast(sud))
+        else
+            qc.getStream(stream_id);
+        if (s) |st| {
+            st.state = .closed;
             qc.markStreamClosed(stream_id);
         }
     }
@@ -2017,6 +2049,7 @@ fn openUniStreamWithType(qc: *Connection, ctx: *ConnectionContext, type_byte: u8
     var stream_id: i64 = 0;
     if (c.ngtcp2_conn_open_uni_stream(ctx.conn, &stream_id, null) != 0) return false;
     const s = qc.getOrCreateStream(stream_id) catch return false;
+    _ = c.ngtcp2_conn_set_stream_user_data(ctx.conn, stream_id, s);
     // 本端发起的流不会被本端接收，标记仅为语义一致
     s.h3_uni_type = type_byte;
     s.h3_drop_rx = true;
@@ -2044,11 +2077,18 @@ fn recvStreamDataCallback(
     user_data: ?*anyopaque,
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = stream_user_data;
     if (user_data == null) return 0;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
     if (ctx.quic_conn) |qc| {
-        const stream = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        const stream: *Stream = if (stream_user_data) |sud|
+            @ptrCast(@alignCast(sud))
+        else blk: {
+            const s = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            if (conn) |c_conn| {
+                _ = c.ngtcp2_conn_set_stream_user_data(c_conn, stream_id, s);
+            }
+            break :blk s;
+        };
         const fin = (flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
         if (data != null and datalen > 0) {
             const slice = data[0..datalen];

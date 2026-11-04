@@ -121,6 +121,50 @@ pub const Stream = struct {
         self.allocator.destroy(self);
     }
 
+    /// 重置流状态以供对象池复用，保留已有缓冲区容量以避免重复分配
+    pub fn resetForReuse(self: *Stream, id: i64) void {
+        self.id = id;
+        self.stream_type = StreamType.fromId(id);
+        self.state = .open;
+
+        self.inline_rx_len = 0;
+        self.rx_buf.clearRetainingCapacity();
+        self.rx_read_offset = 0;
+        self.rx_contiguous_offset = 0;
+        self.direct_rx_slice = null;
+
+        for (self.buffered_chunks.items) |chunk| {
+            self.allocator.free(chunk.data);
+        }
+        self.buffered_chunks.clearRetainingCapacity();
+        self.buffered_bytes = 0;
+        self.max_buffered_bytes = 4 * 1024 * 1024;
+
+        self.inline_tx_len = 0;
+        self.tx_buf.clearRetainingCapacity();
+        self.tx_sent_offset = 0;
+        self.direct_tx_slice = null;
+
+        self.max_rx_data = 256 * 1024;
+        self.rx_window_size = 256 * 1024;
+        self.rx_bytes_consumed = 0;
+        self.last_advertised_rx_offset = 256 * 1024;
+
+        self.fin_received = false;
+        self.fin_sent = false;
+        self.fin_submitted = false;
+        self.response_sent = false;
+
+        self.h3_uni_type = 0xFF;
+        self.h3_drop_rx = false;
+
+        self.is_tx_pending = false;
+        self.is_h3_pending = false;
+        self.is_closed_queued = false;
+
+        self.user_data = null;
+    }
+
     pub inline fn isBidirectional(self: *const Stream) bool {
         return self.stream_type == .client_bidi or self.stream_type == .server_bidi;
     }

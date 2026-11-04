@@ -62,6 +62,116 @@ pub const TimeoutAction = enum {
     destroy_drained, // draining 周期（3*PTO）结束，彻底销毁
 };
 
+/// 轻量级无锁扁平开放寻址流表，彻底消除 std.AutoHashMap 的 Wyhash、桶内存分配及 Swiss-table 探针开销
+pub const StreamMap = struct {
+    pub const CAPACITY: usize = 128;
+    pub const Entry = struct {
+        id: i64,
+        stream: *Stream,
+    };
+
+    entries: [CAPACITY]?Entry = [_]?Entry{null} ** CAPACITY,
+    overflow: std.AutoHashMapUnmanaged(i64, *Stream) = .{},
+    active_count: usize = 0,
+
+    inline fn slot(id: i64) usize {
+        return @as(usize, @intCast(@as(u64, @bitCast(id)) >> 2)) & (CAPACITY - 1);
+    }
+
+    pub inline fn count(self: *const StreamMap) usize {
+        return self.active_count;
+    }
+
+    pub fn get(self: *const StreamMap, id: i64) ?*Stream {
+        var idx = slot(id);
+        var step: usize = 0;
+        while (step < CAPACITY) : (step += 1) {
+            if (self.entries[idx]) |entry| {
+                if (entry.id == id) return entry.stream;
+            } else {
+                break;
+            }
+            idx = (idx + 1) & (CAPACITY - 1);
+        }
+        if (self.active_count > CAPACITY) {
+            return self.overflow.get(id);
+        }
+        return null;
+    }
+
+    pub fn put(self: *StreamMap, allocator: std.mem.Allocator, id: i64, stream: *Stream) !void {
+        var idx = slot(id);
+        var step: usize = 0;
+        while (step < CAPACITY) : (step += 1) {
+            if (self.entries[idx]) |entry| {
+                if (entry.id == id) {
+                    self.entries[idx] = .{ .id = id, .stream = stream };
+                    return;
+                }
+            } else {
+                self.entries[idx] = .{ .id = id, .stream = stream };
+                self.active_count += 1;
+                return;
+            }
+            idx = (idx + 1) & (CAPACITY - 1);
+        }
+        try self.overflow.put(allocator, id, stream);
+        self.active_count += 1;
+    }
+
+    pub fn fetchRemove(self: *StreamMap, id: i64) ?struct { key: i64, value: *Stream } {
+        var idx = slot(id);
+        var step: usize = 0;
+        while (step < CAPACITY) : (step += 1) {
+            if (self.entries[idx]) |entry| {
+                if (entry.id == id) {
+                    const st = entry.stream;
+                    self.entries[idx] = null;
+                    self.active_count -= 1;
+                    // Backward shift cluster to maintain probe chain
+                    var hole = idx;
+                    var next = (hole + 1) & (CAPACITY - 1);
+                    while (self.entries[next]) |ne| {
+                        const ideal = slot(ne.id);
+                        const dist_to_ideal = (next -% ideal) & (CAPACITY - 1);
+                        const dist_to_hole = (next -% hole) & (CAPACITY - 1);
+                        if (dist_to_ideal >= dist_to_hole) {
+                            self.entries[hole] = ne;
+                            self.entries[next] = null;
+                            hole = next;
+                        }
+                        next = (next + 1) & (CAPACITY - 1);
+                    }
+                    return .{ .key = id, .value = st };
+                }
+            } else {
+                break;
+            }
+            idx = (idx + 1) & (CAPACITY - 1);
+        }
+        if (self.overflow.fetchRemove(id)) |kv| {
+            self.active_count -= 1;
+            return .{ .key = kv.key, .value = kv.value };
+        }
+        return null;
+    }
+
+    pub fn deinit(self: *StreamMap, allocator: std.mem.Allocator) void {
+        for (&self.entries) |*slot_entry| {
+            if (slot_entry.*) |entry| {
+                entry.stream.deinit();
+                slot_entry.* = null;
+            }
+        }
+        var iter = self.overflow.iterator();
+        while (iter.next()) |entry| {
+            entry.value_ptr.*.deinit();
+        }
+        self.overflow.deinit(allocator);
+        self.active_count = 0;
+    }
+};
+
 pub const Connection = struct {
     allocator: std.mem.Allocator,
     scid: ConnectionId, // Source Connection ID
@@ -72,10 +182,13 @@ pub const Connection = struct {
     // 底层协议引擎句柄（例如 *c.ngtcp2_conn）
     engine_conn: ?*anyopaque = null,
 
-    // 连接内部的流集合（按 StreamId 索引）
-    streams: std.AutoHashMap(i64, *Stream),
+    // 连接内部的流集合（按 StreamId 索引，O(1) 扁平开地址无分配哈希表）
+    streams: StreamMap = .{},
     last_stream_id: i64 = -1,
     last_stream: ?*Stream = null,
+
+    // 流对象池：复用已关闭流，消除逐请求 malloc/free
+    stream_pool: std.ArrayListUnmanaged(*Stream) = .{ .items = &.{}, .capacity = 0 },
 
     // 活跃统计与时间戳（纳秒）
     created_at_ns: i128,
@@ -123,6 +236,8 @@ pub const Connection = struct {
     /// 队列丢弃必须可观测：静默 catch{} 会让"流失联"这种硬故障只表现为响应不发送。
     pending_queue_drops: u64 = 0,
 
+    pub const MAX_POOLED_STREAMS: usize = 32;
+
     pub fn init(
         allocator: std.mem.Allocator,
         scid: ConnectionId,
@@ -136,7 +251,7 @@ pub const Connection = struct {
             .scid = scid,
             .dcid = dcid,
             .remote_addr = remote_addr,
-            .streams = std.AutoHashMap(i64, *Stream).init(allocator),
+            .streams = .{},
             .created_at_ns = now_ns,
             .last_active_ns = now_ns,
         };
@@ -144,11 +259,11 @@ pub const Connection = struct {
     }
 
     pub fn deinit(self: *Connection) void {
-        var iter = self.streams.iterator();
-        while (iter.next()) |entry| {
-            entry.value_ptr.*.deinit();
+        self.streams.deinit(self.allocator);
+        for (self.stream_pool.items) |s| {
+            s.deinit();
         }
-        self.streams.deinit();
+        self.stream_pool.deinit(self.allocator);
         self.closed_stream_ids.deinit(self.allocator);
         self.h3_pending_streams.deinit(self.allocator);
         self.h3_drained_streams.deinit(self.allocator);
@@ -184,9 +299,21 @@ pub const Connection = struct {
             return s;
         }
 
-        const s = try Stream.init(self.allocator, stream_id);
-        errdefer s.deinit();
-        try self.streams.put(stream_id, s);
+        var s: *Stream = undefined;
+        if (self.stream_pool.pop()) |pooled| {
+            pooled.resetForReuse(stream_id);
+            s = pooled;
+        } else {
+            s = try Stream.init(self.allocator, stream_id);
+        }
+        errdefer {
+            if (self.stream_pool.items.len < MAX_POOLED_STREAMS) {
+                self.stream_pool.append(self.allocator, s) catch s.deinit();
+            } else {
+                s.deinit();
+            }
+        }
+        try self.streams.put(self.allocator, stream_id, s);
         self.last_stream_id = stream_id;
         self.last_stream = s;
         return s;
@@ -223,13 +350,18 @@ pub const Connection = struct {
             if (self.streams.get(id)) |s| {
                 if (s.state == .closed and s.getPendingTxData().len == 0) {
                     if (self.control_stream_id == null or id != self.control_stream_id.?) {
-                        // 可以安全清理
+                        // 可以安全清理并归还对象池
                         if (self.streams.fetchRemove(id)) |entry| {
                             if (id == self.last_stream_id) {
                                 self.last_stream_id = -1;
                                 self.last_stream = null;
                             }
-                            entry.value.deinit();
+                            if (self.stream_pool.items.len < MAX_POOLED_STREAMS) {
+                                entry.value.resetForReuse(0);
+                                self.stream_pool.append(self.allocator, entry.value) catch entry.value.deinit();
+                            } else {
+                                entry.value.deinit();
+                            }
                         }
                         continue; // 不保留到 write_idx
                     }
@@ -245,7 +377,16 @@ pub const Connection = struct {
     /// 关闭并移除指定流（直接调用场景）
     pub fn closeStream(self: *Connection, stream_id: i64) void {
         if (self.streams.fetchRemove(stream_id)) |entry| {
-            entry.value.deinit();
+            if (stream_id == self.last_stream_id) {
+                self.last_stream_id = -1;
+                self.last_stream = null;
+            }
+            if (self.stream_pool.items.len < MAX_POOLED_STREAMS) {
+                entry.value.resetForReuse(0);
+                self.stream_pool.append(self.allocator, entry.value) catch entry.value.deinit();
+            } else {
+                entry.value.deinit();
+            }
         }
     }
 
@@ -476,6 +617,36 @@ test "Connection and Stream lifecycle" {
     conn.closeStream(0);
     try std.testing.expectEqual(@as(usize, 1), conn.streams.count());
     try std.testing.expect(conn.getStream(0) == null);
+}
+
+test "Connection stream pool recycling" {
+    const allocator = std.testing.allocator;
+    const cid = ConnectionId.init("test_cid_pool");
+    const addr = RemoteAddr{ .ip = 0x7F000001, .port = 443 };
+    const now: i128 = 1_000_000_000;
+
+    const conn = try Connection.init(allocator, cid, cid, addr, now);
+    defer conn.deinit();
+
+    // 1. 创建流 0
+    const s0 = try conn.getOrCreateStream(0);
+    _ = try s0.write("hello");
+    s0.consumePendingTx(5);
+    s0.state = .closed;
+
+    // 2. 标记关闭并排空
+    conn.markStreamClosed(0);
+    conn.drainClosedStreams();
+    // 应该已进入 stream_pool
+    try std.testing.expectEqual(@as(usize, 0), conn.streams.count());
+    try std.testing.expectEqual(@as(usize, 1), conn.stream_pool.items.len);
+
+    // 3. 创建流 4，应该复用 s0 的指针
+    const s4 = try conn.getOrCreateStream(4);
+    try std.testing.expectEqual(@as(usize, 0), conn.stream_pool.items.len);
+    try std.testing.expectEqual(s0, s4);
+    try std.testing.expectEqual(@as(i64, 4), s4.id);
+    try std.testing.expectEqual(@as(usize, 0), s4.getPendingTxData().len);
 }
 
 test "Connection state machine six states transitions and fail-closed checks" {
