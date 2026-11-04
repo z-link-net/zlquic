@@ -1000,7 +1000,6 @@ pub const Ngtcp2Engine = struct {
         };
         _ = try self.processConnectionHttp3Streams(ctx);
         self.markTxBusy(ctx);
-        ctx.cached_expiry = c.ngtcp2_conn_get_expiry(ctx.conn);
         self.markExpiryPending(ctx);
     }
 
