@@ -229,20 +229,20 @@ const TX_PKT_SIZE = 1500;
 ///   "返回值即已投递数量"，未投递的部分由调用方当作 socket 不可写处理；
 /// - 老 sender 只有 sendToAddr/sendTo → 逐个发送并保留错误语义：WouldBlock 收敛为
 ///   "短返回"（调用方判 blocked），其余错误原样上抛（调用方记账并把连接留在队列里）。
-fn flushTxPackets(sender: anytype, dst: trait.RemoteAddr, pool: []const [TX_PKT_SIZE]u8, lens: []const usize) !usize {
+fn flushTxPackets(sender: anytype, dst: trait.RemoteAddr, bufs: []const []const u8) !usize {
     const SenderT = @TypeOf(sender);
     const SenderStruct = if (@typeInfo(SenderT) == .pointer) @typeInfo(SenderT).pointer.child else SenderT;
     if (comptime @hasDecl(SenderStruct, "sendmmsgBatch")) {
         var msgs: [TX_PKT_BATCH]SenderStruct.BatchMsg = undefined;
-        for (lens, 0..) |n, i| msgs[i] = .{ .data = pool[i][0..n], .dst = dst };
-        return sender.sendmmsgBatch(msgs[0..lens.len]);
+        for (bufs, 0..) |b, i| msgs[i] = .{ .data = b, .dst = dst };
+        return sender.sendmmsgBatch(msgs[0..bufs.len]);
     }
     var sent: usize = 0;
-    for (lens, 0..) |n, i| {
+    for (bufs) |b| {
         const res = if (@hasDecl(SenderStruct, "sendToAddr"))
-            sender.sendToAddr(dst, pool[i][0..n])
+            sender.sendToAddr(dst, b)
         else
-            sender.sendTo(dst.ip, dst.port, pool[i][0..n]);
+            sender.sendTo(dst.ip, dst.port, b);
         _ = res catch |err| {
             if (err == error.WouldBlock) return sent;
             return err;
@@ -1297,26 +1297,46 @@ pub const Ngtcp2Engine = struct {
 
         var drive = TxDrive{};
         const burst_limit = self.config.max_tx_burst;
-        // 性能-1: 按槽位成批写入，攒满一批后一次 sendmmsg 发出。
-        // 复用 engine 级发送缓冲池（堆上持有），彻底消除 96KB 栈开销；writePacket 直接写进槽位，不额外 memcpy。
         const pkt_pool = &self.tx_pkt_pool;
-        var pkt_lens: [TX_PKT_BATCH]usize = undefined;
+        var batch_bufs: [TX_PKT_BATCH][]const u8 = undefined;
+        var leased_bufs: [TX_PKT_BATCH]?[]u8 = [_]?[]u8{null} ** TX_PKT_BATCH;
         const batch_cap = @min(TX_PKT_BATCH, burst_limit);
         var batch_len: usize = 0;
 
-        while (try self.writePacket(ctx, &pkt_pool[batch_len])) |len| {
-            pkt_lens[batch_len] = len;
+        const SenderT = @TypeOf(sender);
+        const SenderStruct = if (@typeInfo(SenderT) == .pointer) @typeInfo(SenderT).pointer.child else SenderT;
+        const has_zc = comptime @hasDecl(SenderStruct, "acquireTxBuffer");
+
+        while (batch_len < batch_cap) {
+            const leased: ?[]u8 = if (has_zc) sender.acquireTxBuffer() else null;
+            const target_slice: []u8 = leased orelse &pkt_pool[batch_len];
+            const written = (try self.writePacket(ctx, target_slice)) orelse {
+                if (leased) |l| {
+                    if (has_zc) sender.releaseTxBuffer(l);
+                }
+                break;
+            };
+            batch_bufs[batch_len] = target_slice[0..written];
+            leased_bufs[batch_len] = leased;
             batch_len += 1;
             if (batch_len < batch_cap) continue;
 
-            const flushed = flushTxPackets(sender, ctx.remote_addr, pkt_pool, pkt_lens[0..batch_len]) catch |err| {
+            const flushed = flushTxPackets(sender, ctx.remote_addr, batch_bufs[0..batch_len]) catch |err| {
+                if (has_zc) {
+                    for (leased_bufs[0..batch_len]) |maybe_l| {
+                        if (maybe_l) |l| sender.releaseTxBuffer(l);
+                    }
+                }
                 self.peer_log.drive_tx_err.log(.err, "[QUIC_DRIVE_TX_ERR] sender.flush ip=0x{x} port={} family={any} queued={} failed: {any}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, ctx.remote_addr.family, batch_len, err });
                 return err;
             };
+            if (has_zc and flushed < batch_len) {
+                for (leased_bufs[flushed..batch_len]) |maybe_l| {
+                    if (maybe_l) |l| sender.releaseTxBuffer(l);
+                }
+            }
             drive.sent += flushed;
             batch_len = 0;
-            // 发出数不足 = socket 暂不可写（EAGAIN）：数据仍在 ngtcp2 待发队列里，
-            // 连接必须留在 TX 队列，下一轮继续驱动（见 TxDrive 注释）。
             if (flushed < batch_cap) {
                 drive.blocked = true;
                 break;
@@ -1327,21 +1347,28 @@ pub const Ngtcp2Engine = struct {
             }
         }
 
-        // 收尾：不足一批的余量。走到这里 batch_len 只可能在"writePacket 已无更多报文"
-        // 时非零（阻塞/截断两条 break 路径都在整批 flush 之后，batch_len 已归零）。
+        // 收尾：不足一批的余量。
         if (batch_len > 0) {
-            const flushed = flushTxPackets(sender, ctx.remote_addr, pkt_pool, pkt_lens[0..batch_len]) catch |err| {
+            const flushed = flushTxPackets(sender, ctx.remote_addr, batch_bufs[0..batch_len]) catch |err| {
+                if (has_zc) {
+                    for (leased_bufs[0..batch_len]) |maybe_l| {
+                        if (maybe_l) |l| sender.releaseTxBuffer(l);
+                    }
+                }
                 self.peer_log.drive_tx_err.log(.err, "[QUIC_DRIVE_TX_ERR] sender.flush_tail ip=0x{x} port={} family={any} queued={}", .{ ctx.remote_addr.ip, ctx.remote_addr.port, ctx.remote_addr.family, batch_len });
                 return err;
             };
+            if (has_zc and flushed < batch_len) {
+                for (leased_bufs[flushed..batch_len]) |maybe_l| {
+                    if (maybe_l) |l| sender.releaseTxBuffer(l);
+                }
+            }
             drive.sent += flushed;
             if (flushed < batch_len) drive.blocked = true;
         }
 
         if (drive.sent > 0) {
             c.ngtcp2_conn_update_pkt_tx_time(ctx.conn, ctx.getMonotonicTs());
-            const SenderT = @TypeOf(sender);
-            const SenderStruct = if (@typeInfo(SenderT) == .pointer) @typeInfo(SenderT).pointer.child else SenderT;
             if (comptime @hasDecl(SenderStruct, "flushTx")) {
                 sender.flushTx();
             }
@@ -2794,11 +2821,11 @@ test "flushTxPackets：批量 sender 一次调用带走整批报文并透传目�
     @memset(&pool[0], 'A');
     @memset(&pool[1], 'B');
     @memset(&pool[2], 'C');
-    const lens = [_]usize{ 3, 5, 7 } ++ [_]usize{0} ** (TX_PKT_BATCH - 3);
+    const bufs = [_][]const u8{ pool[0][0..3], pool[1][0..5], pool[2][0..7] };
     const dst = trait.RemoteAddr{ .ip = 0x0a00_0001, .port = 8443 };
 
     var mock = BatchMockSender{};
-    try std.testing.expectEqual(@as(usize, 3), try flushTxPackets(&mock, dst, &pool, lens[0..3]));
+    try std.testing.expectEqual(@as(usize, 3), try flushTxPackets(&mock, dst, &bufs));
     try std.testing.expectEqual(@as(usize, 1), mock.calls); // 3 个报文 = 1 次 syscall
     try std.testing.expectEqualStrings("AAA", mock.first_data[0..mock.first_len]);
     try std.testing.expectEqual(@as(u16, 8443), mock.last_port);
@@ -2806,20 +2833,20 @@ test "flushTxPackets：批量 sender 一次调用带走整批报文并透传目�
     // 预算耗尽 → 短返回。调用方据此判 blocked（连接留在 TX 队列），
     // 而不是误读成"这条连接没东西可发"。
     var starved = BatchMockSender{ .budget = 1 };
-    try std.testing.expectEqual(@as(usize, 1), try flushTxPackets(&starved, dst, &pool, lens[0..3]));
+    try std.testing.expectEqual(@as(usize, 1), try flushTxPackets(&starved, dst, &bufs));
 }
 
 test "flushTxPackets：老 sender 下 WouldBlock 收敛为短返回、硬错误原样上抛" {
     var pool: [TX_PKT_BATCH][TX_PKT_SIZE]u8 = undefined;
     @memset(&pool[0], 'a');
-    const lens = [_]usize{8} ** TX_PKT_BATCH;
+    const bufs = [_][]const u8{ pool[0][0..8], pool[1][0..8], pool[2][0..8] };
     const dst = trait.RemoteAddr{ .ip = 0x0a00_0001, .port = 8443 };
 
     var blocky = LegacyMockSender{ .fail_with = error.WouldBlock };
-    try std.testing.expectEqual(@as(usize, 0), try flushTxPackets(&blocky, dst, &pool, lens[0..3]));
+    try std.testing.expectEqual(@as(usize, 0), try flushTxPackets(&blocky, dst, &bufs));
 
     var boom = LegacyMockSender{ .fail_with = error.NetworkUnreachable };
-    try std.testing.expectError(error.NetworkUnreachable, flushTxPackets(&boom, dst, &pool, lens[0..3]));
+    try std.testing.expectError(error.NetworkUnreachable, flushTxPackets(&boom, dst, &bufs));
 }
 
 test "解析错误分类：未 FIN 的残缺可等待，已 FIN 或其他违例必须给终态" {

@@ -379,6 +379,21 @@ pub const UdpTransport = struct {
         return sent;
     }
 
+    /// 预分配 TX 缓冲区用于零拷贝发包
+    pub fn acquireTxBuffer(self: *UdpTransport) ?[]u8 {
+        if (self.provider) |p| {
+            return p.acquireTxBuffer(self.udp_handle);
+        }
+        return null;
+    }
+
+    /// 释放未使用的预分配 TX 缓冲区
+    pub fn releaseTxBuffer(self: *UdpTransport, buf: []u8) void {
+        if (self.provider) |p| {
+            p.releaseTxBuffer(self.udp_handle, buf);
+        }
+    }
+
     /// 批量接收 UDP 数据报 — 使用 Linux recvmmsg 系统调用 (syscall 299)
     /// 返回成功接收的数据报数量，填充 out_dgrams
     pub fn recvmmsgBatch(self: *UdpTransport, out_bufs: [][]u8, out_dgrams: []UdpDatagramView) !usize {

@@ -123,6 +123,12 @@ pub const TransportProvider = struct {
 
         /// 刷出发送队列或通知对端（可选，如用户态驱动的 eventfd 通知）
         flushTx: ?*const fn (*anyopaque, UdpHandle) void = null,
+
+        /// 预分配 TX 缓冲区（可选，用于 QUIC TX 就地零拷贝封装）
+        acquireTxBuffer: ?*const fn (*anyopaque, UdpHandle) ?[]u8 = null,
+
+        /// 释放未使用的预分配 TX 缓冲区
+        releaseTxBuffer: ?*const fn (*anyopaque, UdpHandle, []u8) void = null,
     };
 
     pub fn open(self: TransportProvider, local_port: u16) !UdpHandle {
@@ -174,5 +180,20 @@ pub const TransportProvider = struct {
             sent += 1;
         }
         return sent;
+    }
+
+    /// 预分配 TX 缓冲区
+    pub fn acquireTxBuffer(self: TransportProvider, handle: UdpHandle) ?[]u8 {
+        if (self.vtable.acquireTxBuffer) |f| {
+            return f(self.ptr, handle);
+        }
+        return null;
+    }
+
+    /// 释放未使用的预分配 TX 缓冲区
+    pub fn releaseTxBuffer(self: TransportProvider, handle: UdpHandle, buf: []u8) void {
+        if (self.vtable.releaseTxBuffer) |f| {
+            f(self.ptr, handle, buf);
+        }
     }
 };
