@@ -19,6 +19,7 @@ pub const SockRaw = extern struct {
 const crypto = @import("crypto.zig");
 const cp = @import("../../crypto_provider.zig");
 const tp = @import("../../tls_provider.zig");
+const trans_p = @import("../../transport_provider.zig");
 const conn_mod = @import("../../quic/connection.zig");
 const Connection = conn_mod.Connection;
 const stream_mod = @import("../../quic/stream.zig");
@@ -522,6 +523,95 @@ pub const Ngtcp2Engine = struct {
                 .getConnectionStats = getConnectionStats,
             },
         };
+    }
+
+    pub fn quicEngineV2(self: *Ngtcp2Engine) trait.QuicEngineV2 {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .deinit = deinitTrait,
+                .ingestBatch = v2IngestBatch,
+                .pollTransmit = v2PollTransmit,
+                .onTxCommitted = v2OnTxCommitted,
+                .nextDeadline = v2NextDeadline,
+                .onTimeout = v2OnTimeout,
+                .streamWrite = v2StreamWrite,
+                .beginDrain = v2BeginDrain,
+            },
+        };
+    }
+
+    fn v2IngestBatch(ptr: *anyopaque, dgrams: []const trans_p.UdpDatagram, now_ts: u64) anyerror!u32 {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        self.cached_ts = @intCast(now_ts);
+        var count: u32 = 0;
+        for (dgrams) |dgram| {
+            if (dgram.data.len == 0) continue;
+            _ = self.ingestPacket(dgram.data, dgram.toRemoteAddr()) catch continue;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn v2PollTransmit(ptr: *anyopaque, out_dgrams: []trait.TransmitDatagram, now_ts: u64) u32 {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        self.cached_ts = @intCast(now_ts);
+        if (out_dgrams.len == 0) return 0;
+        var produced: u32 = 0;
+        var i: usize = 0;
+        while (i < self.tx_pending_conns.items.len and produced < out_dgrams.len) {
+            const ctx = self.tx_pending_conns.items[i];
+            const target_slot = &out_dgrams[produced];
+            if (self.writePacket(ctx, target_slot.data) catch null) |written| {
+                target_slot.len = written;
+                target_slot.dst_addr = ctx.remote_addr;
+                produced += 1;
+            } else {
+                _ = self.tx_pending_conns.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+        return produced;
+    }
+
+    fn v2OnTxCommitted(ptr: *anyopaque, committed_count: u32) void {
+        _ = ptr;
+        _ = committed_count;
+    }
+
+    fn v2NextDeadline(ptr: *anyopaque) ?u64 {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        return self.getEarliestExpiry();
+    }
+
+    fn v2OnTimeout(ptr: *anyopaque, now_ts: u64) void {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        self.cached_ts = @intCast(now_ts);
+        var i: usize = 0;
+        while (i < self.expiry_pending_conns.items.len) {
+            const ctx = self.expiry_pending_conns.items[i];
+            _ = self.handleExpiry(ctx, self.cached_ts) catch false;
+            i += 1;
+        }
+    }
+
+    fn v2StreamWrite(ptr: *anyopaque, conn_id: trait.ConnectionId, stream_id: i64, data: []const u8, fin: bool) anyerror!usize {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        const ctx = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
+        if (ctx.quic_conn) |qc| {
+            if (qc.getStream(stream_id)) |stream| {
+                const written = try stream.write(data, fin);
+                self.markTxBusy(ctx);
+                return written;
+            }
+        }
+        return error.StreamNotFound;
+    }
+
+    fn v2BeginDrain(ptr: *anyopaque) void {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        _ = self.beginDrain();
     }
 
     pub fn deinit(self: *Ngtcp2Engine) void {
@@ -1310,7 +1400,16 @@ pub const Ngtcp2Engine = struct {
         while (batch_len < batch_cap) {
             const leased: ?[]u8 = if (has_zc) sender.acquireTxBuffer() else null;
             const target_slice: []u8 = leased orelse &pkt_pool[batch_len];
-            const written = (try self.writePacket(ctx, target_slice)) orelse {
+            const maybe_written = self.writePacket(ctx, target_slice) catch |err| {
+                if (has_zc) {
+                    if (leased) |l| sender.releaseTxBuffer(l);
+                    for (leased_bufs[0..batch_len]) |maybe_l| {
+                        if (maybe_l) |l| sender.releaseTxBuffer(l);
+                    }
+                }
+                return err;
+            };
+            const written = maybe_written orelse {
                 if (leased) |l| {
                     if (has_zc) sender.releaseTxBuffer(l);
                 }

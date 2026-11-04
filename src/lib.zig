@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 
 // 加密提供者接口（由 zlcore 实现，注入到 zlquic）
 pub const crypto_provider = @import("crypto_provider.zig");
@@ -11,6 +12,7 @@ pub const tls_provider = @import("tls_provider.zig");
 
 pub const engine = struct {
     pub const trait = @import("engine/trait.zig");
+    pub const native = @import("engine/native/engine.zig");
     pub const ngtcp2 = @import("engine/ngtcp2/engine.zig");
     pub const crypto = @import("engine/ngtcp2/crypto.zig");
 };
@@ -44,8 +46,11 @@ test {
     _ = @import("config.zig");
     _ = @import("crypto_provider.zig");
     _ = @import("engine/trait.zig");
-    _ = @import("engine/ngtcp2/crypto.zig");
-    _ = @import("engine/ngtcp2/engine.zig");
+    _ = @import("engine/native/engine.zig");
+    if (std.mem.eql(u8, build_options.engine_type, "hybrid") or std.mem.eql(u8, build_options.engine_type, "both")) {
+        _ = @import("engine/ngtcp2/crypto.zig");
+        _ = @import("engine/ngtcp2/engine.zig");
+    }
     _ = @import("quic/stream.zig");
     _ = @import("quic/connection.zig");
     _ = @import("http3/qpack.zig");

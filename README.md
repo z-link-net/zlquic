@@ -1,8 +1,10 @@
 # zlquic
 
-高性能 QUIC 协议库，基于 Zig 开发，支持 ngtcp2 混合引擎和自研原生引擎双模式。
+高性能 QUIC 协议库，基于 Zig 开发，当前使用 ngtcp2 混合引擎；自研原生引擎尚未实现。
 
 > 📖 完整技术文档见 Repo Wiki：[docs/wiki/00-Home.md](docs/wiki/00-Home.md)（架构、Provider 接口、引擎、连接与流、传输、HTTP/3、QPACK、配置、构建门禁、API 参考、集成指南、源码地图、安全审计、协议合规共 15 篇）。
+>
+> 📋 自研引擎计划：[docs/native-quic-implementation-plan.md](docs/native-quic-implementation-plan.md)（TARGET，待实施与验证）。
 
 ## 架构
 

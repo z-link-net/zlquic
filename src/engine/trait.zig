@@ -38,7 +38,7 @@ pub const ConnectionId = struct {
         @memcpy(self.data[0..self.len], bytes[0..self.len]);
     }
 
-    pub fn slice(self: ConnectionId) []const u8 {
+    pub fn slice(self: *const ConnectionId) []const u8 {
         return self.data[0..self.len];
     }
 };
@@ -147,6 +147,100 @@ pub const QuicEngine = struct {
     }
 };
 
+/// 待发出的 UDP 数据报描述
+pub const TransmitDatagram = struct {
+    data: []u8,
+    len: usize = 0,
+    dst_addr: RemoteAddr,
+    ecn: u2 = 0,
+};
+
+/// 应用层（如 HTTP/3）流事件接收器
+pub const StreamEventSink = struct {
+    ptr: *anyopaque,
+    onDataAvailable: *const fn (*anyopaque, stream_id: i64, data: []const u8, is_fin: bool) void,
+    onStreamClosed: *const fn (*anyopaque, stream_id: i64, app_error_code: u64) void,
+    onStreamReset: *const fn (*anyopaque, stream_id: i64, app_error_code: u64) void,
+};
+
+/// QUIC 引擎抽象 v2 — 支持零拷贝批处理、单调时钟、精确定时器与流控
+pub const QuicEngineV2 = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        deinit: *const fn (ctx: *anyopaque) void,
+
+        // 1. 批量入站处理
+        ingestBatch: *const fn (
+            ctx: *anyopaque,
+            dgrams: []const transport_provider.UdpDatagram,
+            now_ts: u64,
+        ) anyerror!u32,
+
+        // 2. 批量出站产包拉取
+        pollTransmit: *const fn (
+            ctx: *anyopaque,
+            out_dgrams: []TransmitDatagram,
+            now_ts: u64,
+        ) u32,
+
+        // 3. 发送确权
+        onTxCommitted: *const fn (
+            ctx: *anyopaque,
+            committed_count: u32,
+        ) void,
+
+        // 4. 定时器与超时驱动
+        nextDeadline: *const fn (ctx: *anyopaque) ?u64,
+        onTimeout: *const fn (ctx: *anyopaque, now_ts: u64) void,
+
+        // 5. 应用层流写入
+        streamWrite: *const fn (
+            ctx: *anyopaque,
+            conn_id: ConnectionId,
+            stream_id: i64,
+            data: []const u8,
+            fin: bool,
+        ) anyerror!usize,
+
+        // 6. 排空与关闭
+        beginDrain: *const fn (ctx: *anyopaque) void,
+    };
+
+    pub inline fn deinit(self: QuicEngineV2) void {
+        self.vtable.deinit(self.ptr);
+    }
+
+    pub inline fn ingestBatch(self: QuicEngineV2, dgrams: []const transport_provider.UdpDatagram, now_ts: u64) !u32 {
+        return self.vtable.ingestBatch(self.ptr, dgrams, now_ts);
+    }
+
+    pub inline fn pollTransmit(self: QuicEngineV2, out_dgrams: []TransmitDatagram, now_ts: u64) u32 {
+        return self.vtable.pollTransmit(self.ptr, out_dgrams, now_ts);
+    }
+
+    pub inline fn onTxCommitted(self: QuicEngineV2, committed_count: u32) void {
+        self.vtable.onTxCommitted(self.ptr, committed_count);
+    }
+
+    pub inline fn nextDeadline(self: QuicEngineV2) ?u64 {
+        return self.vtable.nextDeadline(self.ptr);
+    }
+
+    pub inline fn onTimeout(self: QuicEngineV2, now_ts: u64) void {
+        self.vtable.onTimeout(self.ptr, now_ts);
+    }
+
+    pub inline fn streamWrite(self: QuicEngineV2, conn_id: ConnectionId, stream_id: i64, data: []const u8, fin: bool) !usize {
+        return self.vtable.streamWrite(self.ptr, conn_id, stream_id, data, fin);
+    }
+
+    pub inline fn beginDrain(self: QuicEngineV2) void {
+        self.vtable.beginDrain(self.ptr);
+    }
+};
+
 test "ConnectionId init, slice, eql, and hash" {
     const raw = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const cid1 = ConnectionId.init(&raw);
@@ -201,4 +295,81 @@ test "RemoteAddr.ipv4NetOrder swaps host-order ip for firewall compat" {
     @memset(&ip6, 0);
     const v6 = RemoteAddr{ .port = 443, .family = .ipv6, .ip6 = ip6 };
     try std.testing.expectEqual(@as(u32, 0), v6.ipv4NetOrder());
+}
+
+test "QuicEngineV2 mock implementation and lifecycle dispatch" {
+    const MockEngine = struct {
+        drained: bool = false,
+        ingested: u32 = 0,
+        tx_count: u32 = 0,
+
+        fn deinit(ctx: *anyopaque) void {
+            _ = ctx;
+        }
+        fn ingestBatch(ctx: *anyopaque, dgrams: []const transport_provider.UdpDatagram, now_ts: u64) anyerror!u32 {
+            _ = now_ts;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ingested += @intCast(dgrams.len);
+            return @intCast(dgrams.len);
+        }
+        fn pollTransmit(ctx: *anyopaque, out_dgrams: []TransmitDatagram, now_ts: u64) u32 {
+            _ = now_ts;
+            _ = out_dgrams;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.tx_count += 1;
+            return 1;
+        }
+        fn onTxCommitted(ctx: *anyopaque, committed: u32) void {
+            _ = ctx;
+            _ = committed;
+        }
+        fn nextDeadline(ctx: *anyopaque) ?u64 {
+            _ = ctx;
+            return 123456789;
+        }
+        fn onTimeout(ctx: *anyopaque, now_ts: u64) void {
+            _ = ctx;
+            _ = now_ts;
+        }
+        fn streamWrite(ctx: *anyopaque, cid: ConnectionId, sid: i64, data: []const u8, fin: bool) anyerror!usize {
+            _ = ctx;
+            _ = cid;
+            _ = sid;
+            _ = fin;
+            return data.len;
+        }
+        fn beginDrain(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.drained = true;
+        }
+    };
+
+    const vtable = QuicEngineV2.VTable{
+        .deinit = MockEngine.deinit,
+        .ingestBatch = MockEngine.ingestBatch,
+        .pollTransmit = MockEngine.pollTransmit,
+        .onTxCommitted = MockEngine.onTxCommitted,
+        .nextDeadline = MockEngine.nextDeadline,
+        .onTimeout = MockEngine.onTimeout,
+        .streamWrite = MockEngine.streamWrite,
+        .beginDrain = MockEngine.beginDrain,
+    };
+
+    var mock = MockEngine{};
+    const engine_v2 = QuicEngineV2{
+        .ptr = &mock,
+        .vtable = &vtable,
+    };
+
+    try std.testing.expectEqual(@as(?u64, 123456789), engine_v2.nextDeadline());
+    try std.testing.expectEqual(@as(u32, 2), try engine_v2.ingestBatch(&[_]transport_provider.UdpDatagram{ .{ .data = &.{} }, .{ .data = &.{} } }, 100));
+    try std.testing.expectEqual(@as(u32, 2), mock.ingested);
+
+    var tx_slots: [1]TransmitDatagram = undefined;
+    try std.testing.expectEqual(@as(u32, 1), engine_v2.pollTransmit(&tx_slots, 100));
+    try std.testing.expectEqual(@as(u32, 1), mock.tx_count);
+
+    engine_v2.beginDrain();
+    try std.testing.expect(mock.drained);
+    engine_v2.deinit();
 }

@@ -11,8 +11,13 @@ pub fn build(b: *std.Build) void {
     // zlquic 也不再直接链接 OpenSSL（加密通过 CryptoProvider 接口由 zlcore 注入）
 
     // 创建核心模块
+    const root_src = if (std.mem.eql(u8, engine_type, "native"))
+        b.path("src/lib_native.zig")
+    else
+        b.path("src/lib.zig");
+
     const lib_mod = b.addModule("zlquic", .{
-        .root_source_file = b.path("src/lib.zig"),
+        .root_source_file = root_src,
         .target = target,
         .optimize = optimize,
     });
@@ -22,9 +27,10 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "engine_type", engine_type);
     lib_mod.addOptions("build_options", options);
 
+    lib_mod.link_libc = true;
+
     // 引擎条件编译：hybrid 链接 ngtcp2（仅 QUIC 协议库，不链接 OpenSSL）
-    if (std.mem.eql(u8, engine_type, "hybrid")) {
-        lib_mod.link_libc = true;
+    if (std.mem.eql(u8, engine_type, "hybrid") or std.mem.eql(u8, engine_type, "both")) {
         lib_mod.linkSystemLibrary("ngtcp2", .{});
         lib_mod.addIncludePath(.{ .cwd_relative = ngtcp2IncludeDir(b) });
         lib_mod.addIncludePath(b.path("src/engine/ngtcp2"));
@@ -33,10 +39,9 @@ pub fn build(b: *std.Build) void {
             .flags = &.{},
         });
     } else if (std.mem.eql(u8, engine_type, "native")) {
-        std.debug.print("ERROR: -Dengine=native (pure-Zig QUIC stack) is planned for future phases.\nCurrently only -Dengine=hybrid (ngtcp2) is supported.\n", .{});
-        @panic("engine=native is not yet implemented; use -Dengine=hybrid");
+        // 纯原生 Zig QUIC 引擎：零 C 依赖，不链接 ngtcp2，不引用 C 头文件
     } else {
-        std.debug.print("engine must be 'hybrid' or 'native', got: {s}\n", .{engine_type});
+        std.debug.print("engine must be 'hybrid', 'native', or 'both', got: {s}\n", .{engine_type});
         @panic("invalid engine option");
     }
 
@@ -65,6 +70,30 @@ pub fn build(b: *std.Build) void {
     }
     const test_step = b.step("test", "Run library tests");
     test_step.dependOn(&run_main_tests.step);
+
+    // 原生 QUIC 性能压测与基准测试工具
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("tools/native_quic_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zlquic", .module = lib_mod },
+        },
+    });
+    bench_mod.link_libc = true;
+
+    const bench_exe = b.addExecutable(.{
+        .name = "native_quic_bench",
+        .root_module = bench_mod,
+    });
+    b.installArtifact(bench_exe);
+
+    const run_bench = b.addRunArtifact(bench_exe);
+    if (b.args) |args| {
+        run_bench.addArgs(args);
+    }
+    const bench_step = b.step("bench", "Run Native QUIC stress benchmark");
+    bench_step.dependOn(&run_bench.step);
 }
 
 /// ngtcp2 头文件目录解析优先级：
