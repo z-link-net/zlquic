@@ -182,6 +182,13 @@ pub const NativeConnection = struct {
     max_stream_data_remote_uni: u64 = 16 * 1024 * 1024,
     max_streams_remote_bidi: u64 = 262144,
     max_streams_remote_uni: u64 = 262144,
+    // RFC 9000 §4.6 credit we have advertised to the peer (cumulative stream
+    // count). 0 means "fall back to the static transport-param baseline" so
+    // unit tests and connections without an injected config keep working.
+    max_streams_sent_bidi: u64 = 0,
+    max_streams_sent_uni: u64 = 0,
+    // Completed peer-initiated bidi streams; drives MAX_STREAMS re-advertising.
+    peer_bidi_streams_closed: u64 = 0,
     data_received: u64 = 0,
     data_consumed: u64 = 0,
     pending_stream_credit: std.AutoHashMapUnmanaged(i64, void) = .{},
@@ -632,12 +639,22 @@ pub const NativeConnection = struct {
         self.onPeerClose();
     }
 
+    /// Effective cumulative bidi stream credit we have advertised. Falls back
+    /// to the transport-param baseline when no runtime credit is tracked.
+    fn streamSentLimitBidi(self: *const NativeConnection) u64 {
+        return if (self.max_streams_sent_bidi != 0) self.max_streams_sent_bidi else transport_params.nativeStreamLimits(self.config).bidi;
+    }
+
+    fn streamSentLimitUni(self: *const NativeConnection) u64 {
+        return if (self.max_streams_sent_uni != 0) self.max_streams_sent_uni else transport_params.nativeStreamLimits(self.config).uni;
+    }
+
     fn validatePeerSendStream(self: *const NativeConnection, id: i64) !void {
         if (id < 0) return error.InvalidStreamState;
         const n: u64 = @intCast(id);
         switch (n & 3) {
-            0 => if (n / 4 >= transport_params.nativeStreamLimits(self.config).bidi) return error.StreamLimitViolation,
-            2 => if (n / 4 >= transport_params.nativeStreamLimits(self.config).uni) return error.StreamLimitViolation,
+            0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
+            2 => if (n / 4 >= self.streamSentLimitUni()) return error.StreamLimitViolation,
             1 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
             3 => return error.InvalidStreamState,
             else => unreachable,
@@ -648,7 +665,7 @@ pub const NativeConnection = struct {
         if (id < 0) return error.InvalidStreamState;
         const n: u64 = @intCast(id);
         switch (n & 3) {
-            0 => if (n / 4 >= transport_params.nativeStreamLimits(self.config).bidi) return error.StreamLimitViolation,
+            0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
             2 => return error.InvalidStreamState,
             1, 3 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
             else => unreachable,
@@ -723,6 +740,9 @@ pub const NativeConnection = struct {
                 const done = self.pending_responses.fetchRemove(stream_id).?;
                 self.pending_response_bytes -= done.value.bytes.len;
                 self.allocator.free(done.value.bytes);
+                // A fully-sent response means the peer-initiated bidi request
+                // stream is finished; reclaim it into the MAX_STREAMS window.
+                if ((stream_id & 3) == 0) self.peer_bidi_streams_closed +|= 1;
             }
         }
     }
@@ -968,6 +988,10 @@ pub const NativeConnection = struct {
             self.close(0x01, "flow control update failure");
             return;
         };
+        self.queueStreamLimits() catch {
+            self.close(0x01, "stream limit update failure");
+            return;
+        };
         while (self.queueStream(false) catch {
             self.close(0x01, "STREAM retransmission failure");
             return;
@@ -995,6 +1019,22 @@ pub const NativeConnection = struct {
         if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
         _ = try self.retransmit_ledger.add(.{ .max_data = .{ .maximum = limit } }, .application, 0, &.{});
         self.max_data_local = limit;
+    }
+
+    /// RFC 9000 §4.6: as peer-initiated bidi streams complete, slide the
+    /// cumulative MAX_STREAMS window forward so long-lived connections can keep
+    /// opening streams beyond the initial transport-param credit. Only active on
+    /// server connections with injected runtime credit (max_streams_sent_*!=0).
+    fn queueStreamLimits(self: *NativeConnection) !void {
+        if (self.max_streams_sent_bidi == 0) return;
+        const window = transport_params.nativeStreamLimits(self.config).bidi;
+        if (self.peer_bidi_streams_closed +| (window / 2) < self.max_streams_sent_bidi) return;
+        const desired = @min(self.peer_bidi_streams_closed +| window, (1 << 60));
+        if (desired <= self.max_streams_sent_bidi) return;
+        // Ledger full: keep the old limit and retry on the next flush/ACK.
+        if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
+        _ = try self.retransmit_ledger.add(.{ .max_streams = .{ .is_bidi = true, .maximum = desired } }, .application, 0, &.{});
+        self.max_streams_sent_bidi = desired;
     }
 
     fn queueStreamCredits(self: *NativeConnection) !void {
@@ -1191,6 +1231,7 @@ pub const NativeConnection = struct {
             .stream => |stream| try FrameWriter.writeStream(payload[pos..], @intCast(stream.id), snapshot.offset, data[0..snapshot.len], stream.fin),
             .max_data => |credit| try FrameWriter.writeMaxData(payload[pos..], credit.maximum),
             .max_stream_data => |credit| try FrameWriter.writeMaxStreamData(payload[pos..], @intCast(credit.id), credit.maximum),
+            .max_streams => |credit| try FrameWriter.writeMaxStreams(payload[pos..], credit.is_bidi, credit.maximum),
             .retire_connection_id => |sequence| try FrameWriter.writeRetireConnectionId(payload[pos..], sequence),
             .reset_stream => |reset| try FrameWriter.writeResetStream(payload[pos..], reset.id, reset.code, reset.final_size),
             else => return error.InvalidRangeKind,
