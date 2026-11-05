@@ -38,9 +38,14 @@ pub const NativeQuicEngine = struct {
     connections: std.HashMap(trait.ConnectionId, *NativeConnection, trait.ConnectionIdContext, std.hash_map.default_max_load_percentage),
     active_conns: std.ArrayListUnmanaged(*NativeConnection) = .{ .items = &.{}, .capacity = 0 },
     tx_pending_conns: std.ArrayListUnmanaged(*NativeConnection) = .{ .items = &.{}, .capacity = 0 },
+    // pollTransmit borrows queued packets until onTxCommitted reports the
+    // accepted prefix. Keep the connection for each offered datagram.
+    tx_offered: [256]*NativeConnection = undefined,
+    tx_offered_count: usize = 0,
     rotate_idx: usize = 0,
 
     cached_ts: u64 = 0,
+    earliest_expiry: u64 = std.math.maxInt(u64),
     draining: bool = false,
     packets_ingested: u64 = 0,
     packets_sent: u64 = 0,
@@ -129,9 +134,10 @@ pub const NativeQuicEngine = struct {
 
     fn v2IngestBatch(ctx: *anyopaque, dgrams: []const trans_p.UdpDatagram, now_ts: u64) anyerror!u32 {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
+        // The caller must resolve the offered TX prefix before an RX callback
+        // can close/drain and invalidate the queued packets being offered.
+        if (self.tx_offered_count != 0) return error.PendingTransmitCommit;
         self.cached_ts = now_ts;
-        if (self.draining) return 0;
-
         var processed: u32 = 0;
         for (dgrams) |dgram| {
             if (dgram.data.len == 0) continue;
@@ -145,6 +151,7 @@ pub const NativeQuicEngine = struct {
 
                 var conn_opt = self.connections.get(lh.dcid);
                 if (conn_opt == null and lh.packet_type == .initial) {
+                    if (self.draining) continue;
                     // 首包 Client Initial：创建新 NativeConnection
                     const server_scid = self.generateServerScid();
                     const new_conn = try NativeConnection.init(
@@ -156,7 +163,9 @@ pub const NativeQuicEngine = struct {
                         self.tls_prov,
                         self.http3_dispatcher,
                         now_ts,
+                        self.config.congestion_control,
                     );
+                    new_conn.config = self.config;
 
                     // 注册路由表：按 Server SCID 与客户端指定 Initial DCID 双向索引
                     try self.connections.put(server_scid, new_conn);
@@ -167,14 +176,18 @@ pub const NativeQuicEngine = struct {
                 }
 
                 if (conn_opt) |conn| {
-                    // 原地解保护与解密需要切片引用，这里复制至临时栈/连接
-                    var pkt_copy: [1500]u8 = undefined;
-                    const len = @min(dgram.data.len, pkt_copy.len);
-                    @memcpy(pkt_copy[0..len], dgram.data[0..len]);
+                    const len = @min(dgram.data.len, conn.rx_scratch.len);
+                    @memcpy(conn.rx_scratch[0..len], dgram.data[0..len]);
 
-                    conn.ingestDatagram(pkt_copy[0..len], now_ts) catch |err| {
+                    conn.ingestDatagram(conn.rx_scratch[0..len], now_ts) catch |err| {
                         std.log.warn("ingestDatagram failed: {}", .{err});
+                        closeForIngestError(conn, err);
                     };
+                    if (conn.pto_deadline) |dl| {
+                        self.earliest_expiry = @min(self.earliest_expiry, dl);
+                    }
+                    if (conn.draining_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
+                    if (conn.old_key_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
                     if (conn.tx_count > 0) {
                         self.markTxPending(conn);
                     }
@@ -183,18 +196,25 @@ pub const NativeQuicEngine = struct {
                 }
             } else {
                 // Short Header
-                if (dgram.data.len <= self.config.max_connection_id_length) continue;
+                if (dgram.data.len <= self.config.max_connection_id_length) {
+                    continue;
+                }
                 const dcid_slice = dgram.data[1 .. 1 + self.config.max_connection_id_length];
                 const dcid = trait.ConnectionId.init(dcid_slice);
 
                 if (self.connections.get(dcid)) |conn| {
-                    var pkt_copy: [1500]u8 = undefined;
-                    const len = @min(dgram.data.len, pkt_copy.len);
-                    @memcpy(pkt_copy[0..len], dgram.data[0..len]);
+                    const len = @min(dgram.data.len, conn.rx_scratch.len);
+                    @memcpy(conn.rx_scratch[0..len], dgram.data[0..len]);
 
-                    conn.ingestDatagram(pkt_copy[0..len], now_ts) catch |err| {
+                    conn.ingestDatagram(conn.rx_scratch[0..len], now_ts) catch |err| {
                         std.log.warn("ingestDatagram short packet failed: {}", .{err});
+                        closeForIngestError(conn, err);
                     };
+                    if (conn.pto_deadline) |dl| {
+                        self.earliest_expiry = @min(self.earliest_expiry, dl);
+                    }
+                    if (conn.draining_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
+                    if (conn.old_key_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
                     if (conn.tx_count > 0) {
                         self.markTxPending(conn);
                     }
@@ -206,59 +226,89 @@ pub const NativeQuicEngine = struct {
         return processed;
     }
 
+    fn closeForIngestError(conn: *NativeConnection, err: anyerror) void {
+        switch (err) {
+            error.FlowControlViolation => conn.close(0x03, "flow control violation"),
+            error.FinalSizeViolation => conn.close(0x06, "final size violation"),
+            error.InvalidConnectionIdFrame => conn.close(0x07, "invalid connection ID frame"),
+            error.PeerConnectionIdLimit => conn.close(0x09, "connection ID limit"),
+            error.InvalidPeerConnectionId, error.InvalidFrameForPacketType, error.AckOfUnsentPacket => conn.close(0x0a, "protocol violation"),
+            error.InvalidAckRange => conn.close(0x07, "invalid ACK frame"),
+            error.ConnectionIdRetirementUnsupported => conn.close(0x01, "connection ID retirement unsupported"),
+            else => {},
+        }
+    }
+
     fn v2PollTransmit(ctx: *anyopaque, out_dgrams: []trait.TransmitDatagram, now_ts: u64) u32 {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
         self.cached_ts = now_ts;
-        if (self.tx_pending_conns.items.len == 0 or out_dgrams.len == 0) return 0;
+        if (self.tx_pending_conns.items.len == 0 or out_dgrams.len == 0 or self.tx_offered_count != 0) return 0;
 
         var out_count: u32 = 0;
-        var i: usize = 0;
-        while (i < self.tx_pending_conns.items.len and out_count < out_dgrams.len) {
-            const conn = self.tx_pending_conns.items[i];
-            while (out_count < out_dgrams.len) {
-                if (conn.popPendingTx()) |pkt| {
-                    var slot = &out_dgrams[out_count];
-                    const write_len = @min(pkt.len, slot.data.len);
-                    @memcpy(slot.data[0..write_len], pkt.data[0..write_len]);
-                    slot.len = write_len;
-                    slot.dst_addr = conn.remote_addr;
-                    out_count += 1;
-                } else {
+        for (self.tx_pending_conns.items) |conn| {
+            // 本轮已预派发（尚未 commit）的在途字节，批量派发需按 RFC 9002 §7
+            // 拥塞窗口做整批预算，避免单批突破 cwnd。
+            var offered_inflight = conn.app_sent.bytes_in_flight;
+            var packet_idx: usize = 0;
+            while (packet_idx < conn.tx_count and out_count < out_dgrams.len and out_count < self.tx_offered.len) : (packet_idx += 1) {
+                if (!conn.canOfferPending(packet_idx)) {
+                    conn.close(0x01, "packet number history exhausted");
                     break;
                 }
+                const pkt = &conn.pending_tx[(conn.tx_head + packet_idx) % connection.MAX_PENDING_TX];
+                // 拥塞控制门控：仅 1-RTT in-flight 应用数据受 cwnd 限制；
+                // 握手空间报文与非 in-flight 控制报文（tracked=false，如纯 ACK）
+                // 按 RFC 9002 不占窗口直接放行；closing/draining 的控制包（如
+                // CONNECTION_CLOSE）同样放行避免延迟连接拆除。窗口不足时该连接
+                // 剩余报文留在 pending_tx，ACK 释放窗口后经 ingest 重新触发派发。
+                if (pkt.space == .app and pkt.tracked and conn.state == .established) {
+                    if (!conn.congestion_ctrl.canSend(offered_inflight)) break;
+                    offered_inflight += pkt.len;
+                }
+                const slot = &out_dgrams[out_count];
+                // UDP datagrams must never be silently truncated.
+                if (pkt.len == 0 or pkt.len > slot.data.len) break;
+                @memcpy(slot.data[0..pkt.len], pkt.data[0..pkt.len]);
+                slot.len = pkt.len;
+                slot.dst_addr = conn.remote_addr;
+                self.tx_offered[out_count] = conn;
+                out_count += 1;
             }
-            if (conn.tx_count == 0) {
-                conn.in_tx_pending = false;
-                _ = self.tx_pending_conns.swapRemove(i);
-            } else {
-                i += 1;
-            }
+            if (out_count == out_dgrams.len or out_count == self.tx_offered.len) break;
         }
+        self.tx_offered_count = out_count;
         return out_count;
     }
 
     fn v2OnTxCommitted(ctx: *anyopaque, committed_count: u32) void {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
-        self.packets_sent += committed_count;
+        const accepted = @min(@as(usize, committed_count), self.tx_offered_count);
+        for (self.tx_offered[0..accepted]) |conn| {
+            conn.consumePendingTxAt(self.cached_ts);
+            if (conn.pto_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
+        }
+        self.tx_offered_count = 0;
+        var i: usize = 0;
+        while (i < self.tx_pending_conns.items.len) {
+            const conn = self.tx_pending_conns.items[i];
+            if (conn.tx_count == 0) {
+                conn.in_tx_pending = false;
+                _ = self.tx_pending_conns.swapRemove(i);
+            } else i += 1;
+        }
+        self.packets_sent += accepted;
     }
 
     fn v2NextDeadline(ctx: *anyopaque) ?u64 {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
-        if (self.active_conns.items.len == 0) return null;
-        var earliest: ?u64 = null;
-        for (self.active_conns.items) |conn| {
-            if (conn.pto_deadline) |dl| {
-                if (earliest == null or dl < earliest.?) {
-                    earliest = dl;
-                }
-            }
-        }
-        return earliest;
+        if (self.earliest_expiry == std.math.maxInt(u64)) return null;
+        return self.earliest_expiry;
     }
 
     fn v2OnTimeout(ctx: *anyopaque, now_ts: u64) void {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
         self.cached_ts = now_ts;
+        _ = self.checkAndHandleAllExpiries(now_ts, null);
     }
 
     fn v2StreamWrite(ctx: *anyopaque, conn_id: trait.ConnectionId, stream_id: i64, data: []const u8, fin: bool) anyerror!usize {
@@ -273,7 +323,7 @@ pub const NativeQuicEngine = struct {
 
     fn v2BeginDrain(ctx: *anyopaque) void {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
-        self.draining = true;
+        self.beginDrain();
     }
 
     // ========================================================================
@@ -304,22 +354,41 @@ pub const NativeQuicEngine = struct {
     }
 
     pub fn getEarliestExpiry(self: *const NativeQuicEngine) ?u64 {
-        if (self.active_conns.items.len == 0) return null;
-        var earliest: ?u64 = null;
-        for (self.active_conns.items) |conn| {
-            if (conn.pto_deadline) |dl| {
-                if (earliest == null or dl < earliest.?) {
-                    earliest = dl;
-                }
-            }
-        }
-        return earliest;
+        if (self.earliest_expiry == std.math.maxInt(u64)) return null;
+        return self.earliest_expiry;
     }
 
     pub fn checkAndHandleAllExpiries(self: *NativeQuicEngine, now_ts: u64, sender: anytype) usize {
         _ = sender;
+        if (self.earliest_expiry > now_ts) return 0;
+
         var expired_count: usize = 0;
-        for (self.active_conns.items) |conn| {
+        var next_earliest: u64 = std.math.maxInt(u64);
+        var i: usize = 0;
+        while (i < self.active_conns.items.len) {
+            const conn = self.active_conns.items[i];
+            if (conn.draining_deadline) |dl| {
+                if (now_ts >= dl) {
+                    // A borrowed poll result must be committed (possibly with
+                    // zero accepted) before its connection can be reclaimed.
+                    if (std.mem.indexOfScalar(*NativeConnection, self.tx_offered[0..self.tx_offered_count], conn) != null) {
+                        next_earliest = @min(next_earliest, dl);
+                        i += 1;
+                        continue;
+                    }
+                    self.removeConnection(conn);
+                    expired_count += 1;
+                    continue;
+                }
+                next_earliest = @min(next_earliest, dl);
+            }
+            if (conn.old_key_deadline) |dl| {
+                if (now_ts >= dl) {
+                    if (conn.app_key_update) |*key_state| key_state.retireOld();
+                    conn.old_key_deadline = null;
+                    expired_count += 1;
+                } else next_earliest = @min(next_earliest, dl);
+            }
             if (conn.pto_deadline) |dl| {
                 if (now_ts >= dl) {
                     conn.handleTimeout(now_ts);
@@ -328,8 +397,13 @@ pub const NativeQuicEngine = struct {
                         self.markTxPending(conn);
                     }
                 }
+                if (conn.pto_deadline) |new_dl| {
+                    next_earliest = @min(next_earliest, new_dl);
+                }
             }
+            i += 1;
         }
+        self.earliest_expiry = next_earliest;
         return expired_count;
     }
 
@@ -365,47 +439,176 @@ pub const NativeQuicEngine = struct {
     }
 
     pub fn driveAllTx(self: *NativeQuicEngine, transport: anytype) !usize {
-        var slot_bufs: [16][1500]u8 = undefined;
-        var out_slots: [16]trait.TransmitDatagram = undefined;
-        for (0..16) |i| {
-            out_slots[i] = .{
-                .data = &slot_bufs[i],
-                .dst_addr = .{ .ip = 0, .port = 0 },
-            };
-        }
-
-        const polled = self.quicEngineV2().pollTransmit(&out_slots, self.cached_ts);
-        if (polled == 0) return 0;
-
+        if (self.tx_offered_count != 0) return error.WouldBlock;
         var sent: usize = 0;
-        for (out_slots[0..polled]) |*slot| {
-            if (slot.len > 0) {
-                _ = transport.sendToAddr(slot.dst_addr, slot.data[0..slot.len]) catch |err| {
-                    std.log.warn("driveAllTx sendToAddr failed: {}", .{err});
-                    continue;
-                };
-                sent += 1;
+        var i: usize = 0;
+        while (i < self.tx_pending_conns.items.len) {
+            const conn = self.tx_pending_conns.items[i];
+            while (conn.peekPendingTx()) |pkt| {
+                if (!conn.canOfferPending(0)) {
+                    conn.close(0x01, "packet number history exhausted");
+                    break;
+                }
+                if (pkt.len > 0) {
+                    const written = transport.sendToAddr(conn.remote_addr, pkt.data[0..pkt.len]) catch |err| {
+                        std.log.warn("driveAllTx sendToAddr failed: {}", .{err});
+                        break;
+                    };
+                    if (written != pkt.len) {
+                        std.log.warn("driveAllTx refused partial UDP datagram: {d}/{d}", .{ written, pkt.len });
+                        break;
+                    }
+                    sent += 1;
+                }
+                conn.consumePendingTxAt(self.cached_ts);
+                if (conn.pto_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
+            }
+            if (conn.tx_count == 0) {
+                conn.in_tx_pending = false;
+                _ = self.tx_pending_conns.swapRemove(i);
+            } else {
+                i += 1;
             }
         }
-        self.quicEngineV2().onTxCommitted(@intCast(sent));
+        self.packets_sent += sent;
         return sent;
     }
 
+    fn removeConnection(self: *NativeQuicEngine, conn: *NativeConnection) void {
+        if (self.connections.get(conn.scid)) |entry| {
+            if (entry == conn) _ = self.connections.remove(conn.scid);
+        }
+        if (self.connections.get(conn.original_dcid)) |entry| {
+            if (entry == conn) _ = self.connections.remove(conn.original_dcid);
+        }
+        for (self.tx_pending_conns.items, 0..) |entry, idx| {
+            if (entry == conn) {
+                _ = self.tx_pending_conns.swapRemove(idx);
+                break;
+            }
+        }
+        for (self.active_conns.items, 0..) |entry, idx| {
+            if (entry == conn) {
+                _ = self.active_conns.swapRemove(idx);
+                break;
+            }
+        }
+        conn.deinit();
+    }
+
     pub fn cleanupExpiredConnections(self: *NativeQuicEngine, now_ns: i128) usize {
-        _ = self;
-        _ = now_ns;
-        // 首期清理骨架
-        return 0;
+        if (now_ns < 0 or now_ns > std.math.maxInt(u64)) return 0;
+        return self.checkAndHandleAllExpiries(@intCast(now_ns), null);
     }
 
     pub fn beginDrain(self: *NativeQuicEngine) void {
+        if (self.draining) return;
         self.draining = true;
+        const now = self.getTimestamp();
+        for (self.active_conns.items) |conn| {
+            conn.last_activity_ts = now;
+            conn.close(0, "server draining");
+            if (conn.draining_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
+            if (conn.tx_count > 0) self.markTxPending(conn);
+        }
     }
 };
 
 // ============================================================================
 // 单元测试：NativeQuicEngine 全链路端到端握手批处理与出站拉取
 // ============================================================================
+
+test "drain schedules close and reclaims aliases and pending references at deadline" {
+    const testing = std.testing;
+    const engine = try NativeQuicEngine.init(testing.allocator, .{});
+    defer engine.deinit();
+    const scid = trait.ConnectionId.init("server01");
+    const odcid = trait.ConnectionId.init("client01");
+    const conn = try NativeConnection.init(testing.allocator, scid, odcid, .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
+    try engine.connections.put(scid, conn);
+    try engine.connections.put(odcid, conn);
+    try engine.active_conns.append(testing.allocator, conn);
+    engine.cached_ts = 1000;
+    engine.beginDrain();
+    try testing.expect(engine.draining);
+    try testing.expect(conn.state == .closing or conn.state == .draining);
+    const deadline = conn.draining_deadline orelse return error.MissingDeadline;
+    try testing.expectEqual(@as(?u64, deadline), engine.getEarliestExpiry());
+    try testing.expect(conn.tx_count > 0);
+    try testing.expectEqual(@as(usize, 0), engine.checkAndHandleAllExpiries(deadline - 1, null));
+    try testing.expectEqual(@as(usize, 1), engine.checkAndHandleAllExpiries(deadline, null));
+    try testing.expectEqual(@as(usize, 0), engine.active_conns.items.len);
+    try testing.expectEqual(@as(usize, 0), engine.tx_pending_conns.items.len);
+    try testing.expect(!engine.connections.contains(scid));
+    try testing.expect(!engine.connections.contains(odcid));
+    try testing.expectEqual(@as(?u64, null), engine.getEarliestExpiry());
+}
+
+test "pollTransmit retains uncommitted datagrams and never truncates" {
+    const testing = std.testing;
+    const engine = try NativeQuicEngine.init(testing.allocator, .{});
+    defer engine.deinit();
+    const scid = trait.ConnectionId.init("server02");
+    const odcid = trait.ConnectionId.init("client02");
+    const conn = try NativeConnection.init(testing.allocator, scid, odcid, .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
+    try engine.connections.put(scid, conn);
+    try engine.connections.put(odcid, conn);
+    try engine.active_conns.append(testing.allocator, conn);
+    for (0..3) |i| {
+        conn.pending_tx[i] = .{ .len = 4, .pn = @intCast(i) };
+        @memset(conn.pending_tx[i].data[0..4], @intCast(i + 1));
+    }
+    conn.tx_head = 0;
+    conn.tx_tail = 3;
+    conn.tx_count = 3;
+    engine.markTxPending(conn);
+    const v2 = engine.quicEngineV2();
+    var tiny: [3]u8 = undefined;
+    var too_small = [_]trait.TransmitDatagram{.{ .data = &tiny, .dst_addr = .{} }};
+    try testing.expectEqual(@as(u32, 0), v2.pollTransmit(&too_small, 10));
+    try testing.expectEqual(@as(usize, 3), conn.tx_count);
+    var buffers: [3][8]u8 = undefined;
+    var out: [3]trait.TransmitDatagram = undefined;
+    for (&out, 0..) |*slot, i| slot.* = .{ .data = &buffers[i], .dst_addr = .{} };
+    try testing.expectEqual(@as(u32, 3), v2.pollTransmit(&out, 10));
+    try testing.expectEqual(@as(usize, 3), conn.tx_count);
+    v2.onTxCommitted(2);
+    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqualSlices(u8, &.{ 3, 3, 3, 3 }, conn.peekPendingTx().?.slice());
+    try testing.expectEqual(@as(u32, 1), v2.pollTransmit(out[0..1], 11));
+    v2.onTxCommitted(0);
+    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(u32, 1), v2.pollTransmit(out[0..1], 12));
+    v2.onTxCommitted(1);
+    try testing.expectEqual(@as(usize, 0), conn.tx_count);
+}
+
+test "PTO starts only after a tracked datagram is committed" {
+    const testing = std.testing;
+    const engine = try NativeQuicEngine.init(testing.allocator, .{});
+    defer engine.deinit();
+    const scid = trait.ConnectionId.init("server03");
+    const conn = try NativeConnection.init(testing.allocator, scid, trait.ConnectionId.init("client03"), .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
+    try engine.connections.put(scid, conn);
+    try engine.active_conns.append(testing.allocator, conn);
+    const pkt = try conn.reservePendingTxSlot();
+    pkt.len = 4;
+    @memset(pkt.data[0..4], 1);
+    pkt.space = .initial;
+    pkt.pn = 0;
+    pkt.tracked = true;
+    engine.markTxPending(conn);
+    const v2 = engine.quicEngineV2();
+    var buffer: [8]u8 = undefined;
+    var out = [_]trait.TransmitDatagram{.{ .data = &buffer, .dst_addr = .{} }};
+    try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, 100));
+    v2.onTxCommitted(0);
+    try testing.expectEqual(@as(?u64, null), v2.nextDeadline());
+    try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, 200));
+    v2.onTxCommitted(1);
+    try testing.expectEqual(@as(?u64, 200 + conn.rtt.computePto(0)), conn.pto_deadline);
+    try testing.expectEqual(conn.pto_deadline, v2.nextDeadline());
+}
 
 test "NativeQuicEngine full handshake ingest and transmit cycle" {
     const testing = std.testing;

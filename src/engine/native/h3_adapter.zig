@@ -28,10 +28,22 @@ pub const NativeH3Handler = struct {
         self: *NativeH3Handler,
         stream: *stream_mod.Stream,
     ) !?http3.Request {
+        // FIN is only marked received after all bytes up to the final offset
+        // have been reassembled. A valid HEADERS prefix is not a complete request.
+        if (!stream.fin_received) return null;
         const data = stream.getRxData();
-        if (data.len == 0) return null;
+        var req = try http3.parseRequest(data, self.allocator);
+        errdefer req.deinit(self.allocator);
 
-        return try http3.parseRequest(data, self.allocator);
+        // parseRequest may borrow a single DATA frame from the stream. Keep the
+        // returned request valid even if the stream buffer is reused or freed.
+        if (req.body.len > 0) {
+            const body = try self.allocator.dupe(u8, req.body);
+            errdefer self.allocator.free(body);
+            try req.allocated_strings.append(self.allocator, body);
+            req.body = body;
+        }
+        return req;
     }
 
     /// 生成标准的 HTTP/3 200 OK 响应载荷（包含 HEADERS 帧与 DATA 帧）
@@ -99,4 +111,50 @@ test "NativeH3Handler request parsing and response building" {
     try testing.expect(resp_arr.items.len > 0);
     // 验证响应首字节为 HEADERS 帧类型 (0x01)
     try testing.expectEqual(@as(u8, @intCast(http3.FrameType.HEADERS)), resp_arr.items[0]);
+}
+
+test "NativeH3Handler waits for complete FIN and owns request body" {
+    const testing = std.testing;
+    var handler = NativeH3Handler.init(testing.allocator);
+    const stream = try stream_mod.Stream.init(testing.allocator, 0);
+    var headers = [_]http3.Header{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = "content-length", .value = "5" },
+    };
+    var encoded: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer encoded.deinit(testing.allocator);
+    try qpack.encodeHeaders(&headers, &encoded, testing.allocator);
+    var bytes: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer bytes.deinit(testing.allocator);
+    try bytes.append(testing.allocator, 1);
+    var length: [8]u8 = undefined;
+    const n = try packet.VarInt.encode(encoded.items.len, &length);
+    try bytes.appendSlice(testing.allocator, length[0..n]);
+    try bytes.appendSlice(testing.allocator, encoded.items);
+    const header_end = bytes.items.len;
+    try bytes.appendSlice(testing.allocator, &.{ 0, 5 });
+    try bytes.appendSlice(testing.allocator, "hello");
+
+    try stream.ingestRxDataAtOffset(0, bytes.items[0..header_end], false);
+    try testing.expect((try handler.tryProcessRequest(stream)) == null);
+    // FIN can arrive before the gap preceding it; neither is ready to dispatch.
+    try stream.ingestRxDataAtOffset(header_end + 3, bytes.items[header_end + 3 ..], true);
+    try testing.expect((try handler.tryProcessRequest(stream)) == null);
+    try stream.ingestRxDataAtOffset(header_end, bytes.items[header_end .. header_end + 3], false);
+    var req = (try handler.tryProcessRequest(stream)).?;
+    defer req.deinit(testing.allocator);
+    stream.deinit();
+    try testing.expectEqualStrings("hello", req.body);
+    try testing.expectEqualStrings("POST", req.method);
+}
+
+test "NativeH3Handler rejects incomplete frame at FIN" {
+    const testing = std.testing;
+    var handler = NativeH3Handler.init(testing.allocator);
+    const stream = try stream_mod.Stream.init(testing.allocator, 0);
+    defer stream.deinit();
+    try stream.ingestRxDataAtOffset(0, &.{ 1, 5, 0 }, true);
+    try testing.expectError(error.IncompleteFrame, handler.tryProcessRequest(stream));
 }

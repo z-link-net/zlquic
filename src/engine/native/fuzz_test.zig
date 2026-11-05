@@ -142,7 +142,7 @@ test "Chaos: Packet Drop simulation and recovery trigger" {
     try testing.expect(ack_res.lost_bytes >= 3600);
 
     // 触发拥塞事件
-    cc.onCongestionEvent(1_200_000, 1_000_000);
+    cc.onCongestionEvent(1_200_000, 1_000_000, 0, 0);
     try testing.expectEqual(congestion.CongestionState.recovery, cc.state);
     // 拥塞窗口减半
     try testing.expectEqual(@as(usize, 6000), cc.congestion_window);

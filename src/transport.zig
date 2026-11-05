@@ -210,7 +210,7 @@ pub const UdpTransport = struct {
                         (@as(u32, bytes[14]) << 8) | @as(u32, bytes[15]);
                     return .{
                         .data = data,
-                        .remote_ip = std.mem.bigToNative(u32, n),
+                        .remote_ip = n,
                         .remote_port = port,
                         .local_port = local_port,
                         .remote_family = .ipv4,
@@ -316,13 +316,15 @@ pub const UdpTransport = struct {
         var valid: usize = 0;
         for (msgs[0..batch_size]) |m| {
             const sa = &sa_storage[valid];
-            @memset(&sa.storage, 0);
             switch (m.dst.family) {
                 .ipv4 => {
                     const s4: *std.posix.sockaddr.in = @ptrCast(sa);
-                    s4.family = std.posix.AF.INET;
-                    s4.port = std.mem.nativeToBig(u16, m.dst.port);
-                    s4.addr = std.mem.nativeToBig(u32, m.dst.ip);
+                    s4.* = .{
+                        .family = std.posix.AF.INET,
+                        .port = std.mem.nativeToBig(u16, m.dst.port),
+                        .addr = std.mem.nativeToBig(u32, m.dst.ip),
+                        .zero = [_]u8{0} ** 8,
+                    };
                     iovecs[valid] = .{ .base = @constCast(m.data.ptr), .len = m.data.len };
                     mmsgs[valid] = .{
                         .hdr = .{
@@ -339,10 +341,13 @@ pub const UdpTransport = struct {
                 },
                 .ipv6 => {
                     const s6: *std.posix.sockaddr.in6 = @ptrCast(sa);
-                    s6.family = std.posix.AF.INET6;
-                    s6.port = std.mem.nativeToBig(u16, m.dst.port);
-                    s6.flowinfo = 0;
-                    s6.addr = m.dst.ip6;
+                    s6.* = .{
+                        .family = std.posix.AF.INET6,
+                        .port = std.mem.nativeToBig(u16, m.dst.port),
+                        .flowinfo = 0,
+                        .addr = m.dst.ip6,
+                        .scope_id = 0,
+                    };
                     s6.scope_id = 0;
                     iovecs[valid] = .{ .base = @constCast(m.data.ptr), .len = m.data.len };
                     mmsgs[valid] = .{
@@ -427,7 +432,6 @@ pub const UdpTransport = struct {
 
         for (out_bufs[0..batch_size], 0..) |buf, i| {
             addr_lens[i] = @sizeOf(SockRaw);
-            @memset(&sa_storage[i].storage, 0);
             iovecs[i] = .{ .base = buf.ptr, .len = buf.len };
             mmsgs[i] = .{
                 .hdr = .{
@@ -489,6 +493,22 @@ pub const UdpTransport = struct {
         return self.recvmmsgBatch(self.recv_pool[0..cap], out[0..cap]);
     }
 };
+
+test "IPv4-mapped IPv6 peer preserves IPv4 address" {
+    var raw: SockRaw = .{};
+    const addr: *std.posix.sockaddr.in6 = @ptrCast(&raw);
+    addr.* = .{
+        .family = std.posix.AF.INET6,
+        .port = std.mem.nativeToBig(u16, 12345),
+        .flowinfo = 0,
+        .addr = [_]u8{0} ** 10 ++ [_]u8{ 0xff, 0xff, 127, 0, 0, 1 },
+        .scope_id = 0,
+    };
+    const peer = UdpTransport.fillPeer(&raw, 443, "x").?.toRemoteAddr();
+    try std.testing.expectEqual(AddrFamily.ipv4, peer.family);
+    try std.testing.expectEqual(@as(u32, 0x7f000001), peer.ip);
+    try std.testing.expectEqual(@as(u16, 12345), peer.port);
+}
 
 // ============================================================================
 // 单元测试：原生 syscall 批量收发路径

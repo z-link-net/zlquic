@@ -47,6 +47,7 @@ test {
     _ = @import("crypto_provider.zig");
     _ = @import("engine/trait.zig");
     _ = @import("engine/native/engine.zig");
+    _ = @import("engine/native/retransmit.zig");
     if (std.mem.eql(u8, build_options.engine_type, "hybrid") or std.mem.eql(u8, build_options.engine_type, "both")) {
         _ = @import("engine/ngtcp2/crypto.zig");
         _ = @import("engine/ngtcp2/engine.zig");

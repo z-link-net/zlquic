@@ -53,6 +53,8 @@ pub const Stream = struct {
     rx_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
     rx_read_offset: usize = 0,
     rx_contiguous_offset: u64 = 0, // 当前已连续交付的最大数据偏移
+    rx_highest_offset: u64 = 0, // RFC 9000 §4.1: 已接收帧的最高结束偏移（含空洞）
+    rx_final_size: ?u64 = null,
     /// 零拷贝直接引用的接收切片（同轮未分段连续到达时直通应用层解析，避免首层 memcpy）
     direct_rx_slice: ?[]const u8 = null,
 
@@ -131,6 +133,8 @@ pub const Stream = struct {
         self.rx_buf.clearRetainingCapacity();
         self.rx_read_offset = 0;
         self.rx_contiguous_offset = 0;
+        self.rx_highest_offset = 0;
+        self.rx_final_size = null;
         self.direct_rx_slice = null;
 
         for (self.buffered_chunks.items) |chunk| {
@@ -182,6 +186,36 @@ pub const Stream = struct {
         }
     }
 
+    fn markFinIfComplete(self: *Stream) void {
+        if (self.rx_final_size) |final_size| {
+            if (self.rx_contiguous_offset == final_size) self.markFinReceived();
+        }
+    }
+
+    /// 在连接级额度检查前调用；重复及重叠数据不重复计费。
+    /// 返回本帧成功接收后该流最高偏移的增量。调用者仅在 ingest 成功后累计。
+    pub fn previewRxFlowControlDelta(self: *const Stream, offset: u64, len: usize, fin: bool) !u64 {
+        const max_offset: u64 = (1 << 62) - 1;
+        if (offset > max_offset or len > max_offset - offset) return error.FlowControlViolation;
+        const end = offset + len;
+        if (end > self.max_rx_data) return error.FlowControlViolation;
+        if (self.rx_final_size) |final_size| {
+            if (end > final_size or (fin and end != final_size)) return error.FinalSizeViolation;
+        } else if (fin and end < self.rx_highest_offset) {
+            return error.FinalSizeViolation;
+        }
+        return end -| self.rx_highest_offset;
+    }
+
+    /// 新建流时按本端已通告的 transport parameters 设定接收额度。
+    pub fn configureRxFlowControl(self: *Stream, initial_limit: u64, window: u64) !void {
+        if (initial_limit > (1 << 62) - 1 or window > (1 << 62) - 1 or self.rx_highest_offset != 0 or self.rx_final_size != null)
+            return error.InvalidFlowControlLimit;
+        self.max_rx_data = initial_limit;
+        self.last_advertised_rx_offset = initial_limit;
+        self.rx_window_size = window;
+    }
+
     fn appendRxSlice(self: *Stream, data: []const u8) !void {
         if (data.len == 0) return;
         if (self.rx_buf.items.len == 0 and (self.inline_rx_len + data.len) <= self.inline_rx.len) {
@@ -216,7 +250,6 @@ pub const Stream = struct {
                 try self.appendRxSlice(chunk.data[delta..]);
                 self.rx_contiguous_offset += chunk.data.len - delta;
             }
-            if (chunk.fin) self.markFinReceived();
         }
         if (prefix == 0) return;
 
@@ -238,10 +271,8 @@ pub const Stream = struct {
     pub fn ingestRxDataAtOffset(self: *Stream, offset: u64, data: []const u8, fin: bool) !void {
         if (self.state == .closed or self.state == .reset) return;
 
-        // 流控校验：超出当前允许上限时拒绝
-        if (offset + data.len > self.max_rx_data) {
-            return error.FlowControlViolation;
-        }
+        _ = try self.previewRxFlowControlDelta(offset, data.len, fin);
+        const end = offset + data.len;
 
         if (self.direct_rx_slice) |drs| {
             try self.appendRxSlice(drs);
@@ -253,9 +284,6 @@ pub const Stream = struct {
             if (data.len > 0) {
                 try self.appendRxSlice(data);
                 self.rx_contiguous_offset += data.len;
-            }
-            if (fin) {
-                self.markFinReceived();
             }
             // 检查是否有此前已缓存的后序分段可供拼接
             try self.drainContiguousBufferedChunks();
@@ -303,7 +331,9 @@ pub const Stream = struct {
                 }
             }
             if (is_dup or trim_data.len == 0) {
-                if (fin) self.markFinReceived();
+                self.rx_highest_offset = @max(self.rx_highest_offset, end);
+                if (fin) self.rx_final_size = end;
+                self.markFinIfComplete();
                 return;
             }
             if (self.buffered_bytes + trim_data.len > self.max_buffered_bytes) {
@@ -336,14 +366,12 @@ pub const Stream = struct {
                 const slice = data[delta..];
                 try self.appendRxSlice(slice);
                 self.rx_contiguous_offset += slice.len;
-                if (fin) {
-                    self.markFinReceived();
-                }
                 try self.drainContiguousBufferedChunks();
-            } else if (fin) {
-                self.markFinReceived();
             }
         }
+        self.rx_highest_offset = @max(self.rx_highest_offset, end);
+        if (fin) self.rx_final_size = end;
+        self.markFinIfComplete();
     }
 
     /// 丢弃已缓存的接收字节（保留流控计数与连续偏移，只释放存储）。
@@ -356,6 +384,23 @@ pub const Stream = struct {
         self.rx_buf.clearRetainingCapacity();
         self.inline_rx_len = 0;
         self.rx_read_offset = 0;
+    }
+
+    /// Consume the contiguous bytes currently exposed to the application.
+    /// Call only after all borrowed views are released. Out-of-order buffered
+    /// chunks are retained until their missing prefix arrives.
+    pub fn consumeRx(self: *Stream, count: usize) !void {
+        const available = self.getRxData().len;
+        if (count > available) return error.InvalidConsume;
+        if (count == 0) return;
+        self.rx_bytes_consumed += count;
+        self.rx_read_offset += count;
+        if (self.rx_read_offset == (if (self.direct_rx_slice) |s| s.len else if (self.rx_buf.items.len != 0) self.rx_buf.items.len else self.inline_rx_len)) {
+            self.direct_rx_slice = null;
+            self.rx_buf.clearRetainingCapacity();
+            self.inline_rx_len = 0;
+            self.rx_read_offset = 0;
+        }
     }
 
     /// 获取当前已接收且重组完毕的连续数据切片
@@ -432,8 +477,10 @@ pub const Stream = struct {
 
     /// 判定是否需要通告更新 MAX_STREAM_DATA（当已消费超窗口 50% 时）
     pub fn shouldSendMaxStreamData(self: *Stream) ?u64 {
-        if (self.rx_bytes_consumed + (self.rx_window_size / 2) >= self.last_advertised_rx_offset) {
-            const new_limit = self.rx_bytes_consumed + self.rx_window_size;
+        if (self.rx_final_size != null) return null;
+        if (self.rx_bytes_consumed +| (self.rx_window_size / 2) >= self.last_advertised_rx_offset) {
+            const new_limit = @min(self.rx_bytes_consumed +| self.rx_window_size, (1 << 62) - 1);
+            if (new_limit <= self.last_advertised_rx_offset) return null;
             self.max_rx_data = new_limit;
             self.last_advertised_rx_offset = new_limit;
             return new_limit;
@@ -570,6 +617,24 @@ pub const Stream = struct {
 // ============================================================================
 // 单元测试
 // ============================================================================
+test "consumeRx releases only contiguous application-consumed bytes" {
+    const testing = std.testing;
+    const stream = try Stream.init(testing.allocator, 0);
+    defer stream.deinit();
+    try stream.ingestRxDataAtOffset(0, "abc", false);
+    try stream.ingestRxDataAtOffset(5, "fg", true);
+    try testing.expectError(error.InvalidConsume, stream.consumeRx(4));
+    try stream.consumeRx(3);
+    try testing.expectEqual(@as(u64, 3), stream.rx_bytes_consumed);
+    try testing.expectEqual(@as(usize, 1), stream.buffered_chunks.items.len);
+    try stream.ingestRxDataAtOffset(3, "de", false);
+    try testing.expectEqualStrings("defg", stream.getRxData());
+    try testing.expect(stream.fin_received);
+    try stream.consumeRx(4);
+    try testing.expectEqual(@as(u64, 7), stream.rx_bytes_consumed);
+    try testing.expectEqual(@as(usize, 0), stream.getRxData().len);
+}
+
 test "StreamType parsing from ID" {
     try std.testing.expectEqual(StreamType.client_bidi, StreamType.fromId(0));
     try std.testing.expectEqual(StreamType.server_bidi, StreamType.fromId(1));
@@ -692,6 +757,34 @@ test "Stream flow control MAX_STREAM_DATA triggering" {
 
     // 再次检查已无更新
     try std.testing.expect(stream.shouldSendMaxStreamData() == null);
+}
+
+test "receive flow control counts highest offset once and validates final size" {
+    const stream = try Stream.init(std.testing.allocator, 0);
+    defer stream.deinit();
+    try stream.configureRxFlowControl(64, 64);
+
+    try std.testing.expectEqual(@as(u64, 12), try stream.previewRxFlowControlDelta(8, 4, false));
+    try stream.ingestRxDataAtOffset(8, "ijkl", false);
+    try std.testing.expectEqual(@as(u64, 12), stream.rx_highest_offset);
+    try std.testing.expectEqual(@as(u64, 0), try stream.previewRxFlowControlDelta(8, 4, false));
+    try stream.ingestRxDataAtOffset(8, "ijkl", false);
+    try std.testing.expectEqual(@as(u64, 2), try stream.previewRxFlowControlDelta(10, 4, false));
+    try stream.ingestRxDataAtOffset(10, "klmn", false);
+    try std.testing.expectEqual(@as(u64, 14), stream.rx_highest_offset);
+
+    try std.testing.expectError(error.FinalSizeViolation, stream.previewRxFlowControlDelta(0, 13, true));
+    try std.testing.expectEqual(@as(u64, 0), try stream.previewRxFlowControlDelta(14, 0, true));
+    try stream.ingestRxDataAtOffset(14, "", true);
+    try std.testing.expectEqual(@as(?u64, 14), stream.rx_final_size);
+    try std.testing.expect(!stream.fin_received);
+    try std.testing.expectError(error.FinalSizeViolation, stream.previewRxFlowControlDelta(14, 1, false));
+    try std.testing.expectError(error.FinalSizeViolation, stream.previewRxFlowControlDelta(13, 0, true));
+    try stream.ingestRxDataAtOffset(0, "abcdefgh", false);
+    try std.testing.expect(stream.fin_received);
+    try std.testing.expectEqual(@as(u64, 0), try stream.previewRxFlowControlDelta(0, 14, false));
+    try std.testing.expectError(error.FlowControlViolation, stream.previewRxFlowControlDelta(64, 1, false));
+    try std.testing.expectError(error.FlowControlViolation, stream.previewRxFlowControlDelta(std.math.maxInt(u64), 1, false));
 }
 
 test "Stream write 不受伪造配额门控：整段缓冲，未发出的部分留在 tx_buf" {

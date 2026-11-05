@@ -243,8 +243,7 @@ pub fn encodeHeaderField(h: Header, out: *std.ArrayListUnmanaged(u8), allocator:
     } else {
         // 3. 键值均为字面量：Literal Field Line without Name Reference (001Nxxxx)
         // 001 0 (N=0) -> 0x20
-        try out.append(allocator, 0x20);
-        try encodeString(h.name, out, allocator);
+        try encodePrefixedString(h.name, out, allocator, 0x20, 3);
         try encodeString(h.value, out, allocator);
     }
 }
@@ -408,8 +407,7 @@ pub fn decodeHeadersWithDyn(
             });
         } else if ((b & 0xe0) == 0x20) {
             // 5. Literal Field Line without Name Reference (001xxxxx)
-            offset += 1;
-            const name_res = try decodeString(data[offset..], allocated_strings, allocator);
+            const name_res = try decodePrefixedString(data[offset..], allocated_strings, allocator, 3);
             offset += name_res.read_len;
             const val_res = try decodeString(data[offset..], allocated_strings, allocator);
             offset += val_res.read_len;
@@ -425,6 +423,10 @@ pub fn decodeHeadersWithDyn(
 }
 
 fn encodeString(str: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
+    return encodePrefixedString(str, out, allocator, 0, 7);
+}
+
+fn encodePrefixedString(str: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, prefix: u8, bits: u3) !void {
     // RFC 9204 §4.5.1 的 H 位：逐字段择优，只在 Huffman 真正缩短时才压缩。
     // 收益来自小写字母与 0/1/2（5 位码）、常见符号（6~7 位）；而控制字符与多字节 UTF-8 是 20~30 位码，
     // Huffman 反而膨胀（例如 "a\nb" 原文 3 字节 -> 编码 6 字节），这类字段必须保持原文。
@@ -433,13 +435,14 @@ fn encodeString(str: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: st
     const use_huffman = huff_len < str.len;
     const wire_len: usize = if (use_huffman) huff_len else str.len;
 
-    // 7-bit prefix 编码长度（RFC 9204 §4.1.1: 0..126，127 续接 varint），Huffman 时最高位 H=1
-    if (wire_len < 127) {
-        const first: u8 = if (use_huffman) @intCast(0x80 | wire_len) else @intCast(wire_len);
-        try out.append(allocator, first);
+    const max_len: usize = (@as(usize, 1) << bits) - 1;
+    const huffman_bit: u8 = @as(u8, 1) << bits;
+    const flags = prefix | (if (use_huffman) huffman_bit else @as(u8, 0));
+    if (wire_len < max_len) {
+        try out.append(allocator, flags | @as(u8, @intCast(wire_len)));
     } else {
-        try out.append(allocator, if (use_huffman) 0xff else 0x7f);
-        try encodeVarInt(wire_len - 127, out, allocator);
+        try out.append(allocator, flags | @as(u8, @intCast(max_len)));
+        try encodeVarInt(wire_len - max_len, out, allocator);
     }
     if (use_huffman) {
         try huffman.encodeHuffman(str, out, allocator);
@@ -458,23 +461,34 @@ fn decodeString(
     allocated_strings: *std.ArrayListUnmanaged([]const u8),
     allocator: std.mem.Allocator,
 ) !DecodeStringResult {
+    return decodePrefixedString(data, allocated_strings, allocator, 7);
+}
+
+fn decodePrefixedString(
+    data: []const u8,
+    allocated_strings: *std.ArrayListUnmanaged([]const u8),
+    allocator: std.mem.Allocator,
+    bits: u3,
+) !DecodeStringResult {
     if (data.len == 0) return error.UnexpectedEof;
     var offset: usize = 0;
     const b = data[offset];
     offset += 1;
-    const is_huffman = (b & 0x80) != 0;
-    var len: usize = b & 0x7f;
-    if (len == 0x7f) {
+    const max_len: u8 = (@as(u8, 1) << bits) - 1;
+    const is_huffman = (b & (@as(u8, 1) << bits)) != 0;
+    var len: usize = b & max_len;
+    if (len == max_len) {
         const var_res = try decodeVarInt(data[offset..]);
         len += var_res.val;
         offset += var_res.len;
     }
-    if (data.len < offset + len) return error.UnexpectedEof;
+    if (len > data.len - offset) return error.UnexpectedEof;
     const raw_bytes = data[offset .. offset + len];
     offset += len;
 
     if (is_huffman) {
         const decoded_str = try huffman.decodeHuffmanAlloc(raw_bytes, allocator);
+        errdefer allocator.free(decoded_str);
         try allocated_strings.append(allocator, decoded_str);
         return .{ .str = decoded_str, .read_len = offset };
     } else {
@@ -573,8 +587,8 @@ test "QPACK 发送侧逐字段择优 Huffman：H 位与净收益" {
         try std.testing.expectEqual(@as(usize, 29), wire.items.len);
         try std.testing.expectEqual(@as(u8, 0x00), wire.items[0]); // Required Insert Count
         try std.testing.expectEqual(@as(u8, 0x00), wire.items[1]); // Delta Base
-        try std.testing.expectEqual(@as(u8, 0x20), wire.items[2]); // Literal Field Line w/o Name Reference
-        try std.testing.expectEqual(@as(u8, 0x8b), wire.items[3]); // H=1, 名称长度 11
+        try std.testing.expectEqual(@as(u8, 0x2f), wire.items[2]); // H=1, 名称长度前缀饱和
+        try std.testing.expectEqual(@as(u8, 0x04), wire.items[3]); // 名称长度 7+4
         try std.testing.expectEqual(@as(u8, 0x8d), wire.items[15]); // H=1, 取值长度 13（3+1+11 之后）
 
         var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
@@ -593,10 +607,10 @@ test "QPACK 发送侧逐字段择优 Huffman：H 位与净收益" {
         defer wire.deinit(allocator);
         try encodeHeaders(&headers, &wire, allocator);
 
-        try std.testing.expectEqual(@as(usize, 16), wire.items.len);
-        try std.testing.expectEqual(@as(u8, 0x85), wire.items[3]); // 名称仍走 Huffman（7->5）
-        try std.testing.expectEqual(@as(u8, 0x06), wire.items[9]); // 取值 H=0，长度 6
-        try std.testing.expectEqualStrings("你好", wire.items[10..]); // 原文字节逐字节可见
+        try std.testing.expectEqual(@as(usize, 15), wire.items.len);
+        try std.testing.expectEqual(@as(u8, 0x2d), wire.items[2]); // 名称仍走 Huffman（7->5）
+        try std.testing.expectEqual(@as(u8, 0x06), wire.items[8]); // 取值 H=0，长度 6
+        try std.testing.expectEqualStrings("你好", wire.items[9..]); // 原文字节逐字节可见
 
         var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
         defer decoded.deinit(allocator);
@@ -885,4 +899,66 @@ test "QPACK decodeHeadersWithDyn RIC prefix: 127 vs 255" {
     try std.testing.expectEqual(@as(usize, 1), decoded2.items.len);
     try std.testing.expectEqualStrings(":path", decoded2.items[0].name);
     try std.testing.expectEqualStrings("/", decoded2.items[0].value);
+}
+
+test "QPACK literal name standard wire and following field" {
+    const allocator = std.testing.allocator;
+    var wire: std.ArrayListUnmanaged(u8) = .empty;
+    defer wire.deinit(allocator);
+    try wire.appendSlice(allocator, &.{ 0, 0, 0x27, 0x02 });
+    try wire.appendSlice(allocator, "x-example");
+    try wire.appendSlice(allocator, &.{ 0x7f, 0x81, 0x07 }); // 127 + 897 = 1024
+    try wire.appendNTimes(allocator, 'v', 1024);
+    try wire.append(allocator, 0xd1); // :method GET
+    var decoded: std.ArrayListUnmanaged(Header) = .empty;
+    defer decoded.deinit(allocator);
+    var owned: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer freeOwnedStrings(allocator, &owned);
+    try decodeHeaders(wire.items, &decoded, &owned, allocator);
+    try std.testing.expectEqual(@as(usize, 2), decoded.items.len);
+    try std.testing.expectEqualStrings("x-example", decoded.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1024), decoded.items[0].value.len);
+    try std.testing.expectEqualStrings(":method", decoded.items[1].name);
+    try std.testing.expectEqualStrings("GET", decoded.items[1].value);
+}
+
+test "QPACK literal name three bit length boundaries" {
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 1, 6, 7, 8, 134, 135 }) |len| {
+        var name: [135]u8 = undefined;
+        @memset(name[0..len], '~'); // Huffman expands this character.
+        var wire: std.ArrayListUnmanaged(u8) = .empty;
+        defer wire.deinit(allocator);
+        try encodeHeaders(&.{.{ .name = name[0..len], .value = "" }}, &wire, allocator);
+        try std.testing.expectEqual((@as(u8, 0x20) | @as(u8, @intCast(@min(len, 7)))), wire.items[2]);
+        if (len >= 7) {
+            try std.testing.expectEqual(@as(u8, @intCast((len - 7) & 0x7f)) | (if (len >= 135) @as(u8, 0x80) else 0), wire.items[3]);
+            if (len >= 135) try std.testing.expectEqual(@as(u8, 1), wire.items[4]);
+        }
+        var decoded: std.ArrayListUnmanaged(Header) = .empty;
+        defer decoded.deinit(allocator);
+        var owned: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer freeOwnedStrings(allocator, &owned);
+        try decodeHeaders(wire.items, &decoded, &owned, allocator);
+        try std.testing.expectEqualStrings(name[0..len], decoded.items[0].name);
+    }
+}
+
+test "QPACK literal name Huffman standard bytes and truncation" {
+    const allocator = std.testing.allocator;
+    // RFC 7541 Huffman representation of www.example.com, embedded in QPACK.
+    const wire = [_]u8{ 0, 0, 0x2f, 5, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff, 0, 0xd1 };
+    var decoded: std.ArrayListUnmanaged(Header) = .empty;
+    defer decoded.deinit(allocator);
+    var owned: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer freeOwnedStrings(allocator, &owned);
+    try decodeHeaders(&wire, &decoded, &owned, allocator);
+    try std.testing.expectEqual(@as(usize, 2), decoded.items.len);
+    try std.testing.expectEqualStrings("www.example.com", decoded.items[0].name);
+    try std.testing.expectEqualStrings("GET", decoded.items[1].value);
+    var truncated: std.ArrayListUnmanaged(Header) = .empty;
+    defer truncated.deinit(allocator);
+    var truncated_owned: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer freeOwnedStrings(allocator, &truncated_owned);
+    try std.testing.expectError(error.UnexpectedEof, decodeHeaders(wire[0..8], &truncated, &truncated_owned, allocator));
 }

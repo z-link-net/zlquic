@@ -2402,7 +2402,9 @@ fn applyConfig(
     settings.cc_algo = switch (cfg.congestion_control) {
         .cubic => c.NGTCP2_CC_ALGO_CUBIC,
         .reno => c.NGTCP2_CC_ALGO_RENO,
-        .bbr => c.NGTCP2_CC_ALGO_BBR,
+        // ngtcp2 库仅内置 BBRv1；bbr2/bbr3 是 native 引擎独有实现，
+        // hybrid 引擎下回退 BBRv1（与 TCP 侧 zlink BBR2 的独立实现相对应）。
+        .bbr, .bbr2, .bbr3 => c.NGTCP2_CC_ALGO_BBR,
     };
     // PMTUD：ngtcp2 需要显式探测列表，关闭时把 no_pmtud 显式置 1，
     // 避免"默认开启但没有探测表"这一语义含糊的中间态。

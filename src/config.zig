@@ -78,11 +78,31 @@ pub const QuicConfig = struct {
     /// （TLS 证书路径不在 zlquic 配置内：加密与握手由 zlcore 注入的 provider 负责）
     local_port: u16 = 4433,
 
-    /// 拥塞控制算法枚举（对齐 ngtcp2_cc_algo）
+    /// 拥塞控制算法枚举。
+    /// cubic/reno/bbr 对齐 ngtcp2_cc_algo；bbr2/bbr3 为自研 native 引擎独有
+    /// （ngtcp2 库无对应实现，选 hybrid 引擎时回退到其 BBRv1）。
     pub const CongestionControl = enum {
         cubic,
         reno,
         bbr,
+        /// BBRv2：丢包率/ECN 阈值 + inflight_hi/lo 上界 + recover 收敛
+        bbr2,
+        /// BBRv3 (draft-cardwell-bbr-congestion-control)：6 相位增益循环、
+        /// 丢包定界 inflight_hi 但不离开 ProbeBW、ProbeRTT 窗口 min(4包, BDP)
+        bbr3,
+
+        /// 大小写不敏感解析；无法识别回退 cubic
+        pub fn parse(s: []const u8) CongestionControl {
+            if (std.ascii.eqlIgnoreCase(s, "bbr3")) return .bbr3;
+            if (std.ascii.eqlIgnoreCase(s, "bbr2")) return .bbr2;
+            if (std.ascii.eqlIgnoreCase(s, "bbr") or std.ascii.eqlIgnoreCase(s, "bbr1")) return .bbr;
+            if (std.ascii.eqlIgnoreCase(s, "reno") or std.ascii.eqlIgnoreCase(s, "newreno")) return .reno;
+            return .cubic;
+        }
+
+        pub fn name(self: CongestionControl) []const u8 {
+            return @tagName(self);
+        }
     };
 
     pub fn validate(self: *const QuicConfig) !void {

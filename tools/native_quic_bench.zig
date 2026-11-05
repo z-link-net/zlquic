@@ -27,6 +27,32 @@ const UdpTransport = transport_mod.UdpTransport;
 const UdpDatagramView = transport_mod.UdpDatagramView;
 const http3_server = zlquic.http3.server;
 const qpack = zlquic.http3.qpack;
+const QuicConfig = zlquic.config.QuicConfig;
+
+fn parseCcAlgo(s: []const u8) ?QuicConfig.CongestionControl {
+    if (std.mem.eql(u8, s, "cubic")) return .cubic;
+    if (std.mem.eql(u8, s, "reno")) return .reno;
+    if (std.mem.eql(u8, s, "bbr")) return .bbr;
+    if (std.mem.eql(u8, s, "bbr2")) return .bbr2;
+    if (std.mem.eql(u8, s, "bbr3")) return .bbr3;
+    return null;
+}
+
+fn ccAlgoName(algo: QuicConfig.CongestionControl) []const u8 {
+    return switch (algo) {
+        .cubic => "cubic",
+        .reno => "reno",
+        .bbr => "bbr",
+        .bbr2 => "bbr2",
+        .bbr3 => "bbr3",
+    };
+}
+
+comptime {
+    if (@hasDecl(zlquic.engine, "ngtcp2")) {
+        _ = zlquic.engine.ngtcp2;
+    }
+}
 
 fn getMonotonicNs() u64 {
     var ts: std.c.timespec = undefined;
@@ -102,6 +128,31 @@ const LatencyStats = struct {
             self.max_us,
         });
     }
+};
+
+/// HTTP/3 端到端压测结果（用于多拥塞控制算法横向对比）
+const H3BenchResult = struct {
+    algo: QuicConfig.CongestionControl,
+    requests: usize,
+    qps: f64,
+    throughput_mb: f64,
+    p50_us: f64,
+    p99_us: f64,
+    max_us: f64,
+    final_cwnd_bytes: usize,
+};
+
+/// 丢包恢复与拥塞控制压测结果（用于多拥塞控制算法横向对比）
+const LossBenchResult = struct {
+    algo: QuicConfig.CongestionControl,
+    total_packets: usize,
+    acked_count: usize,
+    lost_count: usize,
+    congestion_events: usize,
+    pto_triggers: usize,
+    smoothed_rtt_ms: f64,
+    final_cwnd_bytes: usize,
+    pkts_per_sec: f64,
 };
 
 fn resolveLocalAddr(transport: *UdpTransport) !trait.RemoteAddr {
@@ -342,8 +393,8 @@ fn mockH3Dispatcher(
     resp.body = "Hello Native QUIC HTTP/3 World!";
 }
 
-fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize) !void {
-    std.debug.print("[SCENARIO 3] Starting Native QUIC HTTP/3 Request-Response Dispatch Benchmark ({} reqs)...\n", .{total_requests});
+fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize, cc_algo: QuicConfig.CongestionControl) !H3BenchResult {
+    std.debug.print("[SCENARIO 3] Starting Native QUIC HTTP/3 Request-Response Dispatch Benchmark ({} reqs, cc={s})...\n", .{ total_requests, ccAlgoName(cc_algo) });
 
     var server_transport = try UdpTransport.init(0);
     defer server_transport.deinit();
@@ -355,6 +406,7 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize) !void
         .idle_timeout_ms = 10000,
         .local_port = server_transport.local_port,
         .worker_id = 3,
+        .congestion_control = cc_algo,
     });
     defer engine.deinit();
 
@@ -440,6 +492,9 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize) !void
     client_app_keys.rx_hp = try engine.crypto_prov.hpCreate(&test_hp);
     @memcpy(&client_app_keys.rx_iv, &test_iv);
 
+    // 伪握手直接推进到 established，使 H3 响应出站管线 (flushResponses) 可用
+    conn.state = .established;
+
     // 预编码 HTTP/3 GET / 请求帧
     var req_headers = [_]http3_server.Header{
         .{ .name = ":method", .value = "GET" },
@@ -463,6 +518,8 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize) !void
     const start_time = getMonotonicNs();
 
     var client_views: [16]UdpDatagramView = undefined;
+    var client_tx_pn: u64 = 1; // 客户端侧 1-RTT 包号（请求与 ACK 反馈共用）
+    var server_largest_pn: ?u64 = null; // 客户端观测到的服务端最大包号
 
     for (0..total_requests) |i| {
         const iter_start = getMonotonicNs();
@@ -484,19 +541,24 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize) !void
             engine.crypto_prov,
             &client_app_keys,
             conn.scid,
-            @intCast(i + 1),
+            client_tx_pn,
             2,
             stream_frame_buf[0..sf_len],
             &req_wire,
         );
+        client_tx_pn += 1;
         total_bytes += req_wire_len;
 
         // 客户端通过 UDP socket 发往服务端
         _ = try client_transport.sendToAddr(server_addr, req_wire[0..req_wire_len]);
 
-        // 服务端接收并处理
+        // 服务端接收并处理（带超时上限，防止异常时无限忙等）
         var got_resp = false;
+        var wait_iters: usize = 0;
         while (!got_resp) {
+            wait_iters += 1;
+            if (wait_iters > 200_000) return error.ResponseTimeout;
+
             const sn = server_transport.recvBatch(&recv_views) catch 0;
             if (sn > 0) {
                 for (recv_views[0..sn]) |*v| {
@@ -510,6 +572,42 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize) !void
                 for (client_views[0..cn]) |*cv| {
                     defer cv.release();
                     total_bytes += cv.data.len;
+
+                    // 解保护服务端回包提取包号，用于构造 ACK 反馈
+                    var wire_copy: [1500]u8 = undefined;
+                    @memcpy(wire_copy[0..cv.data.len], cv.data);
+                    var ack_pt_buf: [1500]u8 = undefined;
+                    const unprot = crypto.unprotectPacket(
+                        engine.crypto_prov,
+                        &client_app_keys,
+                        wire_copy[0..cv.data.len],
+                        server_largest_pn orelse 0,
+                        client_scid.len,
+                        &ack_pt_buf,
+                    ) catch null;
+                    if (unprot) |up| {
+                        if (server_largest_pn == null or up.packet_number > server_largest_pn.?) {
+                            server_largest_pn = up.packet_number;
+                        }
+                    }
+                }
+
+                // ACK 反馈：释放服务端发送跟踪器并驱动拥塞控制 onPacketAcked
+                if (server_largest_pn) |largest| {
+                    var ack_payload: [32]u8 = undefined;
+                    const ack_len = try FrameWriter.writeAck(&ack_payload, largest, 0, largest);
+                    var ack_wire: [128]u8 = undefined;
+                    const ack_wire_len = try crypto.protectShortPacket(
+                        engine.crypto_prov,
+                        &client_app_keys,
+                        conn.scid,
+                        client_tx_pn,
+                        2,
+                        ack_payload[0..ack_len],
+                        &ack_wire,
+                    );
+                    client_tx_pn += 1;
+                    _ = try client_transport.sendToAddr(server_addr, ack_wire[0..ack_wire_len]);
                 }
                 got_resp = true;
             } else {
@@ -528,13 +626,24 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize) !void
 
     const stats = LatencyStats.compute(latencies);
     stats.printReport("Native QUIC HTTP/3 Dispatch & Response Roundtrip", h3_qps, throughput_mb);
+
+    return .{
+        .algo = cc_algo,
+        .requests = total_requests,
+        .qps = h3_qps,
+        .throughput_mb = throughput_mb,
+        .p50_us = stats.p50_us,
+        .p99_us = stats.p99_us,
+        .max_us = stats.max_us,
+        .final_cwnd_bytes = conn.congestion_ctrl.congestion_window,
+    };
 }
 
 // ============================================================================
 // 场景 4: 丢包注入恢复与拥塞控制收敛性压测 (Loss Recovery & Congestion)
 // ============================================================================
-fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: usize, drop_percent: u32) !void {
-    std.debug.print("[SCENARIO 4] Starting Loss Recovery & Congestion Convergence Benchmark ({} pkts, drop={}%%)...\n", .{ total_packets, drop_percent });
+fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: usize, drop_percent: u32, cc_algo: QuicConfig.CongestionControl) !LossBenchResult {
+    std.debug.print("[SCENARIO 4] Starting Loss Recovery & Congestion Convergence Benchmark ({} pkts, drop={}%%, cc={s})...\n", .{ total_packets, drop_percent, ccAlgoName(cc_algo) });
 
     var dcp = cp.DefaultCryptoProvider.init(allocator);
 
@@ -551,6 +660,7 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
         null,
         null,
         1_000_000,
+        cc_algo,
     );
     defer conn.deinit();
 
@@ -560,13 +670,14 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
     var lost_count: usize = 0;
     var acked_count: usize = 0;
     var pto_triggers: usize = 0;
+    var congestion_events: usize = 0;
 
     const start_time = getMonotonicNs();
 
     for (0..total_packets) |pn| {
         const now = 1_000_000 + pn * 10_000; // 模拟每 10us 发送一包
 
-        conn.sent_tracker.onPacketSent(.{
+        conn.app_sent.onPacketSent(.{
             .packet_number = pn,
             .time_sent_ns = now,
             .bytes_sent = 1200,
@@ -583,7 +694,7 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
         } else {
             acked_count += 1;
             // 对端正常 ACK
-            const ack_res = conn.sent_tracker.onAckReceived(
+            const ack_res = conn.app_sent.onAckReceived(
                 pn,
                 0,
                 0,
@@ -591,7 +702,18 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
                 conn.rtt.smoothed_rtt,
             );
             if (ack_res.rtt_sample) |s| conn.rtt.update(s, 0);
-            if (ack_res.acked_bytes > 0) conn.congestion_ctrl.onPacketAcked(ack_res.acked_bytes);
+            if (ack_res.acked_bytes > 0) conn.congestion_ctrl.onPacketAcked(ack_res.acked_bytes, now + 2_000_000, conn.rtt.smoothed_rtt);
+            // ACK 乱序/时间阈值判定出的丢包必须触发拥塞事件，否则 cwnd 只增不减，
+            // 各拥塞控制算法无法体现差异（对齐 connection.onAck 的真实处理路径）。
+            if (ack_res.lost_bytes > 0) {
+                congestion_events += 1;
+                conn.congestion_ctrl.onCongestionEvent(
+                    now + 2_000_000,
+                    ack_res.largest_lost_sent_time_ns orelse now,
+                    conn.app_sent.bytes_in_flight,
+                    ack_res.lost_bytes,
+                );
+            }
         }
     }
 
@@ -606,8 +728,11 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
         \\  Total Packets Tracked : {d}
         \\  Packets ACKed         : {d} ({d:.2}%)
         \\  Packets Lost (Dropped): {d} ({d:.2}%)
+        \\  Congestion Events     : {d} (cwnd reductions)
         \\  PTO Backoff Triggers  : {d}
         \\  Smoothed RTT (Final)  : {d:.2} ms
+        \\  CC State (Final)      : {s}
+        \\  ssthresh              : {d} bytes
         \\  Congestion Window     : {d} bytes ({d} packets)
         \\  Processing Throughput : {d:.2} pkts/sec
         \\================================================================================
@@ -618,12 +743,121 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
         (@as(f64, @floatFromInt(acked_count)) / @as(f64, @floatFromInt(total_packets))) * 100.0,
         lost_count,
         (@as(f64, @floatFromInt(lost_count)) / @as(f64, @floatFromInt(total_packets))) * 100.0,
+        congestion_events,
         pto_triggers,
         @as(f64, @floatFromInt(conn.rtt.smoothed_rtt)) / 1_000_000.0,
+        @tagName(conn.congestion_ctrl.state),
+        conn.congestion_ctrl.ssthresh,
         conn.congestion_ctrl.congestion_window,
         conn.congestion_ctrl.congestion_window / 1200,
         rate,
     });
+
+    return .{
+        .algo = cc_algo,
+        .total_packets = total_packets,
+        .acked_count = acked_count,
+        .lost_count = lost_count,
+        .congestion_events = congestion_events,
+        .pto_triggers = pto_triggers,
+        .smoothed_rtt_ms = @as(f64, @floatFromInt(conn.rtt.smoothed_rtt)) / 1_000_000.0,
+        .final_cwnd_bytes = conn.congestion_ctrl.congestion_window,
+        .pkts_per_sec = rate,
+    };
+}
+
+// ============================================================================
+// 场景 5: 多拥塞控制算法横向对比 (CUBIC vs NewReno vs BBR)
+// ============================================================================
+fn benchCcAlgorithmComparison(allocator: std.mem.Allocator, loss_packets: usize, h3_requests: usize, drop_percent: u32) !void {
+    std.debug.print("[SCENARIO 5] Starting Congestion Control Algorithm Comparison (cubic vs reno vs bbr vs bbr2 vs bbr3)...\n\n", .{});
+
+    const algos = [_]QuicConfig.CongestionControl{ .cubic, .reno, .bbr, .bbr2, .bbr3 };
+    var loss_results: [algos.len]LossBenchResult = undefined;
+    var h3_results: [algos.len]H3BenchResult = undefined;
+
+    for (algos, 0..) |algo, idx| {
+        loss_results[idx] = try benchLossRecoveryAndCongestion(allocator, loss_packets, drop_percent, algo);
+        std.debug.print("\n", .{});
+    }
+
+    // H3 多轮压测取中位数轮，抑制单次系统噪声；顺序请求模式下在途仅约 1 包，
+    // 拥塞窗口不构成瓶颈，故各算法 QPS 差异主要反映引擎处理开销而非 CC 行为。
+    const h3_rounds = 3;
+    for (algos, 0..) |algo, idx| {
+        var rounds: [h3_rounds]H3BenchResult = undefined;
+        for (0..h3_rounds) |round| {
+            rounds[round] = try benchHttp3EndToEnd(allocator, h3_requests, algo);
+            std.debug.print("  [round {d}] cc={s} qps={d:.0}\n", .{ round + 1, ccAlgoName(algo), rounds[round].qps });
+        }
+        std.sort.insertion(H3BenchResult, &rounds, {}, struct {
+            fn lessThan(_: void, a: H3BenchResult, b: H3BenchResult) bool {
+                return a.qps < b.qps;
+            }
+        }.lessThan);
+        h3_results[idx] = rounds[h3_rounds / 2]; // 中位数轮（QPS/延迟同源）
+        std.debug.print("\n", .{});
+    }
+
+    std.debug.print(
+        \\╔══════════════════════════════════════════════════════════════════════════════╗
+        \\║              CONGESTION CONTROL ALGORITHM COMPARISON SUMMARY                 ║
+        \\╚══════════════════════════════════════════════════════════════════════════════╝
+        \\
+    , .{});
+
+    std.debug.print("\n--- Loss Recovery & Congestion Convergence (drop={d}%, {} pkts) ---\n", .{ drop_percent, loss_packets });
+    std.debug.print("  {s:<7} | {s:>10} | {s:>10} | {s:>8} | {s:>8} | {s:>12} | {s:>14} | {s:>14}\n", .{
+        "ALGO",
+        "ACKed",
+        "Lost",
+        "CngEvt",
+        "PTO",
+        "SRTT(ms)",
+        "FinalCwnd(B)",
+        "Proc(pkts/s)",
+    });
+    std.debug.print("  {s:-<7}-+-{s:-<10}-+-{s:-<10}-+-{s:-<8}-+-{s:-<8}-+-{s:-<12}-+-{s:-<14}-+-{s:-<14}\n", .{
+        "", "", "", "", "", "", "", "",
+    });
+    for (loss_results) |r| {
+        std.debug.print("  {s:<7} | {d:>10} | {d:>10} | {d:>8} | {d:>8} | {d:>12.2} | {d:>14} | {d:>14.0}\n", .{
+            ccAlgoName(r.algo),
+            r.acked_count,
+            r.lost_count,
+            r.congestion_events,
+            r.pto_triggers,
+            r.smoothed_rtt_ms,
+            r.final_cwnd_bytes,
+            r.pkts_per_sec,
+        });
+    }
+
+    std.debug.print("\n--- HTTP/3 End-to-End Request-Response ({} reqs) ---\n", .{h3_requests});
+    std.debug.print("  {s:<7} | {s:>12} | {s:>10} | {s:>12} | {s:>12} | {s:>12} | {s:>14}\n", .{
+        "ALGO",
+        "QPS",
+        "MB/s",
+        "P50(us)",
+        "P99(us)",
+        "Max(us)",
+        "FinalCwnd(B)",
+    });
+    std.debug.print("  {s:-<7}-+-{s:-<12}-+-{s:-<10}-+-{s:-<12}-+-{s:-<12}-+-{s:-<12}-+-{s:-<14}\n", .{
+        "", "", "", "", "", "", "",
+    });
+    for (h3_results) |r| {
+        std.debug.print("  {s:<7} | {d:>12.0} | {d:>10.2} | {d:>12.2} | {d:>12.2} | {d:>12.2} | {d:>14}\n", .{
+            ccAlgoName(r.algo),
+            r.qps,
+            r.throughput_mb,
+            r.p50_us,
+            r.p99_us,
+            r.max_us,
+            r.final_cwnd_bytes,
+        });
+    }
+    std.debug.print("\n", .{});
 }
 
 pub fn main() !void {
@@ -637,18 +871,43 @@ pub fn main() !void {
     , .{});
 
     const allocator = std.heap.c_allocator;
+    const scenario_env = if (std.c.getenv("SCENARIO")) |s| std.mem.span(s) else "all";
+    const count_env = if (std.c.getenv("COUNT")) |c| std.fmt.parseUnsigned(usize, std.mem.span(c), 10) catch null else null;
+    const cc_algo: QuicConfig.CongestionControl = if (std.c.getenv("CC_ALGO")) |s|
+        parseCcAlgo(std.mem.span(s)) orelse {
+            std.debug.print("ERROR: CC_ALGO must be one of cubic|reno|bbr, got: {s}\n", .{std.mem.span(s)});
+            return error.InvalidCcAlgo;
+        }
+    else
+        .cubic;
+    const drop_env: u32 = if (std.c.getenv("DROP_PCT")) |d| std.fmt.parseUnsigned(u32, std.mem.span(d), 10) catch 5 else 5;
 
-    // 1. 建连吞吐压测 (1,000 次真实 POSIX UDP 环回握手)
-    try benchHandshakeThroughput(allocator, 1000);
+    std.debug.print("Executing Benchmark Configuration: SCENARIO={s}, COUNT={?d}, CC_ALGO={s}, DROP_PCT={d}%\n\n", .{ scenario_env, count_env, ccAlgoName(cc_algo), drop_env });
 
-    // 2. 数据面短包加解密与解保护吞吐压测 (20,000 个 1KB 数据包)
-    try benchDataPlaneThroughput(allocator, 20000);
+    // 1. 建连吞吐压测 (POSIX UDP 环回握手)
+    if (std.mem.eql(u8, scenario_env, "all") or std.mem.eql(u8, scenario_env, "handshake")) {
+        try benchHandshakeThroughput(allocator, count_env orelse 3000);
+    }
 
-    // 3. HTTP/3 端到端请求派发与响应压测 (2,000 个 HTTP/3 GET 请求)
-    try benchHttp3EndToEnd(allocator, 2000);
+    // 2. 数据面短包加解密与解保护吞吐压测 (1KB 数据包)
+    if (std.mem.eql(u8, scenario_env, "all") or std.mem.eql(u8, scenario_env, "data")) {
+        try benchDataPlaneThroughput(allocator, count_env orelse 100000);
+    }
 
-    // 4. 丢包恢复与拥塞控制压测 (10,000 个包，注入 5% 丢包率)
-    try benchLossRecoveryAndCongestion(allocator, 10000, 5);
+    // 3. HTTP/3 端到端请求派发与响应压测 (HTTP/3 GET 请求, 可选拥塞控制算法)
+    if (std.mem.eql(u8, scenario_env, "all") or std.mem.eql(u8, scenario_env, "h3")) {
+        _ = try benchHttp3EndToEnd(allocator, count_env orelse 10000, cc_algo);
+    }
+
+    // 4. 丢包恢复与拥塞控制压测 (可配置丢包率与拥塞控制算法)
+    if (std.mem.eql(u8, scenario_env, "all") or std.mem.eql(u8, scenario_env, "loss")) {
+        _ = try benchLossRecoveryAndCongestion(allocator, count_env orelse 50000, drop_env, cc_algo);
+    }
+
+    // 5. 多拥塞控制算法横向对比 (cubic vs reno vs bbr: 丢包恢复 + H3 端到端)
+    if (std.mem.eql(u8, scenario_env, "all") or std.mem.eql(u8, scenario_env, "cc")) {
+        try benchCcAlgorithmComparison(allocator, count_env orelse 50000, 5000, drop_env);
+    }
 
     std.debug.print("All Native QUIC performance and stress benchmarks executed successfully!\n\n", .{});
 }

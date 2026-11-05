@@ -46,6 +46,7 @@ pub const AckRange = struct {
     gap: u64,
     range_length: u64,
 };
+pub const MAX_ACK_RANGES: usize = 32;
 
 pub const Frame = union(enum) {
     padding: void,
@@ -62,6 +63,8 @@ pub const Frame = union(enum) {
     data_blocked: u64,
     stream_data_blocked: struct { stream_id: i64, stream_data_limit: u64 },
     streams_blocked: struct { is_bidi: bool, stream_limit: u64 },
+    new_connection_id: NewConnectionIdFrame,
+    retire_connection_id: u64,
     path_challenge: [8]u8,
     path_response: [8]u8,
     connection_close: ConnectionCloseFrame,
@@ -72,7 +75,7 @@ pub const Frame = union(enum) {
         ack_delay: u64,
         first_ack_range: u64,
         range_count: u64 = 0,
-        ranges: []const AckRange = &.{},
+        ranges: [MAX_ACK_RANGES]AckRange = undefined,
         ecn: ?struct { ect0: u64, ect1: u64, ecn_ce: u64 } = null,
     };
 
@@ -90,6 +93,13 @@ pub const Frame = union(enum) {
     pub const CryptoFrame = struct {
         offset: u64,
         data: []const u8,
+    };
+
+    pub const NewConnectionIdFrame = struct {
+        sequence: u64,
+        retire_prior_to: u64,
+        connection_id: []const u8,
+        reset_token: [16]u8,
     };
 
     pub const StreamFrame = struct {
@@ -121,6 +131,18 @@ pub const FrameWriter = struct {
     }
 
     pub inline fn writeAck(out: []u8, largest_acked: u64, ack_delay: u64, first_range: u64) !usize {
+        return writeAckRanges(out, largest_acked, ack_delay, first_range, &.{});
+    }
+
+    pub fn writeAckRanges(out: []u8, largest_acked: u64, ack_delay: u64, first_range: u64, ranges: []const AckRange) !usize {
+        if (ranges.len > MAX_ACK_RANGES or first_range > largest_acked) return error.InvalidAckRange;
+        var lower = largest_acked - first_range;
+        for (ranges) |range| {
+            if (lower < 2 or range.gap > lower - 2) return error.InvalidAckRange;
+            const upper = lower - range.gap - 2;
+            if (range.range_length > upper) return error.InvalidAckRange;
+            lower = upper - range.range_length;
+        }
         var pos: usize = 0;
         if (out.len < 1) return error.BufferTooShort;
         out[pos] = @intFromEnum(FrameType.ack);
@@ -128,8 +150,12 @@ pub const FrameWriter = struct {
 
         pos += try VarInt.encode(largest_acked, out[pos..]);
         pos += try VarInt.encode(ack_delay, out[pos..]);
-        pos += try VarInt.encode(0, out[pos..]); // ACK Range Count = 0
+        pos += try VarInt.encode(ranges.len, out[pos..]);
         pos += try VarInt.encode(first_range, out[pos..]);
+        for (ranges) |range| {
+            pos += try VarInt.encode(range.gap, out[pos..]);
+            pos += try VarInt.encode(range.range_length, out[pos..]);
+        }
         return pos;
     }
 
@@ -171,6 +197,30 @@ pub const FrameWriter = struct {
         return pos;
     }
 
+    pub fn writeMaxData(out: []u8, limit: u64) !usize {
+        if (out.len < 1) return error.BufferTooShort;
+        out[0] = @intFromEnum(FrameType.max_data);
+        return 1 + try VarInt.encode(limit, out[1..]);
+    }
+
+    pub fn writeMaxStreamData(out: []u8, stream_id: i64, limit: u64) !usize {
+        if (stream_id < 0 or @as(u64, @intCast(stream_id)) > VarInt.MAX) return error.InvalidStreamId;
+        if (out.len < 1) return error.BufferTooShort;
+        out[0] = @intFromEnum(FrameType.max_stream_data);
+        var pos: usize = 1;
+        pos += try VarInt.encode(@intCast(stream_id), out[pos..]);
+        pos += try VarInt.encode(limit, out[pos..]);
+        return pos;
+    }
+
+    pub fn writeMaxStreams(out: []u8, is_bidi: bool, limit: u64) !usize {
+        // RFC 9000 §19.11: stream count is limited to 2^60.
+        if (limit > (1 << 60)) return error.InvalidStreamLimit;
+        if (out.len < 1) return error.BufferTooShort;
+        out[0] = @intCast(@intFromEnum(if (is_bidi) FrameType.max_streams_bidi else FrameType.max_streams_uni));
+        return 1 + try VarInt.encode(limit, out[1..]);
+    }
+
     pub inline fn writeHandshakeDone(out: []u8) !usize {
         if (out.len < 1) return error.BufferTooShort;
         out[0] = @intFromEnum(FrameType.handshake_done);
@@ -206,6 +256,22 @@ pub const FrameIterator = struct {
 
     pub fn next(self: *FrameIterator) !?Frame {
         if (self.pos >= self.payload.len) return null;
+
+        // P0-opt: 快速跳过全部连续的 PADDING (0x00) 字节，避免逐字节解析 VarInt 与 switch 分支
+        if (self.payload[self.pos] == 0) {
+            self.pos += 1;
+            while (self.pos + 8 <= self.payload.len) {
+                if (std.mem.readInt(u64, self.payload[self.pos..][0..8], .native) == 0) {
+                    self.pos += 8;
+                } else {
+                    break;
+                }
+            }
+            while (self.pos < self.payload.len and self.payload[self.pos] == 0) {
+                self.pos += 1;
+            }
+            return Frame{ .padding = {} };
+        }
 
         const ft_res = try VarInt.decode(self.payload[self.pos..]);
         self.pos += ft_res.len;
@@ -275,15 +341,23 @@ pub const FrameIterator = struct {
                 const first_res = try VarInt.decode(self.payload[self.pos..]);
                 self.pos += first_res.len;
 
-                // 跳过附加 ACK Range
+                if (first_res.val > largest_res.val or count_res.val > MAX_ACK_RANGES) return error.InvalidAckRange;
+                var ranges: [MAX_ACK_RANGES]AckRange = undefined;
+                var lower = largest_res.val - first_res.val;
                 var i: u64 = 0;
                 while (i < count_res.val) : (i += 1) {
                     const gap_res = try VarInt.decode(self.payload[self.pos..]);
                     self.pos += gap_res.len;
                     const rlen_res = try VarInt.decode(self.payload[self.pos..]);
                     self.pos += rlen_res.len;
+                    if (lower < 2 or gap_res.val > lower - 2) return error.InvalidAckRange;
+                    const upper = lower - gap_res.val - 2;
+                    if (rlen_res.val > upper) return error.InvalidAckRange;
+                    lower = upper - rlen_res.val;
+                    ranges[@intCast(i)] = .{ .gap = gap_res.val, .range_length = rlen_res.val };
                 }
 
+                var ecn: @FieldType(Frame.AckFrame, "ecn") = null;
                 if (is_ecn) {
                     const ect0 = try VarInt.decode(self.payload[self.pos..]);
                     self.pos += ect0.len;
@@ -291,6 +365,7 @@ pub const FrameIterator = struct {
                     self.pos += ect1.len;
                     const ce = try VarInt.decode(self.payload[self.pos..]);
                     self.pos += ce.len;
+                    ecn = .{ .ect0 = ect0.val, .ect1 = ect1.val, .ecn_ce = ce.val };
                 }
 
                 return Frame{
@@ -299,6 +374,8 @@ pub const FrameIterator = struct {
                         .ack_delay = delay_res.val,
                         .first_ack_range = first_res.val,
                         .range_count = count_res.val,
+                        .ranges = ranges,
+                        .ecn = ecn,
                     },
                 };
             },
@@ -341,6 +418,42 @@ pub const FrameIterator = struct {
                 self.pos += md.len;
                 return Frame{ .max_stream_data = .{ .stream_id = @bitCast(sid.val), .max_data = md.val } };
             },
+            .max_streams_bidi, .max_streams_uni => {
+                const limit = try VarInt.decode(self.payload[self.pos..]);
+                self.pos += limit.len;
+                if (limit.val > (1 << 60)) return error.InvalidStreamLimit;
+                return Frame{ .max_streams = .{
+                    .is_bidi = ft_val == @intFromEnum(FrameType.max_streams_bidi),
+                    .max_streams = limit.val,
+                } };
+            },
+            .new_connection_id => {
+                const sequence = try VarInt.decode(self.payload[self.pos..]);
+                self.pos += sequence.len;
+                const retire = try VarInt.decode(self.payload[self.pos..]);
+                self.pos += retire.len;
+                if (retire.val > sequence.val) return error.InvalidConnectionIdFrame;
+                if (self.pos >= self.payload.len) return error.BufferTooShort;
+                const cid_len: usize = self.payload[self.pos];
+                self.pos += 1;
+                if (cid_len == 0 or cid_len > 20) return error.InvalidConnectionIdFrame;
+                if (self.payload.len - self.pos < cid_len + 16) return error.BufferTooShort;
+                const cid = self.payload[self.pos..][0..cid_len];
+                self.pos += cid_len;
+                const token = self.payload[self.pos..][0..16].*;
+                self.pos += 16;
+                return Frame{ .new_connection_id = .{
+                    .sequence = sequence.val,
+                    .retire_prior_to = retire.val,
+                    .connection_id = cid,
+                    .reset_token = token,
+                } };
+            },
+            .retire_connection_id => {
+                const sequence = try VarInt.decode(self.payload[self.pos..]);
+                self.pos += sequence.len;
+                return Frame{ .retire_connection_id = sequence.val };
+            },
             .connection_close_quic, .connection_close_app => {
                 const is_app = (ft_val == @intFromEnum(FrameType.connection_close_app));
                 const err_res = try VarInt.decode(self.payload[self.pos..]);
@@ -374,6 +487,51 @@ pub const FrameIterator = struct {
         }
     }
 };
+
+test "NEW_CONNECTION_ID parsing validates boundaries and preserves following frames" {
+    const wire = [_]u8{ 0x18, 1, 0, 2, 0xaa, 0xbb } ++ [_]u8{0x42} ** 16 ++ [_]u8{0x01};
+    var iter = FrameIterator.init(&wire);
+    const frame = (try iter.next()).?.new_connection_id;
+    try std.testing.expectEqual(@as(u64, 1), frame.sequence);
+    try std.testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb }, frame.connection_id);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0x42} ** 16), &frame.reset_token);
+    try std.testing.expect((try iter.next()).? == .ping);
+    var bad_retire = FrameIterator.init(&.{ 0x18, 1, 2, 1 });
+    try std.testing.expectError(error.InvalidConnectionIdFrame, bad_retire.next());
+    var bad_length = FrameIterator.init(&.{ 0x18, 1, 0, 0 });
+    try std.testing.expectError(error.InvalidConnectionIdFrame, bad_length.next());
+    var truncated = FrameIterator.init(wire[0 .. wire.len - 2]);
+    try std.testing.expectError(error.BufferTooShort, truncated.next());
+    var retire = FrameIterator.init(&.{ 0x19, 1 });
+    try std.testing.expectEqual(@as(u64, 1), (try retire.next()).?.retire_connection_id);
+}
+
+test "ACK multiple ranges and ECN are retained, invalid ranges are rejected" {
+    const testing = std.testing;
+    const ranges = [_]AckRange{ .{ .gap = 1, .range_length = 2 }, .{ .gap = 0, .range_length = 1 } };
+    var buf: [64]u8 = undefined;
+    const len = try FrameWriter.writeAckRanges(&buf, 20, 3, 1, &ranges);
+    var iter = FrameIterator.init(buf[0..len]);
+    const ack = (try iter.next()).?.ack;
+    try testing.expectEqual(@as(u64, 2), ack.range_count);
+    try testing.expectEqualDeep(ranges[0], ack.ranges[0]);
+    try testing.expectEqualDeep(ranges[1], ack.ranges[1]);
+    try testing.expectEqual(@as(?Frame, null), try iter.next());
+
+    try testing.expectError(error.InvalidAckRange, FrameWriter.writeAckRanges(&buf, 1, 0, 2, &.{}));
+    try testing.expectError(error.InvalidAckRange, FrameWriter.writeAckRanges(&buf, 3, 0, 0, &.{.{ .gap = 2, .range_length = 0 }}));
+    var malformed = [_]u8{ 0x02, 3, 0, 1, 0, 2, 0 };
+    iter = FrameIterator.init(&malformed);
+    try testing.expectError(error.InvalidAckRange, iter.next());
+
+    const too_many = [_]u8{ 0x02, 63, 0, MAX_ACK_RANGES + 1, 0 };
+    iter = FrameIterator.init(&too_many);
+    try testing.expectError(error.InvalidAckRange, iter.next());
+
+    const ecn_wire = [_]u8{ 0x03, 4, 0, 0, 0, 7, 8, 9 };
+    iter = FrameIterator.init(&ecn_wire);
+    try testing.expectEqual(@as(u64, 9), (try iter.next()).?.ack.ecn.?.ecn_ce);
+}
 
 test "Frame serialization & parsing roundtrip: PING, CRYPTO, STREAM, ACK" {
     const testing = std.testing;
@@ -478,5 +636,36 @@ test "FrameWriter helper serialization" {
     try testing.expect(f5 == .handshake_done);
 
     try testing.expectEqual(@as(?Frame, null), try iter.next());
+}
+
+test "MAX_DATA MAX_STREAM_DATA and MAX_STREAMS roundtrip and limits" {
+    const testing = std.testing;
+    var buf: [64]u8 = undefined;
+    var pos: usize = 0;
+    pos += try FrameWriter.writeMaxData(buf[pos..], 1000);
+    pos += try FrameWriter.writeMaxStreamData(buf[pos..], 4, 2000);
+    pos += try FrameWriter.writeMaxStreams(buf[pos..], true, 1 << 60);
+    pos += try FrameWriter.writeMaxStreams(buf[pos..], false, 3);
+
+    var iter = FrameIterator.init(buf[0..pos]);
+    try testing.expectEqual(@as(u64, 1000), (try iter.next()).?.max_data);
+    const stream_limit = (try iter.next()).?.max_stream_data;
+    try testing.expectEqual(@as(i64, 4), stream_limit.stream_id);
+    try testing.expectEqual(@as(u64, 2000), stream_limit.max_data);
+    const bidi = (try iter.next()).?.max_streams;
+    try testing.expect(bidi.is_bidi);
+    try testing.expectEqual(@as(u64, 1 << 60), bidi.max_streams);
+    const uni = (try iter.next()).?.max_streams;
+    try testing.expect(!uni.is_bidi);
+    try testing.expectEqual(@as(u64, 3), uni.max_streams);
+    try testing.expectEqual(@as(?Frame, null), try iter.next());
+
+    try testing.expectError(error.InvalidStreamLimit, FrameWriter.writeMaxStreams(&buf, true, (1 << 60) + 1));
+    try testing.expectError(error.InvalidStreamId, FrameWriter.writeMaxStreamData(&buf, -1, 1));
+    var malformed: [9]u8 = undefined;
+    malformed[0] = @intFromEnum(FrameType.max_streams_uni);
+    _ = try VarInt.encode((1 << 60) + 1, malformed[1..]);
+    iter = FrameIterator.init(&malformed);
+    try testing.expectError(error.InvalidStreamLimit, iter.next());
 }
 

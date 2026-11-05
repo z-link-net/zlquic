@@ -45,12 +45,15 @@ test {
     _ = @import("engine/native/engine.zig");
     _ = @import("engine/native/connection.zig");
     _ = @import("engine/native/recovery.zig");
+    _ = @import("engine/native/retransmit.zig");
     _ = @import("engine/native/congestion.zig");
     _ = @import("engine/native/h3_adapter.zig");
     _ = @import("engine/native/fuzz_test.zig");
+    _ = @import("engine/native/transport_params.zig");
     _ = @import("engine/native/packet.zig");
     _ = @import("engine/native/frame.zig");
     _ = @import("engine/native/crypto.zig");
+    _ = @import("engine/native/key_update.zig");
     _ = @import("quic/stream.zig");
     _ = @import("quic/connection.zig");
     _ = @import("http3/qpack.zig");
@@ -62,4 +65,3 @@ test {
     _ = @import("errors.zig");
     _ = @import("logging.zig");
 }
-

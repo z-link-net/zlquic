@@ -8,6 +8,80 @@
 //   - 丢包判定：包号乱序阈值 (kPacketThreshold=3) 与时间乱序阈值 (kTimeThreshold=9/8)
 
 const std = @import("std");
+const frame = @import("frame.zig");
+const retransmit = @import("retransmit.zig");
+
+pub const AckIntervals = struct {
+    ranges: [frame.MAX_ACK_RANGES + 1]retransmit.AckRange = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const AckIntervals) []const retransmit.AckRange {
+        return self.ranges[0..self.len];
+    }
+};
+
+/// Decode and validate every interval before mutating recovery state. This does
+/// not prove that the packet numbers were sent; callers must check that too.
+pub fn decodeAckRanges(ack: frame.Frame.AckFrame) !AckIntervals {
+    if (ack.first_ack_range > ack.largest_acknowledged or ack.range_count > frame.MAX_ACK_RANGES) return error.InvalidAckRange;
+    var result = AckIntervals{};
+    var low = ack.largest_acknowledged - ack.first_ack_range;
+    result.ranges[0] = .{ .low = low, .high = ack.largest_acknowledged };
+    result.len = 1;
+    var i: usize = 0;
+    while (i < ack.range_count) : (i += 1) {
+        const range = ack.ranges[i];
+        if (low < 2 or range.gap > low - 2) return error.InvalidAckRange;
+        const high = low - range.gap - 2;
+        if (range.range_length > high) return error.InvalidAckRange;
+        low = high - range.range_length;
+        result.ranges[result.len] = .{ .low = low, .high = high };
+        result.len += 1;
+    }
+    return result;
+}
+
+/// History for one packet-number space, including ACK-only packets. Sends
+/// must be committed in ascending PN order. Gaps are kept to reject ACKs of
+/// packet numbers that were allocated but never submitted to the transport.
+pub const SentNumberHistory = struct {
+    const max_gaps = 64;
+    largest: ?u64 = null,
+    gaps: [max_gaps]retransmit.AckRange = undefined,
+    gap_count: usize = 0,
+
+    /// Must be called before submitting a packet, so a capacity error cannot
+    /// occur after the transport has already sent it.
+    pub fn canRecord(self: *const SentNumberHistory, pn: u64) !void {
+        const next = if (self.largest) |largest| blk: {
+            if (pn <= largest) return error.NonMonotonicPacketNumber;
+            break :blk largest + 1;
+        } else 0;
+        if (pn > (1 << 62) - 1) return error.InvalidPacketNumber;
+        if (pn > next and self.gap_count == max_gaps) return error.SentNumberHistoryFull;
+    }
+
+    /// Commit only after a complete datagram was accepted by the transport.
+    pub fn record(self: *SentNumberHistory, pn: u64) !void {
+        try self.canRecord(pn);
+        const next = if (self.largest) |largest| largest + 1 else 0;
+        if (pn > next) {
+            self.gaps[self.gap_count] = .{ .low = next, .high = pn - 1 };
+            self.gap_count += 1;
+        }
+        self.largest = pn;
+    }
+
+    pub fn validateAck(self: *const SentNumberHistory, ranges: []const retransmit.AckRange) !void {
+        const largest = self.largest orelse return error.AckOfUnsentPacket;
+        for (ranges) |range| {
+            if (range.low > range.high or range.high > largest) return error.AckOfUnsentPacket;
+            for (self.gaps[0..self.gap_count]) |gap| {
+                if (range.low <= gap.high and gap.low <= range.high) return error.AckOfUnsentPacket;
+            }
+        }
+    }
+};
 
 pub const K_PACKET_THRESHOLD: u64 = 3;
 pub const K_TIME_THRESHOLD_NUMERATOR: u64 = 9;
@@ -107,9 +181,22 @@ pub const SentPacketTracker = struct {
     pub const AckProcessResult = struct {
         acked_packets: u32 = 0,
         acked_bytes: usize = 0,
+        acked_pns: [MAX_TRACKED_PACKETS]u64 = undefined,
+        acked_pn_count: usize = 0,
         lost_packets: u32 = 0,
         lost_bytes: usize = 0,
+        lost_pns: [MAX_TRACKED_PACKETS]u64 = undefined,
+        lost_pn_count: usize = 0,
+        largest_lost_sent_time_ns: ?u64 = null,
         rtt_sample: ?u64 = null,
+
+        pub fn ackedPnSlice(self: *const AckProcessResult) []const u64 {
+            return self.acked_pns[0..self.acked_pn_count];
+        }
+
+        pub fn lostPnSlice(self: *const AckProcessResult) []const u64 {
+            return self.lost_pns[0..self.lost_pn_count];
+        }
     };
 
     /// 处理 ACK 帧确认与丢包判定 (RFC 9002 §5, §6)
@@ -122,18 +209,17 @@ pub const SentPacketTracker = struct {
         smoothed_rtt: u64,
     ) AckProcessResult {
         _ = ack_delay_ns;
+        return self.onAckFrame(.{ .largest_acknowledged = largest_acked_pn, .ack_delay = 0, .first_ack_range = first_ack_range }, now_ns, smoothed_rtt);
+    }
+
+    pub fn onAckFrame(self: *SentPacketTracker, ack: frame.Frame.AckFrame, now_ns: u64, smoothed_rtt: u64) AckProcessResult {
         var res = AckProcessResult{};
         if (self.count == 0) return res;
+        const intervals = decodeAckRanges(ack) catch return res;
 
-        if (self.largest_acked == null or largest_acked_pn > self.largest_acked.?) {
-            self.largest_acked = largest_acked_pn;
+        if (self.largest_acked == null or ack.largest_acknowledged > self.largest_acked.?) {
+            self.largest_acked = ack.largest_acknowledged;
         }
-
-        // 被当前 ACK 连续确认的区间下界
-        const acked_lower: u64 = if (largest_acked_pn >= first_ack_range)
-            largest_acked_pn - first_ack_range
-        else
-            0;
 
         // 时间乱序损失判定时间阈值：time_threshold = 9/8 * max(smoothed_rtt, 1ms)
         const time_threshold = (smoothed_rtt * K_TIME_THRESHOLD_NUMERATOR) / K_TIME_THRESHOLD_DENOMINATOR;
@@ -142,21 +228,30 @@ pub const SentPacketTracker = struct {
         while (i < self.count) : (i += 1) {
             const idx = (self.head + i) % MAX_TRACKED_PACKETS;
             if (self.slots[idx]) |pkt| {
-                if (pkt.packet_number >= acked_lower and pkt.packet_number <= largest_acked_pn) {
+                var acknowledged = false;
+                for (intervals.slice()) |interval| {
+                    if (pkt.packet_number >= interval.low and pkt.packet_number <= interval.high) {
+                        acknowledged = true;
+                        break;
+                    }
+                }
+                if (acknowledged) {
                     // 1. 报文落在确认区间内 -> 确认成功
                     res.acked_packets += 1;
                     res.acked_bytes += pkt.bytes_sent;
+                    res.acked_pns[res.acked_pn_count] = pkt.packet_number;
+                    res.acked_pn_count += 1;
                     if (pkt.in_flight) {
                         self.bytes_in_flight -|= pkt.bytes_sent;
                     }
 
-                    if (pkt.packet_number == largest_acked_pn and now_ns >= pkt.time_sent_ns) {
+                    if (pkt.packet_number == ack.largest_acknowledged and pkt.ack_eliciting and now_ns >= pkt.time_sent_ns) {
                         res.rtt_sample = now_ns - pkt.time_sent_ns;
                     }
                     self.slots[idx] = null;
-                } else if (pkt.packet_number < acked_lower) {
+                } else if (pkt.packet_number < ack.largest_acknowledged) {
                     // 2. 报文落后于确认区间 -> 检查是否丢包
-                    const pn_gap = largest_acked_pn - pkt.packet_number;
+                    const pn_gap = ack.largest_acknowledged - pkt.packet_number;
                     const time_elapsed = if (now_ns > pkt.time_sent_ns) now_ns - pkt.time_sent_ns else 0;
 
                     // 包号乱序 >= 3 或 时间乱序 >= time_threshold -> 判定丢失
@@ -165,6 +260,11 @@ pub const SentPacketTracker = struct {
                     if (is_lost) {
                         res.lost_packets += 1;
                         res.lost_bytes += pkt.bytes_sent;
+                        res.lost_pns[res.lost_pn_count] = pkt.packet_number;
+                        res.lost_pn_count += 1;
+                        if (res.largest_lost_sent_time_ns == null or pkt.time_sent_ns > res.largest_lost_sent_time_ns.?) {
+                            res.largest_lost_sent_time_ns = pkt.time_sent_ns;
+                        }
                         if (pkt.in_flight) {
                             self.bytes_in_flight -|= pkt.bytes_sent;
                         }
@@ -230,5 +330,72 @@ test "SentPacketTracker sent, ack, and packet threshold loss detection" {
     // PN 4 被确认，PN 0, 1 被判定为丢失
     try testing.expectEqual(@as(u32, 1), res.acked_packets);
     try testing.expect(res.lost_packets >= 2);
+}
+
+test "ACK ranges confirm discontiguous packets and report actual lost send time" {
+    const testing = std.testing;
+    var tracker = SentPacketTracker{};
+    for (0..8) |pn| {
+        tracker.onPacketSent(.{
+            .packet_number = pn,
+            .time_sent_ns = 100 + pn * 10,
+            .bytes_sent = 100,
+        });
+    }
+    var ack = frame.Frame.AckFrame{ .largest_acknowledged = 7, .ack_delay = 0, .first_ack_range = 0, .range_count = 1 };
+    ack.ranges[0] = .{ .gap = 0, .range_length = 1 }; // PN 7 and PN 4..5
+    const result = tracker.onAckFrame(ack, 200, 1000);
+    try testing.expectEqual(@as(u32, 3), result.acked_packets);
+    try testing.expectEqual(@as(u32, 4), result.lost_packets); // PN 0..3
+    try testing.expectEqual(@as(?u64, 130), result.largest_lost_sent_time_ns);
+    try testing.expectEqual(@as(?u64, 30), result.rtt_sample);
+    try testing.expectEqual(@as(usize, 100), tracker.bytes_in_flight); // PN 6
+
+    ack.first_ack_range = 8;
+    const before = tracker.bytes_in_flight;
+    const invalid = tracker.onAckFrame(ack, 300, 1000);
+    try testing.expectEqual(@as(u32, 0), invalid.acked_packets);
+    try testing.expectEqual(before, tracker.bytes_in_flight);
+}
+
+test "ACK interval decoding validates all ranges before returning" {
+    var ack = frame.Frame.AckFrame{ .largest_acknowledged = 10, .ack_delay = 0, .first_ack_range = 1, .range_count = 2 };
+    ack.ranges[0] = .{ .gap = 1, .range_length = 2 };
+    ack.ranges[1] = .{ .gap = 0, .range_length = 1 };
+    const intervals = try decodeAckRanges(ack);
+    try std.testing.expectEqual(@as(usize, 3), intervals.len);
+    try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 9, .high = 10 }, intervals.slice()[0]);
+    try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 4, .high = 6 }, intervals.slice()[1]);
+    try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 1, .high = 2 }, intervals.slice()[2]);
+    ack.ranges[1].gap = 4;
+    try std.testing.expectError(error.InvalidAckRange, decodeAckRanges(ack));
+}
+
+test "sent-number history rejects ACK of uncommitted and skipped packets" {
+    var history = SentNumberHistory{};
+    try history.canRecord(0);
+    try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 0, .high = 0 }}));
+    try history.record(0);
+    try history.record(2); // PN 1 was allocated but never sent.
+    try history.validateAck(&.{ .{ .low = 2, .high = 2 }, .{ .low = 0, .high = 0 } });
+    try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 0, .high = 2 }}));
+    try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 3, .high = 3 }}));
+    try std.testing.expectError(error.NonMonotonicPacketNumber, history.record(1));
+    // Preflight a batch against a copy; a rejected batch leaves history intact.
+    var trial = history;
+    try trial.record(3);
+    try trial.record(5);
+    try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 3, .high = 3 }}));
+    history = trial;
+    try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 3, .high = 5 }}));
+    try history.validateAck(&.{ .{ .low = 3, .high = 3 }, .{ .low = 5, .high = 5 } });
+}
+
+test "sent-number history refuses a gap before bounded storage is exhausted" {
+    var history = SentNumberHistory{};
+    for (0..64) |i| try history.record(@as(u64, @intCast(i)) * 2 + 1);
+    try std.testing.expectError(error.SentNumberHistoryFull, history.canRecord(129));
+    try history.record(128);
+    try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 126, .high = 128 }}));
 }
 

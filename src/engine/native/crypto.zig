@@ -193,6 +193,9 @@ pub fn unprotectPacket(
             lh.pn_len = pn_len;
         },
         .short_header => |*sh| {
+            sh.first_byte = packet_buf[0];
+            sh.spin_bit = (packet_buf[0] & 0x20) != 0;
+            sh.key_phase = (packet_buf[0] & 0x04) != 0;
             sh.packet_number = full_pn;
             sh.pn_len = pn_len;
         },
@@ -296,12 +299,26 @@ pub fn protectShortPacket(
     plaintext: []const u8,
     out: []u8,
 ) !usize {
+    return protectShortPacketWithPhase(crypto_prov, keys, dcid, pn, pn_len, false, plaintext, out);
+}
+
+/// RFC 9001 §6: key phase is authenticated as part of the unprotected AAD.
+pub fn protectShortPacketWithPhase(
+    crypto_prov: cp.CryptoProvider,
+    keys: *const LevelCrypto,
+    dcid: ConnectionId,
+    pn: u64,
+    pn_len: u8,
+    key_phase: bool,
+    plaintext: []const u8,
+    out: []u8,
+) !usize {
     if (keys.tx_aead == null or keys.tx_hp == null) return error.KeyNotAvailable;
     std.debug.assert(pn_len >= 1 and pn_len <= 4);
 
     var pos: usize = 0;
     // 1. 首字节: Short Header (0x40 Fixed Bit) | (pn_len - 1)
-    out[pos] = 0x40 | (pn_len - 1);
+    out[pos] = 0x40 | (if (key_phase) @as(u8, 0x04) else 0) | (pn_len - 1);
     pos += 1;
 
     // 2. DCID（不含长度字段）
