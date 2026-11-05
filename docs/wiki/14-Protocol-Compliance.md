@@ -43,7 +43,7 @@
 | **HTTP/3 Push** | 不实现 | 仅定义 `PUSH_PROMISE`/`MAX_PUSH_ID` 帧类型与 Push 流类型常量；控制帧可被识别但不消费 | [server.zig](../../src/http3/server.zig) |
 | **QPACK 动态表** | 部分 | 数据结构+指令解析已落地，未接请求解码主路径；宣告 `qpack_max_table_capacity=0`、`QPACK_BLOCKED_STREAMS=0`。对端若发 `10xxxxxx`/`0100xxxx` 本端 fail-closed | [06](06-HTTP3.md) §1 / [07](07-QPACK-Huffman.md) §5 |
 | **QUIC v2 / draft** | 不支持 | 仅 `NGTCP2_PROTO_VER_V1` | §1 |
-| **原生纯 Zig 引擎** | 未落地 | `-Dengine=native` 构建期 `@panic` fail-closed（不自研假引擎） | [09](09-Building-and-Testing.md) §1 |
+| **原生纯 Zig 引擎** | 已落地（默认） | `-Dengine=native`（默认）使用自研纯 Zig 引擎（`lib_native.zig`）；`-Dengine=hybrid` 回退 ngtcp2 | [09](09-Building-and-Testing.md) §1 |
 
 ## 5. "如实宣告"原则
 
@@ -51,7 +51,7 @@
 
 - SETTINGS 只宣告真实能力：`QPACK_MAX_TABLE_CAPACITY=0`、`QPACK_BLOCKED_STREAMS=0`、`MAX_HEADER_LIST_SIZE=65536`（[06](06-HTTP3.md) §1）；
 - 传输参数不宣告未实现的 `max_datagram_frame_size`（RFC 9221）；`max_udp_payload_size` 严格等于 **RX 通道真实单报文上限**（[08](08-Config-Errors-Logging.md) §1）；
-- `-Dengine=native` 直接 `@panic`，而不是给出一个"能编译但跑不通"的半成品。
+- 引擎能力与构建产物一致：默认 `native` 不导出 ngtcp2（`has_ngtcp2_engine=false`），下游（zlcore/zlwebserver）据此编译期门控 hybrid 分支，避免未链接时的定义假可用。
 
 ## 6. 互操作提示
 

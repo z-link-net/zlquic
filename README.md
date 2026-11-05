@@ -121,7 +121,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 
 | 项 | 现状 | 说明 |
 |----|------|------|
-| 引擎 | 只有 hybrid (ngtcp2 1.25.0) | `-Dengine=native` 构建期 fail-closed，`build.zig` 直接 @panic；native 路径未落地 |
+| 引擎 | 默认 native（自研纯 Zig），hybrid (ngtcp2 1.25.0) 需显式 `-Dengine=hybrid` | 自研引擎已落地并作为默认；根模块相应切换 `lib_native.zig` / `lib.zig`，并通过 `has_ngtcp2_engine` 能力标志供下游编译期门控 |
 | AEAD 数据面 | AES-128-GCM | `createAeadCtx` 当前按 16 字节密钥建 AES-128；AES-256/ChaCha20-Poly1305 需要 zlcore TLS 层先协商并派生 32B key 才能端到端生效 |
 | 传输地址族 | 双栈监听 | `transport.zig` 用 AF_INET6 + IPV6_V6ONLY=0 单 socket 同时收 v4/v6（内核无 IPv6 时回退 AF_INET）；RemoteAddr 带 ipv6 字段，v4 以 v4-mapped 呈现 |
 | QPACK 动态表 | 未实现 | 宣告 `qpack_max_table_capacity=0`；`decodeHeaders` 收到 0x80~0xbf 直接 fail-closed |
@@ -148,7 +148,7 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 # 本地 fail-closed 门禁（改动必跑：静态检查 + 全量回归 + 99项QPACK覆盖 + Huffman填充校验 + 边界审计）
 ./scripts/ci_gate.sh
 
-# 运行全量单元与协议测试（共 100 个 test、其中 99 具名：QPACK 99 项全表 roundtrip + 6-bit 边界 + 手工 AES-128-GCM NIST/FIPS KAT + std.crypto 差分 + config 边界）
+# 运行全量单元与协议测试（native 默认 191 个 test；hybrid/both 为 201 个：额外含 ngtcp2 引擎专项用例。覆盖 QPACK 99 项全表 roundtrip + 6-bit 边界 + 手工 AES-128-GCM NIST/FIPS KAT + std.crypto 差分 + config 边界）
 zig build test
 
 # 按关键词过滤测试
@@ -159,8 +159,11 @@ zig build test -Dtest-filter="Huffman"
 ## 构建
 
 ```bash
-# 默认构建（hybrid 模式，链接 ngtcp2）
+# 默认构建（native 自研引擎，零 C 依赖）
 zig build
+
+# 回退 ngtcp2（需先 ./scripts/install_ngtcp2.sh）
+zig build -Dengine=hybrid
 
 # 发布模式
 zig build -Doptimize=ReleaseFast
@@ -170,7 +173,7 @@ zig build -Doptimize=ReleaseFast
 
 | 选项 | 默认值 | 说明 |
 |------|--------|------|
-| `-Dengine=hybrid\|native` | `hybrid` | QUIC 引擎实现 |
+| `-Dengine=hybrid\|native\|both` | `native` | QUIC 引擎实现；hybrid 链接 ngtcp2，both 同时编入两引擎 |
 | `-Dtest-filter="<keyword>"` | `""` | 仅运行名称匹配关键词的测试 |
 
 ## 协议栈

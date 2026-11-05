@@ -80,6 +80,7 @@ pub const Stream = struct {
 
     // FIN 状态
     fin_received: bool = false,
+    reset_received: bool = false,
     fin_sent: bool = false,
     fin_submitted: bool = false,
     /// HTTP/3 引擎侧哨兵：本流是否已生成并写出响应，防止重复响应。
@@ -155,6 +156,7 @@ pub const Stream = struct {
         self.last_advertised_rx_offset = 256 * 1024;
 
         self.fin_received = false;
+        self.reset_received = false;
         self.fin_sent = false;
         self.fin_submitted = false;
         self.response_sent = false;
@@ -389,6 +391,19 @@ pub const Stream = struct {
     /// Consume the contiguous bytes currently exposed to the application.
     /// Call only after all borrowed views are released. Out-of-order buffered
     /// chunks are retained until their missing prefix arrives.
+    /// Release receive storage while retaining offsets and final-size state.
+    pub fn discardRxBuffers(self: *Stream) void {
+        for (self.buffered_chunks.items) |chunk| self.allocator.free(chunk.data);
+        self.buffered_chunks.deinit(self.allocator);
+        self.buffered_chunks = .{ .items = &.{}, .capacity = 0 };
+        self.buffered_bytes = 0;
+        self.rx_buf.deinit(self.allocator);
+        self.rx_buf = .{ .items = &.{}, .capacity = 0 };
+        self.direct_rx_slice = null;
+        self.inline_rx_len = 0;
+        self.rx_read_offset = 0;
+    }
+
     pub fn consumeRx(self: *Stream, count: usize) !void {
         const available = self.getRxData().len;
         if (count > available) return error.InvalidConsume;
@@ -400,6 +415,7 @@ pub const Stream = struct {
             self.rx_buf.clearRetainingCapacity();
             self.inline_rx_len = 0;
             self.rx_read_offset = 0;
+            if (self.fin_received) self.discardRxBuffers();
         }
     }
 
@@ -633,6 +649,20 @@ test "consumeRx releases only contiguous application-consumed bytes" {
     try stream.consumeRx(4);
     try testing.expectEqual(@as(u64, 7), stream.rx_bytes_consumed);
     try testing.expectEqual(@as(usize, 0), stream.getRxData().len);
+}
+
+test "completed receive frees retained heap storage without losing final size" {
+    const testing = std.testing;
+    const stream = try Stream.init(testing.allocator, 0);
+    defer stream.deinit();
+    var bytes = [_]u8{42} ** 1024;
+    try stream.ingestRxDataAtOffset(512, bytes[512..], true);
+    try stream.ingestRxDataAtOffset(0, bytes[0..512], false);
+    try testing.expect(stream.rx_buf.capacity > 0);
+    try stream.consumeRx(1024);
+    try testing.expectEqual(@as(usize, 0), stream.rx_buf.capacity);
+    try testing.expectEqual(@as(?u64, 1024), stream.rx_final_size);
+    try testing.expectError(error.FinalSizeViolation, stream.previewRxFlowControlDelta(1024, 1, false));
 }
 
 test "StreamType parsing from ID" {

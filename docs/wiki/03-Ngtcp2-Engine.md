@@ -18,7 +18,7 @@ trait 同时定义引擎与 provider 共用的基础类型：
 
 - [src/engine/ngtcp2/binding.zig](../../src/engine/ngtcp2/binding.zig)：`@cImport` 仅引入 ngtcp2.h 与系统 socket 头，**不引入任何 openssl 头**（加密边界由 CI 门禁静态审计）。
 - [src/engine/ngtcp2/log_helper.c](../../src/engine/ngtcp2/log_helper.c) / [log_helper.h](../../src/engine/ngtcp2/log_helper.h)：ngtcp2 的 `settings.log_printf` 是 C 变参函数，Zig 无法安全接续 varargs，故在 C 侧 `vsnprintf` 展开成整行后回调 Zig 导出的 `zlquic_ngtcp2_log_sink`。仅当环境变量 `ZLQUIC_NGTCP2_LOG` 置位时才挂上（engine 内 `ngtcp2LogEnabled()` 首次读取后缓存，热路径不重复读环境）。
-- hybrid 构建下 [build.zig](../../build.zig) 链接系统库 `ngtcp2` 并编译 `log_helper.c`；`-Dengine=native`（自研纯 Zig 栈）在构建期 fail-closed 直接 `@panic`，尚未落地。
+- hybrid 构建（需显式 `-Dengine=hybrid`）下 [build.zig](../../build.zig) 链接系统库 `ngtcp2` 并编译 `log_helper.c`；默认 `-Dengine=native`（自研纯 Zig 栈）不链接 ngtcp2、不编入 log_helper.c，根模块为 `lib_native.zig`，`engine.ngtcp2` 退化为空结构（能力标志 `has_ngtcp2_engine=false`）。
 
 ## 3. 加密回调适配层
 

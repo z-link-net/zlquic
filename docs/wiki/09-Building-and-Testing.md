@@ -3,14 +3,14 @@
 ## 1. 构建配置（[build.zig](../../build.zig)）
 
 - 语言与最低版本：Zig **0.16.0**（[build.zig.zon](../../build.zig.zon) 的 `minimum_zig_version`，`version = 0.16.0`）；
-- 唯一产物：`zlquic` 库模块（`b.addModule("zlquic", ...)`，根文件 [src/lib.zig](../../src/lib.zig)），供上游 zlcore 以路径依赖消费；
+- 唯一产物：`zlquic` 库模块（`b.addModule("zlquic", ...)`）；根文件按引擎切换——默认 `native` 为 [src/lib_native.zig](../../src/lib_native.zig)，`hybrid`/`both` 为 [src/lib.zig](../../src/lib.zig)，供上游 zlcore 以路径依赖消费；
 - `dependencies` 为空——**依赖方向已反转**：zlquic 不引用 zlcore，加密与传输经 provider 从上层注入，也不直接链接 OpenSSL（见 [01-Architecture.md](01-Architecture.md)、[02-Provider-Interfaces.md](02-Provider-Interfaces.md)）。
 
 ### 构建选项
 
 | 选项 | 取值 | 行为 |
 |------|------|------|
-| `-Dengine` | `hybrid`（默认）/ `native` | hybrid：`link_libc` + `linkSystemLibrary("ngtcp2")` + 编译 `src/engine/ngtcp2/log_helper.c`；native：当前直接 `@panic` fail-closed（自研纯 Zig 引擎属未来阶段，不假装可用）；其他值同样 `@panic` |
+| `-Dengine` | `native`（默认）/ `hybrid` / `both` | native：根模块 `lib_native.zig`，零 C 依赖，不链接也不头探 ngtcp2；hybrid：`link_libc` + `linkSystemLibrary("ngtcp2")` + 编译 `src/engine/ngtcp2/log_helper.c`，根模块 `lib.zig`；both：两引擎均编入且链接 ngtcp2；其他值 `@panic` fail-closed |
 | `-Dngtcp2-includedir` | 绝对路径 | 显式指定 ngtcp2 头文件目录（跨前缀/容器场景的唯一可靠入口），非绝对路径会被警告并忽略 |
 | `-Dtest-filter` | 字符串 | 透传给 `addTest.filters`，用于 QPACK/Huffman 专项门禁 |
 | `-Doptimize` | Zig 标准 | `ReleaseFast` 由门禁第 8 阶段专门验证 |

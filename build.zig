@@ -5,7 +5,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // 提供引擎选项：hybrid (ngtcp2) 或 native (自研)
-    const engine_type = b.option([]const u8, "engine", "QUIC engine implementation (hybrid or native)") orelse "hybrid";
+    // 默认走自研原生引擎（零 C 依赖）；需要 ngtcp2 时显式 -Dengine=hybrid
+    const engine_type = b.option([]const u8, "engine", "QUIC engine implementation (hybrid or native), default native") orelse "native";
 
     // zlquic 不再依赖 zlcore（依赖方向已反转：zlcore 引用 zlquic）
     // zlquic 也不再直接链接 OpenSSL（加密通过 CryptoProvider 接口由 zlcore 注入）
@@ -29,7 +30,7 @@ pub fn build(b: *std.Build) void {
 
     lib_mod.link_libc = true;
 
-    // 引擎条件编译：hybrid 链接 ngtcp2（仅 QUIC 协议库，不链接 OpenSSL）
+    // 引擎条件编译：hybrid/both 链接 ngtcp2（仅 QUIC 协议库，不链接 OpenSSL）并提供头文件搜索路径
     if (std.mem.eql(u8, engine_type, "hybrid") or std.mem.eql(u8, engine_type, "both")) {
         lib_mod.linkSystemLibrary("ngtcp2", .{});
         lib_mod.addIncludePath(.{ .cwd_relative = ngtcp2IncludeDir(b) });
@@ -39,7 +40,7 @@ pub fn build(b: *std.Build) void {
             .flags = &.{},
         });
     } else if (std.mem.eql(u8, engine_type, "native")) {
-        // 纯原生 Zig QUIC 引擎：零 C 依赖，不链接 ngtcp2，不引用 C 头文件
+        // 纯原生 Zig QUIC 引擎（当前默认）：零 C 依赖，不链接 ngtcp2、不引用 C 头文件、不编入 log_helper.c
     } else {
         std.debug.print("engine must be 'hybrid', 'native', or 'both', got: {s}\n", .{engine_type});
         @panic("invalid engine option");

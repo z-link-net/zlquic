@@ -98,10 +98,11 @@ engine.deinit();   // 安全清零 rx/tx KeyMaterial、释放连接与 ctx 池�
 ## 6. 构建、运行与验证
 
 ```bash
-# 1) 安装钉定 ngtcp2（v1.25.0，--enable-lib-only，不链接任何 TLS 后端）
+# 1) （仅 hybrid/both 需要）安装钉定 ngtcp2（v1.25.0，--enable-lib-only，不链接任何 TLS 后端）
+#    默认 native 引擎零 C 依赖，此步可跳过
 ./scripts/install_ngtcp2.sh
 
-# 2) 构建库（默认 -Dengine=hybrid；头文件目录三级探测见 09）
+# 2) 构建库（默认 -Dengine=native；回退 ngtcp2 用 -Dengine=hybrid，头文件目录三级探测见 09）
 zig build
 zig build -Doptimize=ReleaseFast
 

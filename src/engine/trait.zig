@@ -7,9 +7,18 @@
 const std = @import("std");
 const crypto_provider = @import("../crypto_provider.zig");
 const transport_provider = @import("../transport_provider.zig");
+const http3_server = @import("../http3/server.zig");
 
 pub const CryptoProvider = crypto_provider.CryptoProvider;
 pub const TransportProvider = transport_provider.TransportProvider;
+
+/// HTTP/3 应用层请求调度器（统一类型，native / ngtcp2 两引擎共用）。
+/// 由业务层（zlwebserver 经 zlcore facade）在构造期注入，解耦协议帧与业务路由。
+/// 定义在 trait.zig 作为唯一事实源，避免两引擎各声明一份导致工厂需按引擎分叉。
+pub const Http3Dispatcher = struct {
+    ctx: ?*anyopaque = null,
+    dispatch_fn: *const fn (ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, allocator: std.mem.Allocator) anyerror!void,
+};
 
 pub const ConnectionId = struct {
     data: [20]u8 = [_]u8{0} ** 20,

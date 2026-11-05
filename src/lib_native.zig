@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 
 // 加密提供者接口（由 zlcore 实现，注入到 zlquic）
 pub const crypto_provider = @import("crypto_provider.zig");
@@ -9,6 +10,11 @@ pub const transport_provider = @import("transport_provider.zig");
 // TLS 握手提供者接口（由 zlcore 实现，注入到 zlquic）
 pub const tls_provider = @import("tls_provider.zig");
 
+// 引擎能力标志（与 lib.zig 对称）：供下游按编译期能力门控，而不是自己再声明一份引擎选项。
+// 默认 native 模式：不导出也不链接 ngtcp2；仅显式 -Dengine=both 时编入 ngtcp2 声明面。
+pub const has_native_engine = true;
+pub const has_ngtcp2_engine = std.mem.eql(u8, build_options.engine_type, "both");
+
 pub const engine = struct {
     pub const trait = @import("engine/trait.zig");
     pub const native = @import("engine/native/engine.zig");
@@ -16,6 +22,8 @@ pub const engine = struct {
     pub const recovery = @import("engine/native/recovery.zig");
     pub const congestion = @import("engine/native/congestion.zig");
     pub const h3_adapter = @import("engine/native/h3_adapter.zig");
+    pub const ngtcp2 = if (has_ngtcp2_engine) @import("engine/ngtcp2/engine.zig") else struct {};
+    pub const crypto = if (has_ngtcp2_engine) @import("engine/ngtcp2/crypto.zig") else struct {};
 };
 
 pub const quic = struct {

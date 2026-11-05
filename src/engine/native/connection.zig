@@ -38,10 +38,7 @@ pub const LevelCrypto = crypto.LevelCrypto;
 pub const Stream = stream_mod.Stream;
 pub const StreamMap = conn_mod.StreamMap;
 
-pub const Http3Dispatcher = struct {
-    ctx: ?*anyopaque = null,
-    dispatch_fn: *const fn (ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, allocator: std.mem.Allocator) anyerror!void,
-};
+pub const Http3Dispatcher = trait.Http3Dispatcher;
 
 pub const ConnectionState = enum {
     initial,
@@ -138,6 +135,9 @@ const CryptoMessage = struct {
         return null;
     }
 };
+// Until completed-stream tombstones can be safely retired, cap retained
+// per-connection stream state. Exhaustion closes inbound traffic explicitly.
+const MAX_RETAINED_STREAMS: usize = @intCast(transport_params.native_max_retained_streams);
 const MAX_PENDING_RESPONSE_BYTES: usize = 1024 * 1024;
 const PendingResponse = struct { bytes: []u8, cursor: usize = 0 };
 const PeerConnectionId = struct { sequence: u64, cid: ConnectionId, reset_token: [16]u8 };
@@ -153,6 +153,8 @@ pub const NativeConnection = struct {
     dcid: ConnectionId,
     original_dcid: ConnectionId,
     first_client_scid: ?ConnectionId = null,
+    peer_retire_prior_to: u64 = 0,
+    active_peer_cid_sequence: u64 = 0,
     peer_cids: std.ArrayListUnmanaged(PeerConnectionId) = .{ .items = &.{}, .capacity = 0 },
     remote_addr: RemoteAddr,
     state: ConnectionState = .initial,
@@ -183,6 +185,7 @@ pub const NativeConnection = struct {
     data_received: u64 = 0,
     data_consumed: u64 = 0,
     pending_stream_credit: std.AutoHashMapUnmanaged(i64, void) = .{},
+    pending_message_resets: std.AutoHashMapUnmanaged(i64, void) = .{},
     data_sent: u64 = 0,
     stream_tx_offsets: std.AutoHashMapUnmanaged(i64, u64) = .{},
     stream_tx_finished: std.AutoHashMapUnmanaged(i64, void) = .{},
@@ -209,6 +212,11 @@ pub const NativeConnection = struct {
     // HTTP/3 派发器与对端设置
     http3_dispatcher: ?Http3Dispatcher = null,
     peer_settings: http3_server.PeerSettings = .{},
+    peer_control_stream_id: ?i64 = null,
+    peer_qpack_encoder_id: ?i64 = null,
+    peer_qpack_decoder_id: ?i64 = null,
+    peer_uni_types: std.AutoHashMapUnmanaged(i64, u64) = .{},
+    peer_control_skip: u64 = 0,
 
     // 入站解保护与解密专用暂存区，消灭上层栈拷贝与巨型栈帧
     rx_scratch: [1500]u8 = undefined,
@@ -283,11 +291,13 @@ pub const NativeConnection = struct {
         self.handshake_crypto_rx.deinit(self.allocator);
         self.peer_cids.deinit(self.allocator);
 
+        self.peer_uni_types.deinit(self.allocator);
         self.streams.deinit(self.allocator);
         self.stream_tx_offsets.deinit(self.allocator);
         self.stream_tx_finished.deinit(self.allocator);
         self.stream_tx_limits.deinit(self.allocator);
         self.pending_stream_credit.deinit(self.allocator);
+        self.pending_message_resets.deinit(self.allocator);
         var responses = self.pending_responses.valueIterator();
         while (responses.next()) |pending| self.allocator.free(pending.bytes);
         self.pending_responses.deinit(self.allocator);
@@ -308,7 +318,11 @@ pub const NativeConnection = struct {
         var app = self.app_space.sent_numbers;
         for (0..index + 1) |i| {
             const pkt = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
-            const history = switch (pkt.space) { .initial => &initial, .handshake => &handshake, .app => &app };
+            const history = switch (pkt.space) {
+                .initial => &initial,
+                .handshake => &handshake,
+                .app => &app,
+            };
             history.record(pkt.pn) catch return false;
         }
         return true;
@@ -318,7 +332,11 @@ pub const NativeConnection = struct {
     pub fn consumePendingTxAt(self: *NativeConnection, now_ts: u64) void {
         if (self.tx_count == 0) return;
         const pkt = &self.pending_tx[self.tx_head];
-        const history = switch (pkt.space) { .initial => &self.initial_space.sent_numbers, .handshake => &self.handshake_space.sent_numbers, .app => &self.app_space.sent_numbers };
+        const history = switch (pkt.space) {
+            .initial => &self.initial_space.sent_numbers,
+            .handshake => &self.handshake_space.sent_numbers,
+            .app => &self.app_space.sent_numbers,
+        };
         history.record(pkt.pn) catch unreachable;
         if (pkt.retransmit_reservation) |reservation| {
             self.retransmit_ledger.commit(reservation) catch |err| switch (err) {
@@ -472,9 +490,18 @@ pub const NativeConnection = struct {
         const pto_dur = self.rtt.computePto(self.pto_count);
         self.pto_deadline = now_ts + pto_dur;
 
-        if (self.queueCrypto(.initial, true) catch { self.close(0x01, "CRYPTO retransmission failure"); return; }) return;
-        if (self.queueCrypto(.handshake, true) catch { self.close(0x01, "CRYPTO retransmission failure"); return; }) return;
-        if (self.queueStream(true) catch { self.close(0x01, "STREAM retransmission failure"); return; }) return;
+        if (self.queueCrypto(.initial, true) catch {
+            self.close(0x01, "CRYPTO retransmission failure");
+            return;
+        }) return;
+        if (self.queueCrypto(.handshake, true) catch {
+            self.close(0x01, "CRYPTO retransmission failure");
+            return;
+        }) return;
+        if (self.queueStream(true) catch {
+            self.close(0x01, "STREAM retransmission failure");
+            return;
+        }) return;
 
         // 若处于 established 状态且已就绪 1-RTT，按 RFC 9002 §6.2.4 发送 PING 探针驱动 ACK 与丢包检测
         if (self.state == .established and self.appKeysReady()) {
@@ -530,23 +557,125 @@ pub const NativeConnection = struct {
 
     fn onNewConnectionId(self: *NativeConnection, new_cid: Frame.NewConnectionIdFrame) !void {
         const initial = self.first_client_scid orelse return error.InvalidPeerConnectionId;
-        if (initial.len == 0) return error.InvalidPeerConnectionId;
-        // Retirement requires retransmittable RETIRE_CONNECTION_ID frames.
-        // Do not change the active destination until that path is implemented.
-        if (new_cid.retire_prior_to != 0) return error.ConnectionIdRetirementUnsupported;
+        if (initial.len == 0 or new_cid.sequence == 0 or new_cid.retire_prior_to > new_cid.sequence) return error.InvalidPeerConnectionId;
         const cid = ConnectionId.init(new_cid.connection_id);
-        if (new_cid.sequence == 0 or cid.eql(initial)) return error.InvalidPeerConnectionId;
+        if (cid.eql(initial)) return error.InvalidPeerConnectionId;
+        var exists = false;
         for (self.peer_cids.items) |existing| {
             const same_cid = existing.cid.eql(cid);
             const same_token = std.mem.eql(u8, &existing.reset_token, &new_cid.reset_token);
             if (existing.sequence == new_cid.sequence) {
                 if (!same_cid or !same_token) return error.InvalidPeerConnectionId;
-                return;
-            }
-            if (same_cid or same_token) return error.InvalidPeerConnectionId;
+                exists = true;
+            } else if (same_cid or same_token) return error.InvalidPeerConnectionId;
         }
-        if (self.peer_cids.items.len + 1 >= self.config.active_connection_id_limit) return error.PeerConnectionIdLimit;
-        try self.peer_cids.append(self.allocator, .{ .sequence = new_cid.sequence, .cid = cid, .reset_token = new_cid.reset_token });
+        const threshold = @max(self.peer_retire_prior_to, new_cid.retire_prior_to);
+        // Only ledger-backed application packets and ACK-only packets can be
+        // rebuilt safely. Other queued packets have no retained plaintext.
+        if (self.active_peer_cid_sequence < threshold) {
+            for (0..self.tx_count) |i| {
+                const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
+                if (queued.space != .app or (queued.retransmit_reservation == null and queued.ack_eliciting)) return error.ConnectionIdRetirementPendingTx;
+            }
+        }
+        var active: usize = @intFromBool(threshold == 0);
+        for (self.peer_cids.items) |existing| if (existing.sequence >= threshold) {
+            active += 1;
+        };
+        if (!exists and new_cid.sequence >= threshold) active += 1;
+        if (active > self.config.active_connection_id_limit) return error.PeerConnectionIdLimit;
+        // Bound retained identities so retired sequence reuse can still be detected.
+        if (!exists and self.peer_cids.items.len >= 128) return error.PeerConnectionIdLimit;
+        if (!exists) try self.peer_cids.ensureUnusedCapacity(self.allocator, 1);
+        var ids: [129]retransmit.RangeId = undefined;
+        var count: usize = 0;
+        errdefer for (ids[0..count]) |id| self.retransmit_ledger.removeUnsent(id) catch unreachable;
+        if (self.peer_retire_prior_to == 0 and threshold > 0) {
+            ids[count] = try self.retransmit_ledger.add(.{ .retire_connection_id = 0 }, .application, 0, &.{});
+            count += 1;
+        }
+        for (self.peer_cids.items) |existing| {
+            if (existing.sequence >= self.peer_retire_prior_to and existing.sequence < threshold) {
+                ids[count] = try self.retransmit_ledger.add(.{ .retire_connection_id = existing.sequence }, .application, 0, &.{});
+                count += 1;
+            }
+        }
+        if (!exists and new_cid.sequence < threshold) {
+            ids[count] = try self.retransmit_ledger.add(.{ .retire_connection_id = new_cid.sequence }, .application, 0, &.{});
+            count += 1;
+        }
+        if (!exists) self.peer_cids.appendAssumeCapacity(.{ .sequence = new_cid.sequence, .cid = cid, .reset_token = new_cid.reset_token });
+        if (self.active_peer_cid_sequence < threshold and self.tx_count != 0) {
+            for (0..self.tx_count) |i| {
+                const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
+                if (queued.retransmit_reservation) |reservation| self.retransmit_ledger.cancel(reservation) catch {};
+            }
+            self.tx_count = 0;
+            self.tx_head = self.tx_tail;
+            if (self.app_space.largest_rx_pn != null) self.app_space.ack_needed = true;
+        }
+        self.peer_retire_prior_to = threshold;
+        if (self.active_peer_cid_sequence < threshold) {
+            for (self.peer_cids.items) |candidate| {
+                if (candidate.sequence >= threshold) {
+                    self.dcid = candidate.cid;
+                    self.active_peer_cid_sequence = candidate.sequence;
+                    break;
+                }
+            }
+        }
+        self.flushRetransmissions();
+    }
+
+    /// Stop transmission when a queued packet cannot be rebuilt after CID retirement.
+    pub fn abortCidRetirement(self: *NativeConnection) void {
+        self.onPeerClose();
+    }
+
+    fn validatePeerSendStream(self: *const NativeConnection, id: i64) !void {
+        if (id < 0) return error.InvalidStreamState;
+        const n: u64 = @intCast(id);
+        switch (n & 3) {
+            0 => if (n / 4 >= transport_params.nativeStreamLimits(self.config).bidi) return error.StreamLimitViolation,
+            2 => if (n / 4 >= transport_params.nativeStreamLimits(self.config).uni) return error.StreamLimitViolation,
+            1 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
+            3 => return error.InvalidStreamState,
+            else => unreachable,
+        }
+    }
+
+    fn validatePeerStreamCredit(self: *const NativeConnection, id: i64) !void {
+        if (id < 0) return error.InvalidStreamState;
+        const n: u64 = @intCast(id);
+        switch (n & 3) {
+            0 => if (n / 4 >= transport_params.nativeStreamLimits(self.config).bidi) return error.StreamLimitViolation,
+            2 => return error.InvalidStreamState,
+            1, 3 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
+            else => unreachable,
+        }
+    }
+
+    fn onResetStream(self: *NativeConnection, reset: Frame.ResetStreamFrame) !void {
+        try self.validatePeerSendStream(reset.stream_id);
+        var stream = self.streams.get(reset.stream_id);
+        if (stream == null) {
+            if (self.streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+            const fresh = try Stream.init(self.allocator, reset.stream_id);
+            errdefer fresh.deinit();
+            try fresh.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
+            const delta = try fresh.previewRxFlowControlDelta(reset.final_size, 0, true);
+            if (delta > self.max_data_local -| self.data_received) return error.FlowControlViolation;
+            try self.streams.put(self.allocator, reset.stream_id, fresh);
+            stream = fresh;
+        }
+        const st = stream.?;
+        const delta = try st.previewRxFlowControlDelta(reset.final_size, 0, true);
+        if (delta > self.max_data_local -| self.data_received) return error.FlowControlViolation;
+        st.rx_final_size = reset.final_size;
+        st.rx_highest_offset = reset.final_size;
+        st.reset_received = true;
+        st.discardRxBuffers();
+        self.data_received += delta;
     }
 
     fn onPeerClose(self: *NativeConnection) void {
@@ -628,6 +757,10 @@ pub const NativeConnection = struct {
 
     /// 本地发送 CONNECTION_CLOSE 后进入 closing，直到 3 PTO 截止。
     pub fn close(self: *NativeConnection, error_code: u64, reason: []const u8) void {
+        self.closeWithKind(false, error_code, reason);
+    }
+
+    fn closeWithKind(self: *NativeConnection, is_app: bool, error_code: u64, reason: []const u8) void {
         if (self.state == .closing or self.state == .draining or self.state == .closed) return;
         self.state = .closing;
         for (0..self.tx_count) |i| {
@@ -639,7 +772,7 @@ pub const NativeConnection = struct {
         self.retransmit_ledger.discardSpace(.application);
         self.draining_deadline = self.last_activity_ts +| (3 *| self.rtt.computePto(0));
 
-        self.close_payload_len = FrameWriter.writeConnectionClose(&self.close_payload, false, error_code, 0, reason) catch return;
+        self.close_payload_len = FrameWriter.writeConnectionClose(&self.close_payload, is_app, error_code, if (is_app) null else 0, reason) catch return;
         self.close_pending = true;
         self.tryQueueClose();
     }
@@ -823,9 +956,33 @@ pub const NativeConnection = struct {
     fn flushRetransmissions(self: *NativeConnection) void {
         self.flushCrypto();
         if (self.state != .established) return;
-        self.queueConnectionCredit() catch { self.close(0x01, "flow control update failure"); return; };
-        self.queueStreamCredits() catch { self.close(0x01, "flow control update failure"); return; };
-        while (self.queueStream(false) catch { self.close(0x01, "STREAM retransmission failure"); return; }) {}
+        self.queueMessageResets() catch {
+            self.close(0x01, "request reset failure");
+            return;
+        };
+        self.queueConnectionCredit() catch {
+            self.close(0x01, "flow control update failure");
+            return;
+        };
+        self.queueStreamCredits() catch {
+            self.close(0x01, "flow control update failure");
+            return;
+        };
+        while (self.queueStream(false) catch {
+            self.close(0x01, "STREAM retransmission failure");
+            return;
+        }) {}
+    }
+
+    fn queueMessageResets(self: *NativeConnection) !void {
+        while (self.pending_message_resets.count() != 0) {
+            var keys = self.pending_message_resets.keyIterator();
+            const stream_id = (keys.next() orelse break).*;
+            if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
+            const final_size = self.stream_tx_offsets.get(stream_id) orelse 0;
+            _ = try self.retransmit_ledger.add(.{ .reset_stream = .{ .id = @intCast(stream_id), .code = 0x10e, .final_size = final_size } }, .application, 0, &.{});
+            _ = self.pending_message_resets.remove(stream_id);
+        }
     }
 
     fn queueConnectionCredit(self: *NativeConnection) !void {
@@ -867,6 +1024,138 @@ pub const NativeConnection = struct {
 
     /// Consume a contiguous prefix only after the application releases all
     /// borrowed views. Credits remain pending until they can be queued.
+    fn processPeerUniStream(self: *NativeConnection, id: i64, stream: *Stream) !void {
+        var kind = self.peer_uni_types.get(id);
+        if (kind == null) {
+            const ty = http3_server.decodeVarInt(stream.getRxData()) catch return;
+            const slot: ?*?i64 = switch (ty.val) {
+                http3_server.StreamType.CONTROL => &self.peer_control_stream_id,
+                http3_server.StreamType.QPACK_ENCODER => &self.peer_qpack_encoder_id,
+                http3_server.StreamType.QPACK_DECODER => &self.peer_qpack_decoder_id,
+                else => null,
+            };
+            if (slot) |critical| {
+                if (critical.* != null and critical.*.? != id) {
+                    self.closeWithKind(true, 0x103, "duplicate critical stream");
+                    return;
+                }
+                critical.* = id;
+            }
+            try self.peer_uni_types.put(self.allocator, id, ty.val);
+            kind = ty.val;
+            // The SETTINGS parser expects the control stream type prefix.
+            if (ty.val != http3_server.StreamType.CONTROL) try self.consumeStreamData(id, ty.len);
+        }
+        const critical = kind.? == http3_server.StreamType.CONTROL or kind.? == http3_server.StreamType.QPACK_ENCODER or kind.? == http3_server.StreamType.QPACK_DECODER;
+        if (critical and stream.fin_received) {
+            self.closeWithKind(true, 0x104, "critical stream closed");
+            return;
+        }
+        if (kind.? == http3_server.StreamType.QPACK_ENCODER) {
+            const bytes = stream.getRxData();
+            // At capacity zero the only valid instruction is Set Capacity=0,
+            // encoded as the single byte 0x20. Every other instruction either
+            // exceeds our advertised capacity or references/inserts an entry.
+            for (bytes) |byte| {
+                if (byte != 0x20) {
+                    self.closeWithKind(true, 0x201, "invalid QPACK encoder instruction");
+                    return;
+                }
+            }
+            try self.consumeStreamData(id, bytes.len);
+            return;
+        }
+        if (kind.? == http3_server.StreamType.QPACK_DECODER) {
+            while (true) {
+                const bytes = stream.getRxData();
+                if (bytes.len == 0) return;
+                // Section Acknowledgment and Insert Count Increment are invalid:
+                // this encoder never sends dynamic references or inserts.
+                if (bytes[0] & 0xc0 != 0x40) {
+                    self.closeWithKind(true, 0x202, "invalid QPACK decoder instruction");
+                    return;
+                }
+                // Stream Cancellation is legal even without dynamic references.
+                // Bound its prefixed integer to QUIC's 62-bit stream ID range.
+                var length: usize = 1;
+                if (bytes[0] & 0x3f == 0x3f) {
+                    var value: u128 = 63;
+                    var shift: u7 = 0;
+                    while (true) {
+                        if (length >= bytes.len) return;
+                        if (length > 9) {
+                            self.closeWithKind(true, 0x202, "QPACK integer too long");
+                            return;
+                        }
+                        const byte = bytes[length];
+                        value += @as(u128, byte & 0x7f) << shift;
+                        length += 1;
+                        if (value > (1 << 62) - 1) {
+                            self.closeWithKind(true, 0x202, "QPACK stream ID too large");
+                            return;
+                        }
+                        if (byte & 0x80 == 0) break;
+                        shift += 7;
+                    }
+                }
+                try self.consumeStreamData(id, length);
+            }
+        }
+        if (kind.? != http3_server.StreamType.CONTROL) {
+            try self.consumeStreamData(id, stream.getRxData().len);
+            return;
+        }
+        if (!self.peer_settings.parsed) {
+            const bytes = stream.getRxData();
+            const ty = http3_server.decodeVarInt(bytes) catch return;
+            const frame_type = http3_server.decodeVarInt(bytes[ty.len..]) catch return;
+            if (frame_type.val != http3_server.FrameType.SETTINGS) {
+                self.closeWithKind(true, 0x10a, "missing settings");
+                return;
+            }
+            const frame_len = http3_server.decodeVarInt(bytes[ty.len + frame_type.len ..]) catch return;
+            // Bound the incomplete SETTINGS frame before buffering its payload.
+            if (frame_len.val > 4096) {
+                self.closeWithKind(true, 0x107, "settings too large");
+                return;
+            }
+            switch (http3_server.parsePeerControlStream(bytes, &self.peer_settings)) {
+                .incomplete => return,
+                .parsed => {},
+                .malformed, .missing_settings, .settings_error, .excessive_load => |err| {
+                    const code: u64 = switch (err) {
+                        .malformed => 0x106,
+                        .missing_settings => 0x10a,
+                        .settings_error => 0x109,
+                        .excessive_load => 0x107,
+                        else => unreachable,
+                    };
+                    self.closeWithKind(true, code, "invalid control settings");
+                    return;
+                },
+            }
+            try self.consumeStreamData(id, ty.len + frame_type.len + frame_len.len + @as(usize, @intCast(frame_len.val)));
+        }
+        while (true) {
+            const bytes = stream.getRxData();
+            if (self.peer_control_skip != 0) {
+                const n: usize = @intCast(@min(self.peer_control_skip, bytes.len));
+                if (n == 0) return;
+                self.peer_control_skip -= n;
+                try self.consumeStreamData(id, n);
+                continue;
+            }
+            const frame_type = http3_server.decodeVarInt(bytes) catch return;
+            if (frame_type.val == http3_server.FrameType.SETTINGS or frame_type.val == http3_server.FrameType.DATA or frame_type.val == http3_server.FrameType.HEADERS) {
+                self.closeWithKind(true, 0x105, "unexpected control frame");
+                return;
+            }
+            const frame_len = http3_server.decodeVarInt(bytes[frame_type.len..]) catch return;
+            self.peer_control_skip = frame_len.val;
+            try self.consumeStreamData(id, frame_type.len + frame_len.len);
+        }
+    }
+
     fn consumeStreamData(self: *NativeConnection, stream_id: i64, count: usize) !void {
         const stream = self.streams.get(stream_id) orelse return error.StreamNotFound;
         if (count > stream.getRxData().len) return error.InvalidConsume;
@@ -902,6 +1191,8 @@ pub const NativeConnection = struct {
             .stream => |stream| try FrameWriter.writeStream(payload[pos..], @intCast(stream.id), snapshot.offset, data[0..snapshot.len], stream.fin),
             .max_data => |credit| try FrameWriter.writeMaxData(payload[pos..], credit.maximum),
             .max_stream_data => |credit| try FrameWriter.writeMaxStreamData(payload[pos..], @intCast(credit.id), credit.maximum),
+            .retire_connection_id => |sequence| try FrameWriter.writeRetireConnectionId(payload[pos..], sequence),
+            .reset_stream => |reset| try FrameWriter.writeResetStream(payload[pos..], reset.id, reset.code, reset.final_size),
             else => return error.InvalidRangeKind,
         };
         var wire: [1500]u8 = undefined;
@@ -918,14 +1209,25 @@ pub const NativeConnection = struct {
 
     fn flushCrypto(self: *NativeConnection) void {
         for ([_]retransmit.Space{ .initial, .handshake }) |space| {
-            while (self.queueCrypto(space, false) catch { self.close(0x01, "CRYPTO retransmission failure"); return; }) {}
+            while (self.queueCrypto(space, false) catch {
+                self.close(0x01, "CRYPTO retransmission failure");
+                return;
+            }) {}
         }
     }
 
     fn queueCrypto(self: *NativeConnection, space: retransmit.Space, probe: bool) !bool {
         if (self.state == .closing or self.state == .draining or self.state == .closed) return false;
-        const tx_space: TxSpace = switch (space) { .initial => .initial, .handshake => .handshake, .application => return false };
-        const pn_space = switch (space) { .initial => &self.initial_space, .handshake => &self.handshake_space, .application => unreachable };
+        const tx_space: TxSpace = switch (space) {
+            .initial => .initial,
+            .handshake => .handshake,
+            .application => return false,
+        };
+        const pn_space = switch (space) {
+            .initial => &self.initial_space,
+            .handshake => &self.handshake_space,
+            .application => unreachable,
+        };
         if (pn_space.crypto_keys.tx_aead == null or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacity(tx_space, 1)) return false;
         const range = self.retransmit_ledger.select(space, probe) orelse return false;
         const pn = pn_space.next_tx_pn;
@@ -1072,11 +1374,17 @@ pub const NativeConnection = struct {
         const stream_offset = self.stream_tx_offsets.get(stream_id) orelse 0;
         if (data.len > stream_limit -| stream_offset or data.len > ((@as(u64, 1) << 62) - 1) -| stream_offset) return error.StreamLimitReached;
 
+        if (!self.stream_tx_offsets.contains(stream_id) and self.stream_tx_offsets.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+        if (fin and !self.stream_tx_finished.contains(stream_id) and self.stream_tx_finished.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
         const offset_entry = try self.stream_tx_offsets.getOrPut(self.allocator, stream_id);
         if (!offset_entry.found_existing) offset_entry.value_ptr.* = 0;
-        errdefer if (!offset_entry.found_existing) { _ = self.stream_tx_offsets.remove(stream_id); };
+        errdefer if (!offset_entry.found_existing) {
+            _ = self.stream_tx_offsets.remove(stream_id);
+        };
         if (fin) try self.stream_tx_finished.put(self.allocator, stream_id, {});
-        errdefer if (fin) { _ = self.stream_tx_finished.remove(stream_id); };
+        errdefer if (fin) {
+            _ = self.stream_tx_finished.remove(stream_id);
+        };
 
         var added: [MAX_PENDING_TX]retransmit.RangeId = undefined;
         var added_count: usize = 0;
@@ -1147,23 +1455,29 @@ pub const NativeConnection = struct {
                 },
                 .max_data => |limit| self.max_data_remote = @max(self.max_data_remote, limit),
                 .max_stream_data => |credit| {
+                    try self.validatePeerStreamCredit(credit.stream_id);
+                    if (self.stream_tx_finished.contains(credit.stream_id)) continue;
                     const old = self.stream_tx_limits.get(credit.stream_id) orelse switch (stream_mod.StreamType.fromId(credit.stream_id)) {
                         .client_bidi => self.max_stream_data_remote_bidi_local,
                         .server_bidi => self.max_stream_data_remote_bidi_remote,
                         .server_uni => self.max_stream_data_remote_uni,
                         .client_uni => 0,
                     };
-                    if (credit.max_data > old) try self.stream_tx_limits.put(self.allocator, credit.stream_id, credit.max_data);
+                    if (credit.max_data > old) {
+                        if (!self.stream_tx_limits.contains(credit.stream_id) and self.stream_tx_limits.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+                        try self.stream_tx_limits.put(self.allocator, credit.stream_id, credit.max_data);
+                    }
                 },
                 .max_streams => |credit| {
-                    if (credit.is_bidi) self.max_streams_remote_bidi = @max(self.max_streams_remote_bidi, credit.max_streams)
-                    else self.max_streams_remote_uni = @max(self.max_streams_remote_uni, credit.max_streams);
+                    if (credit.is_bidi) self.max_streams_remote_bidi = @max(self.max_streams_remote_bidi, credit.max_streams) else self.max_streams_remote_uni = @max(self.max_streams_remote_uni, credit.max_streams);
                 },
                 .new_connection_id => |cid| try self.onNewConnectionId(cid),
                 .retire_connection_id => return error.ConnectionIdRetirementUnsupported,
                 .stream => |sf| {
+                    try self.validatePeerSendStream(sf.stream_id);
                     var st = self.streams.get(sf.stream_id);
                     if (st == null) {
+                        if (self.streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
                         const new_stream = try Stream.init(self.allocator, sf.stream_id);
                         errdefer new_stream.deinit();
                         try new_stream.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
@@ -1172,17 +1486,15 @@ pub const NativeConnection = struct {
                     }
                     const delta = try st.?.previewRxFlowControlDelta(sf.offset, sf.data.len, sf.fin);
                     if (delta > self.max_data_local -| self.data_received) return error.FlowControlViolation;
+                    if (st.?.reset_received) continue;
                     _ = try st.?.ingestRxDataAtOffset(sf.offset, sf.data, sf.fin);
                     self.data_received += delta;
 
                     // 流类型分派 (RFC 9000 §2.1 & RFC 9114 §6.2)
                     const is_uni = (sf.stream_id & 0x02) != 0;
                     if (is_uni) {
-                        // 客户端发起的单向控制流 (如 stream_id = 2)：解析对端 SETTINGS
-                        const rx_bytes = st.?.getRxData();
-                        if (rx_bytes.len > 0 and rx_bytes[0] == 0x00) {
-                            _ = http3_server.parsePeerControlStream(rx_bytes, &self.peer_settings);
-                        }
+                        try self.processPeerUniStream(sf.stream_id, st.?);
+                        if (self.state == .closing) return unprotect_res.consumed_bytes;
                     } else {
                         // 客户端发起的双向业务请求流 (stream_id = 0, 4, 8...)
                         if (!st.?.response_sent and (st.?.fin_received or st.?.getRxData().len > 0)) {
@@ -1194,26 +1506,26 @@ pub const NativeConnection = struct {
                                     var req = r;
                                     defer req.deinit(self.allocator);
 
-                                var resp_status: u16 = 200;
-                                var resp_body: []const u8 = "Hello Native QUIC HTTP/3!";
-                                var default_headers = [_]http3_server.Header{
-                                    .{ .name = ":status", .value = "200" },
-                                    .{ .name = "server", .value = "zlquic-native" },
-                                    .{ .name = "content-type", .value = "text/plain" },
-                                };
-                                var resp_headers: []const http3_server.Header = &default_headers;
+                                    var resp_status: u16 = 200;
+                                    var resp_body: []const u8 = "Hello Native QUIC HTTP/3!";
+                                    var default_headers = [_]http3_server.Header{
+                                        .{ .name = ":status", .value = "200" },
+                                        .{ .name = "server", .value = "zlquic-native" },
+                                        .{ .name = "content-type", .value = "text/plain" },
+                                    };
+                                    var resp_headers: []const http3_server.Header = &default_headers;
 
-                                if (self.http3_dispatcher) |disp| {
-                                    var resp = http3_server.Response{};
-                                    if (disp.dispatch_fn(disp.ctx, &req, &resp, self.allocator)) {
-                                        resp_status = resp.status;
-                                        resp_body = resp.body;
-                                        if (resp.headers.len > 0) resp_headers = resp.headers;
-                                    } else |_| {
-                                        resp_status = 500;
-                                        resp_body = "Internal Server Error";
+                                    if (self.http3_dispatcher) |disp| {
+                                        var resp = http3_server.Response{};
+                                        if (disp.dispatch_fn(disp.ctx, &req, &resp, self.allocator)) {
+                                            resp_status = resp.status;
+                                            resp_body = resp.body;
+                                            if (resp.headers.len > 0) resp_headers = resp.headers;
+                                        } else |_| {
+                                            resp_status = 500;
+                                            resp_body = "Internal Server Error";
+                                        }
                                     }
-                                }
 
                                     var resp_arr = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
                                     defer resp_arr.deinit(self.allocator);
@@ -1228,7 +1540,22 @@ pub const NativeConnection = struct {
                                     dispatched = true;
                                 }
                             } else |err| {
-                                std.log.debug("tryProcessRequest err: {}", .{err});
+                                switch (err) {
+                                    error.IncompleteFrame => self.closeWithKind(true, 0x106, "incomplete HTTP/3 frame"),
+                                    error.FrameUnexpected, error.BodyBeforeHeaders, error.TooManyHeadersFrames => self.closeWithKind(true, 0x105, "unexpected HTTP/3 frame"),
+                                    error.QpackDecompressionFailed => self.closeWithKind(true, 0x200, "QPACK decompression failed"),
+                                    error.MissingPseudoHeaderMethod, error.MissingPseudoHeaderPath, error.MissingPseudoHeaderScheme, error.InvalidContentLength, error.ContentLengthMismatch, error.InvalidMessage => {
+                                        try self.pending_message_resets.put(self.allocator, sf.stream_id, {});
+                                        errdefer _ = self.pending_message_resets.remove(sf.stream_id);
+                                        if (!self.stream_tx_finished.contains(sf.stream_id) and self.stream_tx_finished.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+                                        try self.stream_tx_finished.put(self.allocator, sf.stream_id, {});
+                                        st.?.response_sent = true;
+                                        try self.consumeStreamData(sf.stream_id, st.?.getRxData().len);
+                                        continue;
+                                    },
+                                    else => return err,
+                                }
+                                return unprotect_res.consumed_bytes;
                             }
                             // The parsed request and the encoded response may
                             // borrow the receive buffer. Consume only after
@@ -1238,6 +1565,16 @@ pub const NativeConnection = struct {
                             }
                         }
                     }
+                },
+                .reset_stream => |reset| {
+                    if ((self.peer_control_stream_id != null and self.peer_control_stream_id.? == reset.stream_id) or
+                        (self.peer_qpack_encoder_id != null and self.peer_qpack_encoder_id.? == reset.stream_id) or
+                        (self.peer_qpack_decoder_id != null and self.peer_qpack_decoder_id.? == reset.stream_id))
+                    {
+                        self.closeWithKind(true, 0x104, "control stream reset");
+                        return unprotect_res.consumed_bytes;
+                    }
+                    try self.onResetStream(reset);
                 },
                 .connection_close => {
                     self.onPeerClose();
@@ -1297,8 +1634,108 @@ test "peer connection IDs are bounded and duplicate frames are idempotent" {
     conflicting.reset_token = [_]u8{2} ** 16;
     try testing.expectError(error.PeerConnectionIdLimit, conn.onNewConnectionId(conflicting));
     conflicting.retire_prior_to = 1;
-    try testing.expectError(error.ConnectionIdRetirementUnsupported, conn.onNewConnectionId(conflicting));
-    try testing.expect(conn.dcid.eql(ConnectionId.init("original")));
+    try conn.onNewConnectionId(conflicting);
+    try testing.expect(conn.dcid.eql(ConnectionId.init("client02")));
+    try testing.expectEqual(@as(u64, 1), conn.peer_retire_prior_to);
+    const retirement = conn.retransmit_ledger.select(.application, false).?;
+    try testing.expectEqual(@as(u64, 0), retirement.kind.retire_connection_id);
+}
+
+test "RESET_STREAM validates final size and accounts connection credit once" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+    const reset = Frame.ResetStreamFrame{ .stream_id = 0, .app_error_code = 1, .final_size = 10 };
+    try conn.onResetStream(reset);
+    try conn.onResetStream(reset);
+    try testing.expectEqual(@as(u64, 10), conn.data_received);
+    const stream = conn.streams.get(0).?;
+    try testing.expect(stream.reset_received);
+    try testing.expectError(error.FinalSizeViolation, conn.onResetStream(.{ .stream_id = 0, .app_error_code = 1, .final_size = 9 }));
+    try testing.expectError(error.FinalSizeViolation, stream.previewRxFlowControlDelta(10, 1, false));
+    try testing.expectEqual(@as(u64, 0), try stream.previewRxFlowControlDelta(0, 10, true));
+    conn.max_data_local = 10;
+    try testing.expectError(error.FlowControlViolation, conn.onResetStream(.{ .stream_id = 4, .app_error_code = 0, .final_size = 1 }));
+    try testing.expect(conn.streams.get(4) == null);
+    // Model a full retained stream table without allocating thousands of streams.
+    conn.streams.active_count = MAX_RETAINED_STREAMS;
+    try conn.onResetStream(reset); // Existing tombstones remain usable at capacity.
+    try testing.expectError(error.StreamStateCapacity, conn.onResetStream(.{ .stream_id = 4, .app_error_code = 0, .final_size = 0 }));
+    conn.streams.active_count = 1;
+    try testing.expectError(error.InvalidStreamState, conn.validatePeerSendStream(3));
+    try testing.expectError(error.InvalidStreamState, conn.validatePeerSendStream(1));
+    try conn.validatePeerStreamCredit(0);
+    try testing.expectError(error.InvalidStreamState, conn.validatePeerStreamCredit(2));
+    try testing.expectError(error.InvalidStreamState, conn.validatePeerStreamCredit(3));
+    try conn.stream_tx_offsets.put(testing.allocator, 3, 0);
+    try conn.validatePeerStreamCredit(3);
+    const limit: i64 = @intCast(transport_params.nativeStreamLimits(conn.config).bidi * 4);
+    try testing.expectError(error.StreamLimitViolation, conn.validatePeerSendStream(limit));
+}
+
+test "retained reset streams preserve final sizes over 30000 streams" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+    for (0..30000) |i| {
+        try conn.onResetStream(.{ .stream_id = @intCast(i * 4), .app_error_code = 0, .final_size = 0 });
+    }
+    try testing.expectEqual(@as(usize, 30000), conn.streams.count());
+    try conn.onResetStream(.{ .stream_id = 0, .app_error_code = 0, .final_size = 0 });
+    try testing.expectError(error.FinalSizeViolation, conn.onResetStream(.{ .stream_id = 0, .app_error_code = 0, .final_size = 1 }));
+}
+
+test "peer CID switch rebuilds queued ledger packets and preserves ACK" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+    conn.first_client_scid = ConnectionId.init("client01");
+    const id = try conn.retransmit_ledger.add(.{ .stream = .{ .id = 0, .fin = false } }, .application, 0, "data");
+    const reservation = try conn.retransmit_ledger.reserve(id, .application, 7, false);
+    const slot = try conn.reservePendingTxSlot();
+    slot.space = .app;
+    slot.retransmit_reservation = reservation;
+    conn.app_space.largest_rx_pn = 4;
+    conn.app_space.ack_needed = false;
+    try conn.onNewConnectionId(.{ .sequence = 1, .retire_prior_to = 1, .connection_id = "client02", .reset_token = [_]u8{1} ** 16 });
+    try testing.expectEqual(@as(usize, 0), conn.tx_count);
+    try testing.expect(conn.app_space.ack_needed);
+    try testing.expect(conn.dcid.eql(ConnectionId.init("client02")));
+    try testing.expectEqual(id, conn.retransmit_ledger.select(.application, false).?.id);
+}
+
+test "peer CID retirement retransmits and rolls back on ledger exhaustion" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+    conn.first_client_scid = ConnectionId.init("client01");
+    const item = Frame.NewConnectionIdFrame{ .sequence = 1, .retire_prior_to = 1, .connection_id = "client02", .reset_token = [_]u8{1} ** 16 };
+    conn.retransmit_ledger.deinit();
+    conn.retransmit_ledger = try retransmit.Ledger.init(testing.allocator, 0, 1, 0);
+    try testing.expectError(error.RangeLimit, conn.onNewConnectionId(item));
+    try testing.expectEqual(@as(u64, 0), conn.peer_retire_prior_to);
+    try testing.expectEqual(@as(usize, 0), conn.peer_cids.items.len);
+    conn.retransmit_ledger.deinit();
+    conn.retransmit_ledger = try retransmit.Ledger.init(testing.allocator, 2, 2, 0);
+    try conn.onNewConnectionId(item);
+    const range = conn.retransmit_ledger.select(.application, false).?;
+    const first = try conn.retransmit_ledger.reserve(range.id, .application, 10, false);
+    try conn.retransmit_ledger.commit(first);
+    conn.retransmit_ledger.lost(.application, 10);
+    const retry = conn.retransmit_ledger.select(.application, false).?;
+    try testing.expectEqual(range.id, retry.id);
+    var wire: [16]u8 = undefined;
+    const len = try FrameWriter.writeRetireConnectionId(&wire, retry.kind.retire_connection_id);
+    var iter = FrameIterator.init(wire[0..len]);
+    try testing.expectEqual(@as(u64, 0), (try iter.next()).?.retire_connection_id);
+    const second = try conn.retransmit_ledger.reserve(retry.id, .application, 11, false);
+    try conn.retransmit_ledger.commit(second);
+    try conn.retransmit_ledger.ackRanges(.application, &.{.{ .low = 10, .high = 10 }});
+    try testing.expect(conn.retransmit_ledger.select(.application, true) == null);
 }
 
 // ============================================================================
@@ -1979,6 +2416,110 @@ test "application ACK is emitted for data but does not acknowledge an ACK" {
     try testing.expectEqual(@as(usize, 0), conn.tx_count);
 }
 
+test "invalid HTTP3 frame closes with application error" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = provider.provider();
+    const cases = [_]struct { request: []const u8, code: u64 }{
+        .{ .request = &.{ 1, 5, 0 }, .code = 0x106 }, // truncated HEADERS payload
+        .{ .request = &.{0x40}, .code = 0x106 }, // truncated frame type
+        .{ .request = &.{ 0, 0 }, .code = 0x105 }, // DATA before HEADERS
+        .{ .request = &.{ 1, 4, 0, 0, 0xff, 0x7f }, .code = 0x200 }, // invalid QPACK index
+    };
+    for (cases) |case| {
+        const conn = try testStreamConnection(testing.allocator, prov);
+        defer conn.deinit();
+        const key = [_]u8{0x11} ** 16;
+        const iv = [_]u8{0x22} ** 12;
+        const hp = [_]u8{0x33} ** 16;
+        conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+        conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&hp);
+        @memcpy(&conn.app_space.crypto_keys.rx_iv, &iv);
+        var client = LevelCrypto{};
+        defer client.deinit(prov);
+        client.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+        client.tx_hp = try prov.hpCreate(&hp);
+        @memcpy(&client.tx_iv, &iv);
+        client.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+        client.rx_hp = try prov.hpCreate(&hp);
+        @memcpy(&client.rx_iv, &iv);
+        var payload: [128]u8 = undefined;
+        const payload_len = try FrameWriter.writeStream(&payload, 0, 0, case.request, true);
+        var wire: [256]u8 = undefined;
+        const wire_len = try crypto.protectShortPacket(prov, &client, conn.scid, 0, 2, payload[0..payload_len], &wire);
+        try conn.ingestDatagram(wire[0..wire_len], 110);
+        try testing.expectEqual(ConnectionState.closing, conn.state);
+        const outgoing = conn.peekPendingTx().?;
+        var response = outgoing.data;
+        var plain: [1500]u8 = undefined;
+        const decoded = try crypto.unprotectPacket(prov, &client, response[0..outgoing.len], 0, conn.dcid.len, &plain);
+        var frames = FrameIterator.init(decoded.payload);
+        const close_frame = (try frames.next()).?.connection_close;
+        try testing.expect(close_frame.is_app);
+        try testing.expectEqual(case.code, close_frame.error_code);
+    }
+}
+
+test "malformed HTTP3 message resets only its stream and retries reset" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = provider.provider();
+    const conn = try testStreamConnection(testing.allocator, prov);
+    defer conn.deinit();
+    const key = [_]u8{0x11} ** 16;
+    const iv = [_]u8{0x22} ** 12;
+    const hp = [_]u8{0x33} ** 16;
+    conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&conn.app_space.crypto_keys.rx_iv, &iv);
+    var client = LevelCrypto{};
+    defer client.deinit(prov);
+    client.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    client.tx_hp = try prov.hpCreate(&hp);
+    @memcpy(&client.tx_iv, &iv);
+    client.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    client.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&client.rx_iv, &iv);
+    var payload: [128]u8 = undefined;
+    const payload_len = try FrameWriter.writeStream(&payload, 0, 0, &.{ 1, 2, 0, 0 }, true);
+    var wire: [256]u8 = undefined;
+    const wire_len = try crypto.protectShortPacket(prov, &client, conn.scid, 0, 2, payload[0..payload_len], &wire);
+    try conn.ingestDatagram(wire[0..wire_len], 110);
+    try testing.expectEqual(ConnectionState.established, conn.state);
+    try testing.expectEqual(@as(u64, 4), conn.data_consumed);
+    try testing.expectError(error.StreamAlreadyFinished, conn.sendStreamData(0, "x", false));
+    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    conn.consumePendingTxAt(120);
+    conn.handleTimeout(200);
+    const outgoing = conn.peekPendingTx().?;
+    var response = outgoing.data;
+    var plain: [1500]u8 = undefined;
+    const decoded = try crypto.unprotectPacket(prov, &client, response[0..outgoing.len], 0, conn.dcid.len, &plain);
+    var frames = FrameIterator.init(decoded.payload);
+    const reset = (try frames.next()).?.reset_stream;
+    try testing.expectEqual(@as(i64, 0), reset.stream_id);
+    try testing.expectEqual(@as(u64, 0x10e), reset.app_error_code);
+    try testing.expectEqual(@as(u64, 0), reset.final_size);
+    try conn.sendStreamData(4, "ok", true);
+}
+
+test "message reset waits for retransmission ledger capacity" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+    conn.retransmit_ledger.deinit();
+    conn.retransmit_ledger = try retransmit.Ledger.init(testing.allocator, 1, 2, 64);
+    try conn.sendStreamData(4, "x", false);
+    conn.consumePendingTxAt(100);
+    try conn.pending_message_resets.put(testing.allocator, 0, {});
+    conn.flushRetransmissions();
+    try testing.expectEqual(@as(usize, 1), conn.pending_message_resets.count());
+    try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
+    try testing.expectEqual(@as(usize, 0), conn.pending_message_resets.count());
+    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+}
+
 test "consumed connection credit is sent and survives a lost update" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
@@ -2191,4 +2732,112 @@ test "STREAM uncommitted packet cannot be acknowledged and queue full is backpre
     try testing.expectEqual(@as(usize, MAX_PENDING_TX - 1), conn.retransmit_ledger.payload_bytes);
     conn.onPeerClose();
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
+}
+
+test "peer control consumes split frames and detects duplicate qpack streams" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+    conn.state = .established;
+    const ctrl = try Stream.init(a, 2);
+    try conn.streams.put(a, 2, ctrl);
+    // SETTINGS frame split at every byte, followed by an unknown frame whose
+    // payload is also split. The unknown payload is consumed as it arrives.
+    const bytes = [_]u8{ 0, 4, 2, 1, 0, 0x21, 4, 1, 2, 3, 4 };
+    for (bytes, 0..) |byte, i| {
+        try ctrl.ingestRxDataAtOffset(i, &.{byte}, false);
+        try conn.processPeerUniStream(2, ctrl);
+        if (i >= 4) try std.testing.expect(ctrl.getRxData().len <= 1);
+    }
+    try std.testing.expect(conn.peer_settings.parsed);
+    try std.testing.expectEqual(@as(u64, 0), conn.peer_control_skip);
+    const enc = try Stream.init(a, 6);
+    try conn.streams.put(a, 6, enc);
+    try enc.ingestRxDataAtOffset(0, &.{2}, false);
+    try conn.processPeerUniStream(6, enc);
+    try std.testing.expectEqual(@as(usize, 0), enc.getRxData().len);
+    const duplicate = try Stream.init(a, 10);
+    try conn.streams.put(a, 10, duplicate);
+    try duplicate.ingestRxDataAtOffset(0, &.{2}, false);
+    try conn.processPeerUniStream(10, duplicate);
+    try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+}
+
+test "peer qpack decoder FIN closes the connection" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+    conn.state = .established;
+    const stream = try Stream.init(a, 2);
+    try conn.streams.put(a, 2, stream);
+    try stream.ingestRxDataAtOffset(0, &.{3}, true);
+    try conn.processPeerUniStream(2, stream);
+    try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+}
+
+test "zero capacity QPACK instructions are validated incrementally" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+    conn.state = .established;
+    const enc = try Stream.init(a, 2);
+    try conn.streams.put(a, 2, enc);
+    // A non-minimal QUIC stream type split across packets, then capacity 0.
+    try enc.ingestRxDataAtOffset(0, &.{0x40}, false);
+    try conn.processPeerUniStream(2, enc);
+    try enc.ingestRxDataAtOffset(1, &.{0x02}, false);
+    try conn.processPeerUniStream(2, enc);
+    try enc.ingestRxDataAtOffset(2, &.{0x20}, false);
+    try conn.processPeerUniStream(2, enc);
+    try std.testing.expectEqual(@as(usize, 0), enc.getRxData().len);
+    const dec = try Stream.init(a, 6);
+    try conn.streams.put(a, 6, dec);
+    // Stream Cancellation with a split prefixed integer is legal at capacity 0.
+    try dec.ingestRxDataAtOffset(0, &.{ 0x03, 0x7f }, false);
+    try conn.processPeerUniStream(6, dec);
+    try std.testing.expectEqual(@as(usize, 1), dec.getRxData().len);
+    try dec.ingestRxDataAtOffset(2, &.{0x01}, false);
+    try conn.processPeerUniStream(6, dec);
+    try std.testing.expectEqual(@as(usize, 0), dec.getRxData().len);
+    // Nonzero capacity is rejected immediately, without waiting for the integer.
+    try enc.ingestRxDataAtOffset(3, &.{0x3f}, false);
+    try conn.processPeerUniStream(2, enc);
+    try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+    try std.testing.expectEqual(@as(u8, 0x1d), conn.close_payload[0]);
+    try std.testing.expectEqual(@as(u8, 0x42), conn.close_payload[1]);
+    try std.testing.expectEqual(@as(u8, 0x01), conn.close_payload[2]);
+}
+
+test "zero capacity QPACK rejects invalid decoder acknowledgments" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+    conn.state = .established;
+    const dec = try Stream.init(a, 2);
+    try conn.streams.put(a, 2, dec);
+    try dec.ingestRxDataAtOffset(0, &.{ 3, 0x80 }, false);
+    try conn.processPeerUniStream(2, dec);
+    try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+    try std.testing.expectEqual(@as(u8, 0x42), conn.close_payload[1]);
+    try std.testing.expectEqual(@as(u8, 0x02), conn.close_payload[2]);
+}
+
+test "zero capacity QPACK rejects inserts and decoder increments" {
+    const a = std.testing.allocator;
+    for ([_][3]u8{ .{ 2, 0x80, 0x01 }, .{ 2, 0x40, 0x01 }, .{ 2, 0x00, 0x01 }, .{ 3, 0x01, 0x02 }, .{ 3, 0x00, 0x02 } }) |case| {
+        var provider = cp.DefaultCryptoProvider.init(a);
+        const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+        defer conn.deinit();
+        conn.state = .established;
+        const stream = try Stream.init(a, 2);
+        try conn.streams.put(a, 2, stream);
+        try stream.ingestRxDataAtOffset(0, case[0..2], false);
+        try conn.processPeerUniStream(2, stream);
+        try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+        try std.testing.expectEqual(case[2], conn.close_payload[2]);
+    }
 }

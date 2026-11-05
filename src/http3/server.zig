@@ -129,8 +129,7 @@ pub const StreamType = struct {
 pub const SettingId = struct {
     pub const QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
     /// RFC 9204 §4.2.2：对端可接收的压缩字段块上限
-    pub const MAX_FIELD_SECTION_SIZE: u64 = 0x05;
-    pub const MAX_HEADER_LIST_SIZE: u64 = 0x06;
+    pub const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
     pub const QPACK_BLOCKED_STREAMS: u64 = 0x07;
 };
 
@@ -525,8 +524,8 @@ pub fn decodeSettingsFrame(
 
 /// 对端 HTTP/3 控制流 SETTINGS 的已解析视图（RFC 9114 §7.2.4.1 + RFC 9204 §4.2.2）。
 pub const PeerSettings = struct {
-    /// 对端可接收的压缩字段块上限；未宣告时取 RFC 9204 §4.2.2 默认值 2^16-1。
-    max_field_section_size: u64 = 65535,
+    /// 对端可接收的字段节大小上限；未宣告时没有协议限制。
+    max_field_section_size: u64 = std.math.maxInt(u64),
     max_header_list_size: u64 = SETTINGS_MAX_HEADER_LIST_SIZE,
     /// 对端自身愿意维护的动态表容量；本端解码走静态表，故只记录不据此发指令。
     qpack_max_table_capacity: u64 = 0,
@@ -537,7 +536,6 @@ pub const PeerSettings = struct {
     pub fn apply(self: *PeerSettings, s: Setting) void {
         switch (s.id) {
             SettingId.MAX_FIELD_SECTION_SIZE => self.max_field_section_size = s.value,
-            SettingId.MAX_HEADER_LIST_SIZE => self.max_header_list_size = s.value,
             SettingId.QPACK_MAX_TABLE_CAPACITY => self.qpack_max_table_capacity = s.value,
             SettingId.QPACK_BLOCKED_STREAMS => self.qpack_blocked_streams = s.value,
             // RFC 9114 §7.2.4.2：未知设置标识符必须忽略
@@ -572,6 +570,9 @@ pub const ControlParseResult = enum {
     incomplete,
     /// 帧序列非法（非控制流类型 / HEADERS 出现在控制流 / 设置编码残缺）
     malformed,
+    missing_settings,
+    settings_error,
+    excessive_load,
 };
 
 /// 增量解析对端控制流（uni stream type 0x00）字节流并抽取 SETTINGS。
@@ -581,7 +582,7 @@ pub fn parsePeerControlStream(data: []const u8, settings: *PeerSettings) Control
     if (settings.parsed) return .parsed;
     if (data.len == 0) return .incomplete;
 
-    const ty_res = decodeVarInt(data) catch return .malformed;
+    const ty_res = decodeVarInt(data) catch return .incomplete;
     if (ty_res.val != StreamType.CONTROL) return .malformed;
 
     var pos: usize = ty_res.len;
@@ -591,23 +592,32 @@ pub fn parsePeerControlStream(data: []const u8, settings: *PeerSettings) Control
             else => return .malformed,
         };
         pos += fr.read_len;
-        if (fr.frame_type != FrameType.SETTINGS) {
-            // HEADERS/DATA 出现在控制流上属于协议违例（RFC 9114 §7.2.4.1）
-            if (fr.frame_type == FrameType.HEADERS or fr.frame_type == FrameType.DATA) return .malformed;
-            continue;
-        }
+        if (fr.frame_type != FrameType.SETTINGS) return .missing_settings;
 
+        // Validate the entire payload before publishing any peer settings.
+        var candidate = settings.*;
         var off: usize = 0;
+        var identifiers: [256]u64 = undefined;
+        var count: usize = 0;
         while (off < fr.payload.len) {
-            // 帧负载已完整（decodeFrame 只在整帧到齐时返回），故其中 varint 残缺
-            // 属于对端编码畸形，不能当成"还没收到"而无限等待。
+            if (count == identifiers.len) return .excessive_load;
             const id_res = decodeVarInt(fr.payload[off..]) catch return .malformed;
             const after_id = off + id_res.len;
             if (after_id >= fr.payload.len) return .malformed;
             const val_res = decodeVarInt(fr.payload[after_id..]) catch return .malformed;
-            settings.apply(.{ .id = id_res.val, .value = val_res.val });
+            // Reserved HTTP/2 settings are forbidden; every identifier must be unique,
+            // including unknown extensions.
+            if (id_res.val >= 0x02 and id_res.val <= 0x05) return .settings_error;
+            identifiers[count] = id_res.val;
+            count += 1;
+            candidate.apply(.{ .id = id_res.val, .value = val_res.val });
             off = after_id + val_res.len;
         }
+        std.mem.sort(u64, identifiers[0..count], {}, std.sort.asc(u64));
+        for (identifiers[@min(count, 1)..count], 1..) |id, i| {
+            if (id == identifiers[i - 1]) return .settings_error;
+        }
+        settings.* = candidate;
         settings.parsed = true;
         return .parsed;
     }
@@ -641,7 +651,7 @@ pub fn encodeControlStreamInitWithDyn(
 
     // 2. 写入 SETTINGS 帧
     const default_settings = [_]Setting{
-        .{ .id = SettingId.MAX_HEADER_LIST_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE },
+        .{ .id = SettingId.MAX_FIELD_SECTION_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE },
         .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = qpack_max_table_capacity },
         .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = qpack_blocked_streams },
     };
@@ -729,6 +739,8 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
     var has_method = false;
     var has_path = false;
     var has_scheme = false;
+    var has_authority = false;
+    var regular_header_seen = false;
 
     // 请求体：单帧保持零拷贝（指向流重组缓冲），多帧才落到一块拼接缓冲
     var body_first: []const u8 = &.{};
@@ -737,7 +749,10 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
     defer if (body_acc) |*acc| acc.deinit(allocator);
 
     while (offset < data.len) {
-        const frame = try decodeFrame(data[offset..]);
+        const frame = decodeFrame(data[offset..]) catch |err| switch (err) {
+            error.UnexpectedEof => return error.IncompleteFrame,
+            else => return err,
+        };
         offset += frame.read_len;
 
         switch (frame.frame_type) {
@@ -747,33 +762,56 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                 if (total_header_size > SETTINGS_MAX_HEADER_LIST_SIZE) return error.HeaderListTooLarge;
 
                 const dst = if (headers_seen) &req.trailers else &req.headers;
-                try qpack.decodeHeaders(frame.payload, dst, &req.allocated_strings, allocator);
+                qpack.decodeHeaders(frame.payload, dst, &req.allocated_strings, allocator) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.QpackDecompressionFailed,
+                };
                 if (dst.items.len > MAX_HEADER_COUNT) return error.TooManyHeaders;
 
                 if (headers_seen) {
                     trailers_seen = true; // trailers 不含伪头部，不再扫描
                 } else {
                     for (req.headers.items) |h| {
+                        if (h.name.len == 0) return error.InvalidMessage;
+                        for (h.name) |ch| if (ch >= 'A' and ch <= 'Z') { return error.InvalidMessage; };
+                        const pseudo = h.name[0] == ':';
+                        if (pseudo and regular_header_seen) return error.InvalidMessage;
+                        if (!pseudo) regular_header_seen = true;
+                        if (pseudo and !std.mem.eql(u8, h.name, ":method") and !std.mem.eql(u8, h.name, ":scheme") and
+                            !std.mem.eql(u8, h.name, ":path") and !std.mem.eql(u8, h.name, ":authority") and
+                            !std.mem.eql(u8, h.name, ":protocol")) return error.InvalidMessage;
+                        for (h.value) |ch| if (ch == 0 or ch == '\r' or ch == '\n') { return error.InvalidMessage; };
+                        if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "proxy-connection") or
+                            std.mem.eql(u8, h.name, "keep-alive") or std.mem.eql(u8, h.name, "transfer-encoding") or
+                            std.mem.eql(u8, h.name, "upgrade")) return error.InvalidMessage;
+                        if (std.mem.eql(u8, h.name, "te") and !std.ascii.eqlIgnoreCase(h.value, "trailers")) return error.InvalidMessage;
                         if (std.mem.eql(u8, h.name, ":method")) {
+                            if (has_method) return error.InvalidMessage;
                             req.method = h.value;
                             has_method = true;
                         }
                         if (std.mem.eql(u8, h.name, ":path")) {
+                            if (has_path) return error.InvalidMessage;
                             req.path = h.value;
                             has_path = true;
                         }
                         if (std.mem.eql(u8, h.name, ":scheme")) {
+                            if (has_scheme) return error.InvalidMessage;
                             req.scheme = h.value;
                             has_scheme = true;
                         }
-                        if (std.mem.eql(u8, h.name, ":authority")) req.authority = h.value;
+                        if (std.mem.eql(u8, h.name, ":authority")) {
+                            if (has_authority) return error.InvalidMessage;
+                            has_authority = true;
+                            req.authority = h.value;
+                        }
                     }
                     headers_seen = true;
                 }
             },
             FrameType.DATA => {
                 // HEADERS 之前出现 DATA 属于违例
-                if (!headers_seen) return error.BodyBeforeHeaders;
+                if (!headers_seen or trailers_seen) return error.BodyBeforeHeaders;
                 if (frame.payload.len == 0) continue;
                 // 请求体显式上限：跨帧累计在此收口（单帧不可能独自越界 ——
                 // decodeFrame 的 MAX_FRAME_PAYLOAD 与本上限等值，越界先到不了这里）
@@ -823,8 +861,12 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
             if (!std.mem.eql(u8, h.name, "content-length")) continue;
             const declared = std.fmt.parseInt(u64, h.value, 10) catch return error.InvalidContentLength;
             if (declared != req.body.len) return error.ContentLengthMismatch;
-            break;
         }
+    }
+
+    for (req.trailers.items) |h| {
+        if (h.name.len == 0 or h.name[0] == ':') return error.InvalidMessage;
+        for (h.name) |ch| if (ch >= 'A' and ch <= 'Z') { return error.InvalidMessage; };
     }
 
     return req;
@@ -966,6 +1008,41 @@ test "parseRequest 请求体超过显式上限立即判畸形" {
     try std.testing.expectEqual(MAX_REQUEST_BODY, req.body.len);
 }
 
+test "request rejects malformed field sections and conflicting lengths" {
+    const a = std.testing.allocator;
+    const common = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+    };
+    const bad = [_]Header{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = "X-Upper", .value = "x" },
+        .{ .name = "connection", .value = "close" },
+        .{ .name = "te", .value = "gzip" },
+        .{ .name = "x-test", .value = "a\r\nb" },
+        .{ .name = ":unknown", .value = "x" },
+    };
+    for (bad) |field| {
+        var headers = common ++ [_]Header{field};
+        var block = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+        defer block.deinit(a);
+        try qpack.encodeHeaders(&headers, &block, a);
+        var request = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+        defer request.deinit(a);
+        try encodeFrame(FrameType.HEADERS, block.items, &request, a);
+        try std.testing.expectError(error.InvalidMessage, parseRequest(request.items, a));
+    }
+    var headers = common ++ [_]Header{ .{ .name = "content-length", .value = "0" }, .{ .name = "content-length", .value = "1" } };
+    var block = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+    defer block.deinit(a);
+    try qpack.encodeHeaders(&headers, &block, a);
+    var request = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+    defer request.deinit(a);
+    try encodeFrame(FrameType.HEADERS, block.items, &request, a);
+    try std.testing.expectError(error.ContentLengthMismatch, parseRequest(request.items, a));
+}
+
 test "parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
     const allocator = std.testing.allocator;
 
@@ -978,6 +1055,7 @@ test "parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
     try std.testing.expect(ps.parsed);
     try std.testing.expectEqual(SETTINGS_QPACK_MAX_TABLE_CAPACITY, ps.qpack_max_table_capacity);
     try std.testing.expectEqual(SETTINGS_MAX_HEADER_LIST_SIZE, ps.max_header_list_size);
+    try std.testing.expectEqual(@as(u64, SETTINGS_MAX_HEADER_LIST_SIZE), ps.max_field_section_size);
 
     // 2. 截断：只给类型字节 → incomplete（不得误判为已解析）
     var ps2 = PeerSettings{};
@@ -994,7 +1072,7 @@ test "parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
     try encodeVarInt(StreamType.CONTROL, &bad, allocator);
     try encodeFrame(FrameType.HEADERS, &[_]u8{0x01}, &bad, allocator);
     var ps4 = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.malformed, parsePeerControlStream(bad.items, &ps4));
+    try std.testing.expectEqual(ControlParseResult.missing_settings, parsePeerControlStream(bad.items, &ps4));
 
     // 5. 未知设置标识符被忽略而非报错（RFC 9114 §7.2.4.2）
     var unk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
@@ -1007,7 +1085,7 @@ test "parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
     try encodeFrame(FrameType.SETTINGS, payload.items, &unk, allocator);
     var ps5 = PeerSettings{};
     try std.testing.expectEqual(ControlParseResult.parsed, parsePeerControlStream(unk.items, &ps5));
-    try std.testing.expectEqual(@as(u64, 65535), ps5.max_field_section_size);
+    try std.testing.expectEqual(std.math.maxInt(u64), ps5.max_field_section_size);
 }
 
 test "HTTP/3 VarInt roundtrip" {
@@ -1092,7 +1170,7 @@ test "HTTP/3 Control Stream and Settings Frame encode/decode" {
     defer settings.deinit(allocator);
     try decodeSettingsFrame(frame.payload, &settings, allocator);
     try std.testing.expectEqual(@as(usize, 3), settings.items.len);
-    try std.testing.expectEqual(SettingId.MAX_HEADER_LIST_SIZE, settings.items[0].id);
+    try std.testing.expectEqual(SettingId.MAX_FIELD_SECTION_SIZE, settings.items[0].id);
     try std.testing.expectEqual(@as(u64, 65536), settings.items[0].value);
     try std.testing.expectEqual(SettingId.QPACK_MAX_TABLE_CAPACITY, settings.items[1].id);
     try std.testing.expectEqual(SETTINGS_QPACK_MAX_TABLE_CAPACITY, settings.items[1].value);
@@ -1365,4 +1443,57 @@ test "恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界、泄�
             };
         }
     }
+}
+
+test "peer settings reject duplicates and reserved identifiers atomically" {
+    const invalid = [_][]const u8{
+        &.{ 0x00, 0x04, 0x04, 0x01, 0x01, 0x01, 0x02 },
+        &.{ 0x00, 0x04, 0x02, 0x02, 0x00 },
+        &.{ 0x00, 0x04, 0x02, 0x05, 0x00 },
+        &.{ 0x00, 0x21, 0x00 },
+        &.{ 0x00, 0x04, 0x01, 0x01 },
+    };
+    for (invalid) |bytes| {
+        var settings = PeerSettings{};
+        const expected: ControlParseResult = if (bytes[1] == 0x21) .missing_settings else if (bytes.len == 4) .malformed else .settings_error;
+        try std.testing.expectEqual(expected, parsePeerControlStream(bytes, &settings));
+        try std.testing.expect(!settings.parsed);
+        try std.testing.expectEqual(@as(u64, 0), settings.qpack_max_table_capacity);
+    }
+}
+
+test "peer settings bound unique identifiers and detect duplicate unknown identifiers" {
+    const a = std.testing.allocator;
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(a);
+    var wire: std.ArrayListUnmanaged(u8) = .empty;
+    defer wire.deinit(a);
+    for (0..256) |i| {
+        try encodeVarInt(0x100 + i, &payload, a);
+        try encodeVarInt(0, &payload, a);
+    }
+    try encodeVarInt(StreamType.CONTROL, &wire, a);
+    try encodeFrame(FrameType.SETTINGS, payload.items, &wire, a);
+    var ok = PeerSettings{};
+    try std.testing.expectEqual(ControlParseResult.parsed, parsePeerControlStream(wire.items, &ok));
+
+    try encodeVarInt(0x100, &payload, a);
+    try encodeVarInt(0, &payload, a);
+    wire.clearRetainingCapacity();
+    try encodeVarInt(StreamType.CONTROL, &wire, a);
+    try encodeFrame(FrameType.SETTINGS, payload.items, &wire, a);
+    var excessive = PeerSettings{};
+    try std.testing.expectEqual(ControlParseResult.excessive_load, parsePeerControlStream(wire.items, &excessive));
+    try std.testing.expect(!excessive.parsed);
+
+    payload.clearRetainingCapacity();
+    try encodeVarInt(0x100, &payload, a);
+    try encodeVarInt(0, &payload, a);
+    try encodeVarInt(0x100, &payload, a);
+    try encodeVarInt(1, &payload, a);
+    wire.clearRetainingCapacity();
+    try encodeVarInt(StreamType.CONTROL, &wire, a);
+    try encodeFrame(FrameType.SETTINGS, payload.items, &wire, a);
+    var duplicate = PeerSettings{};
+    try std.testing.expectEqual(ControlParseResult.settings_error, parsePeerControlStream(wire.items, &duplicate));
 }

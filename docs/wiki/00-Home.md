@@ -28,10 +28,10 @@
 # 1. 安装 ngtcp2 1.25.0（CI 与本地统一入口）
 ./scripts/install_ngtcp2.sh
 
-# 2. 构建（默认 hybrid 模式，链接 ngtcp2）
+# 2. 构建（默认 native 自研引擎，零 C 依赖；回退 ngtcp2 用 -Dengine=hybrid）
 zig build
 
-# 3. 运行全量测试（100 个 test，99 具名）
+# 3. 运行全量测试（native 默认 191 个；hybrid/both 为 201 个）
 zig build test
 
 # 4. 本地 CI 门禁（9 阶段全量验证）

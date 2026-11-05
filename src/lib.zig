@@ -10,6 +10,10 @@ pub const transport_provider = @import("transport_provider.zig");
 // TLS 握手提供者接口（由 zlcore 实现，注入到 zlquic）
 pub const tls_provider = @import("tls_provider.zig");
 
+// 引擎能力标志（与 lib_native.zig 对称）：hybrid/both 模式导出并链接 ngtcp2。
+pub const has_native_engine = true;
+pub const has_ngtcp2_engine = true;
+
 pub const engine = struct {
     pub const trait = @import("engine/trait.zig");
     pub const native = @import("engine/native/engine.zig");

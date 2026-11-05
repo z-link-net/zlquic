@@ -7,6 +7,12 @@ const QuicConfig = @import("../../config.zig").QuicConfig;
 const VarInt = packet.VarInt;
 
 /// The native receive path enforces these fixed initial flow-control windows.
+pub const native_max_retained_streams: u64 = 65536;
+pub fn nativeStreamLimits(cfg: QuicConfig) struct { bidi: u64, uni: u64 } {
+    const uni = @min(cfg.max_streams_uni, 64);
+    return .{ .bidi = @min(cfg.max_streams_bidi, native_max_retained_streams - uni), .uni = uni };
+}
+
 pub const native_initial_max_data: u64 = 16 * 1024 * 1024;
 pub const native_initial_max_stream_data: u64 = 16 * 1024 * 1024;
 
@@ -80,8 +86,9 @@ pub fn encodeServer(out: []u8, cfg: QuicConfig, original_dcid: ConnectionId, ini
     try appendInt(out, &pos, .initial_max_stream_data_bidi_local, native_initial_max_stream_data);
     try appendInt(out, &pos, .initial_max_stream_data_bidi_remote, native_initial_max_stream_data);
     try appendInt(out, &pos, .initial_max_stream_data_uni, native_initial_max_stream_data);
-    try appendInt(out, &pos, .initial_max_streams_bidi, cfg.max_streams_bidi);
-    try appendInt(out, &pos, .initial_max_streams_uni, cfg.max_streams_uni);
+    const stream_limits = nativeStreamLimits(cfg);
+    try appendInt(out, &pos, .initial_max_streams_bidi, stream_limits.bidi);
+    try appendInt(out, &pos, .initial_max_streams_uni, stream_limits.uni);
     try appendInt(out, &pos, .ack_delay_exponent, cfg.ack_delay_exponent);
     try appendInt(out, &pos, .max_ack_delay, cfg.max_ack_delay_ms);
     // Native currently has no path validation / migration handling. Advertise
@@ -152,6 +159,34 @@ pub fn decodeClient(allocator: std.mem.Allocator, bytes: []const u8, expected_in
     if (!have_scid or !result.initial_source_connection_id.eql(expected_initial_scid)) return error.InvalidInitialSourceConnectionId;
     if (result.max_udp_payload_size < 1200 or result.ack_delay_exponent > 20 or result.max_ack_delay > 16383 or result.active_connection_id_limit < 2 or result.initial_max_streams_bidi > (1 << 60) or result.initial_max_streams_uni > (1 << 60)) return error.InvalidTransportParameter;
     return result;
+}
+
+test "advertised stream limits fit retained stream capacity" {
+    var buf: [256]u8 = undefined;
+    const scid = ConnectionId.init("server");
+    const encoded = try encodeServer(&buf, .{}, ConnectionId.init("original"), scid, null);
+    const limits = nativeStreamLimits(.{});
+    var pos: usize = 0;
+    var found_bidi = false;
+    var found_uni = false;
+    while (pos < encoded.len) {
+        const id = try VarInt.decode(encoded[pos..]);
+        pos += id.len;
+        const len = try VarInt.decode(encoded[pos..]);
+        pos += len.len;
+        const end = pos + @as(usize, @intCast(len.val));
+        if (id.val == @intFromEnum(Id.initial_max_streams_bidi)) {
+            try std.testing.expectEqual(limits.bidi, (try VarInt.decode(encoded[pos..end])).val);
+            found_bidi = true;
+        }
+        if (id.val == @intFromEnum(Id.initial_max_streams_uni)) {
+            try std.testing.expectEqual(limits.uni, (try VarInt.decode(encoded[pos..end])).val);
+            found_uni = true;
+        }
+        pos = end;
+    }
+    try std.testing.expect(found_bidi and found_uni);
+    try std.testing.expect(limits.bidi + limits.uni <= native_max_retained_streams);
 }
 
 test "server parameters include mandatory CIDs and Retry only when used" {

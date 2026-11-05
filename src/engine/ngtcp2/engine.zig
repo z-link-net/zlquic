@@ -253,12 +253,14 @@ fn flushTxPackets(sender: anytype, dst: trait.RemoteAddr, bufs: []const []const 
     return sent;
 }
 
+/// V2 onTimeout schedule-mode sentinel: 作为 `sender` 传入 checkAndHandleAllExpiries，
+/// 令其只处理超时/keepalive 并把需重传/PTO/PING 的连接经 markTxBusy 排入 TX 队列，
+/// 交由 worker 的 pollTransmit 产出报文——而非像便利路径那样用 transport 即时发送。
+const ScheduleTx = enum { schedule };
+
 pub const Ngtcp2Engine = struct {
-    /// HTTP/3 应用层请求调度器函数类型
-    pub const Http3Dispatcher = struct {
-        ctx: ?*anyopaque = null,
-        dispatch_fn: *const fn (ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, allocator: std.mem.Allocator) anyerror!void,
-    };
+    /// HTTP/3 应用层请求调度器函数类型（统一定义在 trait.zig，两引擎共用）
+    pub const Http3Dispatcher = trait.Http3Dispatcher;
     pub const ConnectionMap = std.HashMap(trait.ConnectionId, *ConnectionContext, trait.ConnectionIdContext, std.hash_map.default_max_load_percentage);
 
     /// Stateless Reset 登记表键：RemoteAddr 含枚举/数组与潜在填充字节，
@@ -371,6 +373,13 @@ pub const Ngtcp2Engine = struct {
 
     // 活跃 TX 连接队列：仅包含有待发送数据的连接，避免全量扫描
     tx_pending_conns: std.ArrayListUnmanaged(*ConnectionContext) = .{ .items = &.{}, .capacity = 0 },
+
+    // V2 offer-then-consume 契约：pollTransmit 已派发但 worker 尚未 onTxCommitted 的
+    // 报文数。>0 时禁止再次 poll，且 ingestBatch 返回 PendingTransmitCommit——与 native
+    // 引擎对称，强制 worker "先提交再入站" 的循环时序不变式。注意 ngtcp2 的 write_pkt
+    // 在产包时即入 sent-list，无法像 native 那样把消费延迟到 commit；未发出的尾包由
+    // PTO 重传兜底（见阶段二计划风险段）。
+    tx_offered_count: usize = 0,
 
     // 待超时检查连接队列：仅包含需要 checkAndHandleAllExpiries 处理的连接
     // 由 ingestPacket 在报文处理后将连接入队，避免全量遍历 connections HashMap
@@ -543,11 +552,20 @@ pub const Ngtcp2Engine = struct {
 
     fn v2IngestBatch(ptr: *anyopaque, dgrams: []const trans_p.UdpDatagram, now_ts: u64) anyerror!u32 {
         const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        // 上一批 poll 派发尚未 commit 前禁止再入站：避免 RX 回调 close/drain 掉正被
+        // 借用的在途报文所属连接。与 native v2IngestBatch 对称。
+        if (self.tx_offered_count != 0) return error.PendingTransmitCommit;
         self.cached_ts = @intCast(now_ts);
         var count: u32 = 0;
         for (dgrams) |dgram| {
             if (dgram.data.len == 0) continue;
-            _ = self.ingestPacket(dgram.data, dgram.toRemoteAddr()) catch continue;
+            const ctx = self.ingestPacket(dgram.data, dgram.toRemoteAddr()) catch continue;
+            const cctx = ctx orelse continue;
+            // 与便利入口 ingestPacketAndScheduleTx 等价的 V2 处理：驱动 H3 请求→响应，
+            // 再把连接排入 TX/expiry 队列，交给随后的 pollTransmit 产出出站报文。
+            _ = self.processConnectionHttp3Streams(cctx) catch continue;
+            self.markTxBusy(cctx);
+            self.markExpiryPending(cctx);
             count += 1;
         }
         return count;
@@ -557,6 +575,8 @@ pub const Ngtcp2Engine = struct {
         const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
         self.cached_ts = @intCast(now_ts);
         if (out_dgrams.len == 0) return 0;
+        // offer-then-consume：本批尚未被 worker commit 前不得重复派发。
+        if (self.tx_offered_count != 0) return 0;
         var produced: u32 = 0;
         var i: usize = 0;
         while (i < self.tx_pending_conns.items.len and produced < out_dgrams.len) {
@@ -567,17 +587,25 @@ pub const Ngtcp2Engine = struct {
                 target_slot.dst_addr = ctx.remote_addr;
                 produced += 1;
             } else {
+                // 该连接本轮无可写报文：摘出 TX 队列并复位标志，否则 markTxBusy 的
+                // is_tx_pending 去重会把它永久挡在队列外（静默停滞）。
                 _ = self.tx_pending_conns.swapRemove(i);
+                ctx.is_tx_pending = false;
                 continue;
             }
             i += 1;
         }
+        self.tx_offered_count = produced;
         return produced;
     }
 
     fn v2OnTxCommitted(ptr: *anyopaque, committed_count: u32) void {
-        _ = ptr;
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        // ngtcp2 的 write_pkt 在 poll 产包时即把报文记入 sent-list，无法像 native 那样
+        // 把逐包消费延迟到此处；因此这里只解析 offer 状态、恢复 poll/ingest 循环。
+        // committed_count < produced 的短提交尾包已由 C 侧记账，靠 PTO 重传兜底。
         _ = committed_count;
+        self.tx_offered_count = 0;
     }
 
     fn v2NextDeadline(ptr: *anyopaque) ?u64 {
@@ -587,13 +615,12 @@ pub const Ngtcp2Engine = struct {
 
     fn v2OnTimeout(ptr: *anyopaque, now_ts: u64) void {
         const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
-        self.cached_ts = @intCast(now_ts);
-        var i: usize = 0;
-        while (i < self.expiry_pending_conns.items.len) {
-            const ctx = self.expiry_pending_conns.items[i];
-            _ = self.handleExpiry(ctx, self.cached_ts) catch false;
-            i += 1;
-        }
+        const ts: c.ngtcp2_tstamp = @intCast(now_ts);
+        self.cached_ts = ts;
+        // schedule 模式：处理超时/keepalive、关闭到期连接，并把有重传/PTO/PING 待发
+        // 的连接经 markTxBusy 排入 TX 队列——报文由 worker 随后的 pollTransmit 产出
+        // （与 native v2OnTimeout "只入队不即发" 语义一致）。
+        _ = self.checkAndHandleAllExpiries(ts, ScheduleTx.schedule);
     }
 
     fn v2StreamWrite(ptr: *anyopaque, conn_id: trait.ConnectionId, stream_id: i64, data: []const u8, fin: bool) anyerror!usize {
@@ -601,7 +628,10 @@ pub const Ngtcp2Engine = struct {
         const ctx = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
         if (ctx.quic_conn) |qc| {
             if (qc.getStream(stream_id)) |stream| {
-                const written = try stream.write(data, fin);
+                // Stream.write 只暂存数据；FIN 由 close() 置 fin_sent，随后 writePacket
+                // 据 need_fin 提交（与便利入口 sendStreamData(...,fin) 语义等价）。
+                const written = try stream.write(data);
+                if (fin) stream.close();
                 self.markTxBusy(ctx);
                 return written;
             }
@@ -1240,6 +1270,11 @@ pub const Ngtcp2Engine = struct {
     /// 仅扫描 expiry_pending_conns 活跃队列，避免全量遍历 connections HashMap
     pub fn checkAndHandleAllExpiries(self: *Ngtcp2Engine, now_ts: ?c.ngtcp2_tstamp, sender: anytype) usize {
         const ts = now_ts orelse self.getTimestamp();
+        // sender 三态：真实 transport（即时发送）/ ScheduleTx（V2：只排 TX 队列，交 poll）/
+        // null（纯定时器维护：不发不排）。用 comptime 常量分流，避免把 ScheduleTx 误当 sender。
+        const SenderT = @TypeOf(sender);
+        const is_sender = SenderT != @TypeOf(null) and SenderT != ScheduleTx;
+        const is_schedule = SenderT == ScheduleTx;
         var expired_count: usize = 0;
         if (self.expiry_pending_conns.items.len == 0) {
             self.earliest_expiry = std.math.maxInt(u64);
@@ -1304,8 +1339,10 @@ pub const Ngtcp2Engine = struct {
             };
 
             if (had_expiry) {
-                if (@TypeOf(sender) != @TypeOf(null)) {
+                if (is_sender) {
                     _ = self.driveConnectionTx(ctx, sender) catch {};
+                } else if (is_schedule) {
+                    self.markTxBusy(ctx);
                 }
             }
 
@@ -1320,8 +1357,11 @@ pub const Ngtcp2Engine = struct {
                             // 设置 keep-alive 超时，ngtcp2 下次 driveConnectionTx 时自动发 PING
                             c.ngtcp2_conn_set_keep_alive_timeout(ctx.conn, @intCast(ka_ms * std.time.ns_per_ms));
                             ctx.last_keepalive_ts = @intCast(ts);
-                            if (@TypeOf(sender) != @TypeOf(null)) {
+                            if (is_sender) {
                                 _ = self.driveConnectionTx(ctx, sender) catch {};
+                            } else if (is_schedule) {
+                                // keepalive PING 由 ngtcp2 下次 write_pkt 生成，排入 TX 队列交 poll
+                                self.markTxBusy(ctx);
                             }
                         }
                     }
@@ -1347,8 +1387,10 @@ pub const Ngtcp2Engine = struct {
         // 关闭动作统一放在压缩之后：closeConnection 会对 expiry_pending_conns 做
         // swapRemove，边压缩边关会打乱游标并漏掉后面的连接。
         for (close_batch[0..batch_len]) |cid| {
-            // RFC 9000 §10.2：有发送能力时先补一个 CONNECTION_CLOSE，再销毁连接
-            if (@TypeOf(sender) != @TypeOf(null)) {
+            // RFC 9000 §10.2：有发送能力时先补一个 CONNECTION_CLOSE，再销毁连接。
+            // schedule 模式无 transport：直接本地销毁（到期连接对端已失联，无需补发），
+            // 与旧的 null 分支等价。
+            if (is_sender) {
                 self.closeConnectionWithSender(cid, sender);
             } else {
                 self.closeConnection(cid);
@@ -2253,7 +2295,7 @@ fn recvStreamDataCallback(
                         });
                     },
                     .incomplete => {},
-                    .malformed => {
+                    .malformed, .missing_settings, .settings_error, .excessive_load => {
                         // 对端控制流违例。本端响应路径不依赖对端 SETTINGS，故降级为
                         // 丢弃 + 记日志，而不是断链（避免畸形帧成为远程 DoS 触发点）。
                         ctx.engine.peer_log.h3_peer_ctrl_malformed.log(.warn, "[H3_PEER_CTRL_MALFORMED] stream_id={} rx_len={}", .{ stream_id, stream.getRxData().len });
@@ -2863,6 +2905,33 @@ test "路由决策：无 dispatcher 一律 501 并计数，业务方结果原样
     try std.testing.expectEqual(@as(u16, 500), d2.status);
     try std.testing.expectEqualStrings("Internal Server Error", d2.body);
     try std.testing.expectEqual(@as(?anyerror, error.InternalError), d2.dispatch_err);
+}
+
+test "V2 offer-then-consume：未 commit 前禁止再入站，commit 后恢复（与 native 对称）" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const eng = try Ngtcp2Engine.init(arena.allocator(), Config{});
+    defer eng.deinit();
+    const v2 = eng.quicEngineV2();
+    const empty: []const trans_p.UdpDatagram = &.{};
+
+    // 无在途 offer：空批入站正常返回 0，不触发护栏。
+    try std.testing.expectEqual(@as(u32, 0), try v2.ingestBatch(empty, 1000));
+
+    // 模拟 pollTransmit 已派发但 worker 尚未 commit 的在途状态。
+    eng.tx_offered_count = 3;
+
+    // 护栏：offer 未解析前，ingestBatch 必须拒绝再入站，poll 必须拒绝重复派发——
+    // 这是 worker "先提交再入站" 循环时序不变式，与 native 引擎契约等价。
+    try std.testing.expectError(error.PendingTransmitCommit, v2.ingestBatch(empty, 1001));
+    var slot_buf: [1200]u8 = undefined;
+    var out = [_]trait.TransmitDatagram{.{ .data = &slot_buf, .dst_addr = .{} }};
+    try std.testing.expectEqual(@as(u32, 0), v2.pollTransmit(&out, 1001));
+
+    // commit（含 accepted<produced 的部分提交）清除 offer，下一轮恢复入站/派发。
+    v2.onTxCommitted(1);
+    try std.testing.expectEqual(@as(usize, 0), eng.tx_offered_count);
+    try std.testing.expectEqual(@as(u32, 0), try v2.ingestBatch(empty, 1002));
 }
 
 test "GOAWAY 宣告 ID：已受理最大流 ID + 4，一个都没受理则宣告 0" {

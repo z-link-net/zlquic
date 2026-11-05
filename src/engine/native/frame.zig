@@ -197,10 +197,26 @@ pub const FrameWriter = struct {
         return pos;
     }
 
+    pub fn writeRetireConnectionId(out: []u8, sequence: u64) !usize {
+        if (out.len == 0) return error.BufferTooShort;
+        out[0] = @intFromEnum(FrameType.retire_connection_id);
+        return 1 + try VarInt.encode(sequence, out[1..]);
+    }
+
     pub fn writeMaxData(out: []u8, limit: u64) !usize {
         if (out.len < 1) return error.BufferTooShort;
         out[0] = @intFromEnum(FrameType.max_data);
         return 1 + try VarInt.encode(limit, out[1..]);
+    }
+
+    pub fn writeResetStream(out: []u8, stream_id: u64, code: u64, final_size: u64) !usize {
+        if (out.len == 0) return error.BufferTooShort;
+        out[0] = @intFromEnum(FrameType.reset_stream);
+        var pos: usize = 1;
+        pos += try VarInt.encode(stream_id, out[pos..]);
+        pos += try VarInt.encode(code, out[pos..]);
+        pos += try VarInt.encode(final_size, out[pos..]);
+        return pos;
     }
 
     pub fn writeMaxStreamData(out: []u8, stream_id: i64, limit: u64) !usize {

@@ -312,6 +312,8 @@ pub fn decodeHeadersWithDyn(
     var offset: usize = 0;
     // 跳过 RIC（RFC 9204 §4.5.1: 8-bit prefix，全 1 即 0xFF 时续接 varint）
     const ric_b = data[0];
+    // With a zero-capacity dynamic table no insertion can be referenced.
+    if (dyn_table == null and ric_b != 0) return error.InvalidQpackInstruction;
     offset = 1;
     if (ric_b == 0xff) {
         const ric_extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
@@ -345,7 +347,7 @@ pub fn decodeHeadersWithDyn(
                 const extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
                 const extra_val: usize = extra.val;
                 offset += extra.len;
-                idx += extra_val;
+                idx = std.math.add(usize, idx, extra_val) catch return error.IntegerOverflow;
             }
             if (idx >= STATIC_TABLE.len) return error.InvalidStaticIndex;
             try out_headers.append(allocator, .{
@@ -362,7 +364,7 @@ pub fn decodeHeadersWithDyn(
                 const extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
                 const extra_val: usize = extra.val;
                 offset += extra.len;
-                dyn_idx += extra_val;
+                dyn_idx = std.math.add(usize, dyn_idx, extra_val) catch return error.IntegerOverflow;
             }
             const entry = dyn_table.?.lookup(dyn_idx) orelse return error.InvalidQpackIndex;
             try out_headers.append(allocator, .{
@@ -375,7 +377,7 @@ pub fn decodeHeadersWithDyn(
             var idx: usize = b & 0x0f;
             if (idx == 0x0f) {
                 const var_res = try decodeVarInt(data[offset..]);
-                idx += var_res.val;
+                idx = std.math.add(usize, idx, var_res.val) catch return error.IntegerOverflow;
                 offset += var_res.len;
             }
             if (idx >= STATIC_TABLE.len) return error.InvalidStaticIndex;
@@ -394,7 +396,7 @@ pub fn decodeHeadersWithDyn(
             var dyn_idx: usize = b & 0x0f;
             if (dyn_idx == 0x0f) {
                 const var_res = try decodeVarInt(data[offset..]);
-                dyn_idx += var_res.val;
+                dyn_idx = std.math.add(usize, dyn_idx, var_res.val) catch return error.IntegerOverflow;
                 offset += var_res.len;
             }
             const entry = dyn_table.?.lookup(dyn_idx) orelse return error.InvalidQpackIndex;
@@ -479,7 +481,7 @@ fn decodePrefixedString(
     var len: usize = b & max_len;
     if (len == max_len) {
         const var_res = try decodeVarInt(data[offset..]);
-        len += var_res.val;
+        len = std.math.add(usize, len, var_res.val) catch return error.IntegerOverflow;
         offset += var_res.len;
     }
     if (len > data.len - offset) return error.UnexpectedEof;
@@ -514,7 +516,9 @@ fn decodeVarInt(data: []const u8) !DecodeVarIntResult {
     var val: usize = 0;
     var shift: usize = 0;
     for (data, 0..) |b, i| {
-        val |= @as(usize, b & 0x7f) << @intCast(shift);
+        const part = @as(usize, b & 0x7f);
+        if (shift >= @bitSizeOf(usize) or part > (@as(usize, std.math.maxInt(usize)) >> @intCast(shift))) return error.IntegerOverflow;
+        val |= part << @intCast(shift);
         if ((b & 0x80) == 0) {
             return .{ .val = val, .len = i + 1 };
         }
@@ -883,10 +887,7 @@ test "QPACK decodeHeadersWithDyn RIC prefix: 127 vs 255" {
     var owned1: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
     defer freeOwnedStrings(allocator, &owned1);
 
-    try decodeHeadersWithDyn(&data_127, &decoded1, &owned1, allocator, null);
-    try std.testing.expectEqual(@as(usize, 1), decoded1.items.len);
-    try std.testing.expectEqualStrings(":path", decoded1.items[0].name);
-    try std.testing.expectEqualStrings("/", decoded1.items[0].value);
+    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&data_127, &decoded1, &owned1, allocator, null));
 
     // RIC=255 (0xFF) 是 8-bit 溢出标志，后接 varint 0 (0x00)；Delta Base=0 (0x00)；跟着 :path=/ (0xc1)
     const data_255 = [_]u8{ 0xff, 0x00, 0x00, 0xc1 };
@@ -895,10 +896,11 @@ test "QPACK decodeHeadersWithDyn RIC prefix: 127 vs 255" {
     var owned2: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
     defer freeOwnedStrings(allocator, &owned2);
 
-    try decodeHeadersWithDyn(&data_255, &decoded2, &owned2, allocator, null);
-    try std.testing.expectEqual(@as(usize, 1), decoded2.items.len);
-    try std.testing.expectEqualStrings(":path", decoded2.items[0].name);
-    try std.testing.expectEqualStrings("/", decoded2.items[0].value);
+    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&data_255, &decoded2, &owned2, allocator, null));
+}
+
+test "QPACK continuation integer overflow is rejected" {
+    try std.testing.expectError(error.IntegerOverflow, decodeVarInt(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f }));
 }
 
 test "QPACK literal name standard wire and following field" {

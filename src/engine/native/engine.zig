@@ -234,7 +234,11 @@ pub const NativeQuicEngine = struct {
             error.PeerConnectionIdLimit => conn.close(0x09, "connection ID limit"),
             error.InvalidPeerConnectionId, error.InvalidFrameForPacketType, error.AckOfUnsentPacket => conn.close(0x0a, "protocol violation"),
             error.InvalidAckRange => conn.close(0x07, "invalid ACK frame"),
-            error.ConnectionIdRetirementUnsupported => conn.close(0x01, "connection ID retirement unsupported"),
+            error.InvalidStreamState => conn.close(0x05, "invalid stream state"),
+            error.StreamLimitViolation => conn.close(0x04, "stream limit exceeded"),
+            error.ConnectionIdRetirementUnsupported => conn.close(0x01, "connection ID retirement unavailable"),
+            error.ConnectionIdRetirementPendingTx => conn.abortCidRetirement(),
+            error.RangeLimit, error.PayloadLimit, error.IdExhausted, error.OutOfMemory, error.StreamStateCapacity => conn.close(0x01, "connection resource exhausted"),
             else => {},
         }
     }
