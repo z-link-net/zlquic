@@ -21,6 +21,7 @@ pub const packet = @import("packet.zig");
 pub const frame = @import("frame.zig");
 pub const crypto = @import("crypto.zig");
 pub const connection = @import("connection.zig");
+const transport_params = @import("transport_params.zig");
 
 pub const NativeConnection = connection.NativeConnection;
 pub const ConnectionState = connection.ConnectionState;
@@ -166,6 +167,11 @@ pub const NativeQuicEngine = struct {
                         self.config.congestion_control,
                     );
                     new_conn.config = self.config;
+                    // Seed RFC 9000 §4.6 runtime stream credit from the advertised
+                    // transport params so completed streams can re-open the window.
+                    const h3_limits = transport_params.nativeStreamLimits(self.config);
+                    new_conn.max_streams_sent_bidi = h3_limits.bidi;
+                    new_conn.max_streams_sent_uni = h3_limits.uni;
 
                     // 注册路由表：按 Server SCID 与客户端指定 Initial DCID 双向索引
                     try self.connections.put(server_scid, new_conn);
