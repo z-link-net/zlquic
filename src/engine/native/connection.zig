@@ -189,6 +189,9 @@ pub const NativeConnection = struct {
     max_streams_sent_uni: u64 = 0,
     // Completed peer-initiated bidi streams; drives MAX_STREAMS re-advertising.
     peer_bidi_streams_closed: u64 = 0,
+    // RFC 9000 §4.5：流表回收后必须记住已消费的对端 bidi 流序号水位线，
+    // 防止 credit 滑窗再次放行同一个 stream id 造成新旧流状态混叠。
+    peer_next_bidi_index: u64 = 0,
     data_received: u64 = 0,
     data_consumed: u64 = 0,
     pending_stream_credit: std.AutoHashMapUnmanaged(i64, void) = .{},
@@ -199,6 +202,9 @@ pub const NativeConnection = struct {
     stream_tx_limits: std.AutoHashMapUnmanaged(i64, u64) = .{},
     pending_responses: std.AutoHashMapUnmanaged(i64, PendingResponse) = .{},
     pending_response_bytes: usize = 0,
+    // 响应发完但尚未安全释放的流标记集合；在 ingestDatagram 入口统一 sweep，
+    // 避免在 handleShortPacket 持有 st 指针途中释放造成 use-after-free。
+    pending_stream_reclaim: std.AutoHashMapUnmanaged(i64, void) = .{},
 
     // 流管理（集成已有的 StreamMap）
     streams: StreamMap = .{},
@@ -305,6 +311,7 @@ pub const NativeConnection = struct {
         self.stream_tx_limits.deinit(self.allocator);
         self.pending_stream_credit.deinit(self.allocator);
         self.pending_message_resets.deinit(self.allocator);
+        self.pending_stream_reclaim.deinit(self.allocator);
         var responses = self.pending_responses.valueIterator();
         while (responses.next()) |pending| self.allocator.free(pending.bytes);
         self.pending_responses.deinit(self.allocator);
@@ -677,6 +684,9 @@ pub const NativeConnection = struct {
         var stream = self.streams.get(reset.stream_id);
         if (stream == null) {
             if (self.streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+            // 水位线以下：该 bidi 流已回收（响应已发完），迟到的 RESET_STREAM 直接忽略。
+            // 不能报错：否则 ingest 层会因协议违规杀掉整条连接（慢网络重传场景下会级联失败）。
+            if ((reset.stream_id & 3) == 0 and @as(u64, @intCast(reset.stream_id)) / 4 < self.peer_next_bidi_index) return;
             const fresh = try Stream.init(self.allocator, reset.stream_id);
             errdefer fresh.deinit();
             try fresh.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
@@ -719,7 +729,8 @@ pub const NativeConnection = struct {
         errdefer self.allocator.free(owned);
         try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = owned });
         self.pending_response_bytes += owned.len;
-        self.flushResponses();
+        // 不在此处同步 flush：调用点（handleShortPacket 帧处理）仍持有 Stream 指针，
+        // 提前发完会标记回收并在包末 sweep 后造成悬挂引用；由 ingestDatagram 包末统一 flush。
     }
 
     fn flushResponses(self: *NativeConnection) void {
@@ -743,6 +754,15 @@ pub const NativeConnection = struct {
                 // A fully-sent response means the peer-initiated bidi request
                 // stream is finished; reclaim it into the MAX_STREAMS window.
                 if ((stream_id & 3) == 0) self.peer_bidi_streams_closed +|= 1;
+                // 回收已完成且对端已发 FIN 的流表项，防止长连接累计流数
+                // 触达 MAX_RETAINED_STREAMS 后新流创建被 StreamStateCapacity 卡死。
+                // 此处仅标记，真正的释放在 ingestDatagram 入口 sweep 点执行。
+                if (self.streams.get(stream_id)) |rs| {
+                    if (rs.fin_received) {
+                        if (!self.pending_stream_reclaim.contains(stream_id) and self.pending_stream_reclaim.count() >= MAX_RETAINED_STREAMS) return;
+                        self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch {};
+                    }
+                }
             }
         }
     }
@@ -797,11 +817,35 @@ pub const NativeConnection = struct {
         self.tryQueueClose();
     }
 
+    /// 统一释放已标记完成且对端已 FIN 的流表项（marks-then-sweep 的 sweep 点）。
+    /// 在未处理入站包帧时调用，此时不存在指向 Stream 的悬挂局部指针。
+    fn sweepReclaimableStreams(self: *NativeConnection) void {
+        if (self.pending_stream_reclaim.count() == 0) return;
+        var iter = self.pending_stream_reclaim.keyIterator();
+        while (iter.next()) |key_ptr| {
+            const stream_id = key_ptr.*;
+            const st = self.streams.get(stream_id) orelse {
+                _ = self.pending_stream_reclaim.remove(stream_id);
+                continue;
+            };
+            // 对端 FIN 晚于响应发完的流，留待后续 sweep 再检查。
+            if (!st.fin_received) continue;
+            _ = self.streams.fetchRemove(stream_id);
+            // Stream.deinit 内部已自行 allocator.destroy(self)，不可重复 destroy。
+            st.deinit();
+            _ = self.stream_tx_offsets.remove(stream_id);
+            _ = self.stream_tx_finished.remove(stream_id);
+            _ = self.stream_tx_limits.remove(stream_id);
+            _ = self.pending_stream_reclaim.remove(stream_id);
+        }
+    }
+
     /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包）
     pub fn ingestDatagram(self: *NativeConnection, raw_pkt: []u8, now_ts: u64) !void {
         self.last_activity_ts = now_ts;
         self.bytes_received += raw_pkt.len;
         if (raw_pkt.len == 0 or self.state == .closed or self.state == .draining) return;
+        self.sweepReclaimableStreams();
 
         var offset: usize = 0;
         while (offset < raw_pkt.len) {
@@ -1518,11 +1562,15 @@ pub const NativeConnection = struct {
                     try self.validatePeerSendStream(sf.stream_id);
                     var st = self.streams.get(sf.stream_id);
                     if (st == null) {
+                        // 水位线以下：该 bidi 流已回收完成，迟到的请求重传帧（因 ACK 丢包）静默丢弃。
+                        // 报 InvalidStreamState 会让 ingest 层杀掉整条连接，长压下造成级联失败。
+                        if ((sf.stream_id & 3) == 0 and @as(u64, @intCast(sf.stream_id)) / 4 < self.peer_next_bidi_index) continue;
                         if (self.streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
                         const new_stream = try Stream.init(self.allocator, sf.stream_id);
                         errdefer new_stream.deinit();
                         try new_stream.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
                         try self.streams.put(self.allocator, sf.stream_id, new_stream);
+                        if ((sf.stream_id & 3) == 0) self.peer_next_bidi_index = @max(self.peer_next_bidi_index, @as(u64, @intCast(sf.stream_id)) / 4 + 1);
                         st = new_stream;
                     }
                     const delta = try st.?.previewRxFlowControlDelta(sf.offset, sf.data.len, sf.fin);
@@ -2148,6 +2196,8 @@ test "HTTP3 response remains owned across queue refill" {
     defer testing.allocator.free(body);
     @memset(body, 'x');
     try conn.queueResponse(0, body);
+    // queueResponse 仅入队；出站由包末/引擎驱动的统一 flush 点执行（回收与帧处理指针隔离）。
+    conn.flushResponses();
     try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.tx_count);
     try testing.expectEqual(@as(usize, 1), conn.pending_responses.count());
     var sent: usize = 0;
