@@ -302,9 +302,15 @@ test "Long Header raw parse (Initial packet)" {
     raw_pkt[0] = 0xc0; // Long header + Initial (0x00) + Fixed bit (0x40)
     std.mem.writeInt(u32, raw_pkt[1..5], QUIC_VERSION_V1, .big);
     raw_pkt[5] = 4; // DCID len
-    raw_pkt[6] = 0x01; raw_pkt[7] = 0x02; raw_pkt[8] = 0x03; raw_pkt[9] = 0x04;
+    raw_pkt[6] = 0x01;
+    raw_pkt[7] = 0x02;
+    raw_pkt[8] = 0x03;
+    raw_pkt[9] = 0x04;
     raw_pkt[10] = 4; // SCID len
-    raw_pkt[11] = 0x05; raw_pkt[12] = 0x06; raw_pkt[13] = 0x07; raw_pkt[14] = 0x08;
+    raw_pkt[11] = 0x05;
+    raw_pkt[12] = 0x06;
+    raw_pkt[13] = 0x07;
+    raw_pkt[14] = 0x08;
     raw_pkt[15] = 0x00; // Token length = 0
     raw_pkt[16] = 0x20; // Payload length = 32
 
@@ -323,3 +329,91 @@ test "Long Header raw parse (Initial packet)" {
     }
 }
 
+// ===== T1b 跨仓 golden 向量（与 zlstack runtime/datapath/ingress_parser.zig 的 T1b 逐字节一致）=====
+// R-6：同一线格式的两份独立实现（zlquic parseRaw / zlstack extractQuicLongHeader）必须同向判定，
+// 任一侧改边界校验而另一侧不动 ⇒ “zlquic 能解、daemon 不能学”默默降级。本测锁定 zlquic 侧：
+//   long-parse：Initial/0-RTT/Handshake 的 (packet_type, dcid, scid) 与 zlstack 全等；
+//   exclude：Retry / VN 仍解析出 dcid/scid（zlstack 侧对这两型返回 null 不登记，属预期差异）；
+//   invalid：Fixed Bit=0 / dcid_len>20 / 截断 —— 两侧都拒绝（zlstack null / zlquic 报错）。
+const GOLD_DCID = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04 };
+const GOLD_SCID = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x05, 0x06, 0x07, 0x08 };
+
+fn goldenInitialLike(first: u8) [25]u8 {
+    var b = [_]u8{0} ** 25;
+    b[0] = first;
+    b[1] = 0;
+    b[2] = 0;
+    b[3] = 0;
+    b[4] = 1; // version = 1
+    b[5] = GOLD_DCID.len;
+    @memcpy(b[6 .. 6 + GOLD_DCID.len], &GOLD_DCID);
+    b[14] = GOLD_SCID.len;
+    @memcpy(b[15 .. 15 + GOLD_SCID.len], &GOLD_SCID);
+    b[23] = 0x00; // token varint = 0（Initial 读）
+    b[24] = 0x00; // payload length varint = 0
+    return b;
+}
+
+test "T1b 跨仓 golden：zlquic Header.parseRaw 对锁定向量的判定" {
+    const testing = std.testing;
+
+    // long-parse：三型共用同一 dcid/scid，仅首字节 type 位不同。
+    const long_cases = [_]struct { b: [25]u8, pt: PacketType }{
+        .{ .b = goldenInitialLike(0xC0), .pt = .initial },
+        .{ .b = goldenInitialLike(0xD0), .pt = .zero_rtt },
+        .{ .b = goldenInitialLike(0xE0), .pt = .handshake },
+    };
+    for (long_cases) |c| {
+        switch (try Header.parseRaw(&c.b, 8)) {
+            .long_header => |lh| {
+                try testing.expectEqual(c.pt, lh.packet_type);
+                try testing.expectEqualSlices(u8, &GOLD_DCID, lh.dcid.slice());
+                try testing.expectEqualSlices(u8, &GOLD_SCID, lh.scid.slice());
+            },
+            .short_header => return error.TestUnexpectedResult,
+        }
+    }
+
+    // exclude：Retry / VN —— zlquic 仍解出 dcid/scid，zlstack 对这两型返回 null。
+    const v_retry = goldenInitialLike(0xF0);
+    switch (try Header.parseRaw(&v_retry, 8)) {
+        .long_header => |lh| {
+            try testing.expectEqual(PacketType.retry, lh.packet_type);
+            try testing.expectEqualSlices(u8, &GOLD_DCID, lh.dcid.slice());
+        },
+        .short_header => return error.TestUnexpectedResult,
+    }
+    var v_vn = goldenInitialLike(0xC0);
+    v_vn[4] = 0; // version = 0 → VN
+    switch (try Header.parseRaw(&v_vn, 8)) {
+        .long_header => |lh| {
+            try testing.expectEqual(PacketType.version_negotiation, lh.packet_type);
+            try testing.expectEqualSlices(u8, &GOLD_DCID, lh.dcid.slice());
+            try testing.expectEqualSlices(u8, &GOLD_SCID, lh.scid.slice());
+        },
+        .short_header => return error.TestUnexpectedResult,
+    }
+
+    // invalid：三例两侧都拒绝。
+    var rejected: usize = 0;
+    {
+        const b = goldenInitialLike(0x80); // long=1, fixed=0
+        if (Header.parseRaw(&b, 8)) |_| {} else |_| {
+            rejected += 1;
+        }
+    }
+    {
+        var b = goldenInitialLike(0xC0);
+        b[5] = 21; // dcid_len > 20
+        if (Header.parseRaw(&b, 8)) |_| {} else |_| {
+            rejected += 1;
+        }
+    }
+    {
+        const b = [_]u8{ 0xC0, 0, 0, 0, 1, 8, 0xDE, 0xAD, 0xBE, 0xEF }; // 声明 dcid_len=8 但只供 4 字节
+        if (Header.parseRaw(&b, 8)) |_| {} else |_| {
+            rejected += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), rejected);
+}
