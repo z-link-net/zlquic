@@ -107,7 +107,7 @@ pub const QuicError = enum(u64) {
 // 单元测试
 // ============================================================================
 
-test "QuicError description" {
+test "errors: QuicError description" {
     try std.testing.expectEqualStrings("No error", QuicError.no_error.description());
     try std.testing.expectEqualStrings("Protocol violation", QuicError.protocol_violation.description());
     try std.testing.expectEqualStrings("QPACK decompression failed", QuicError.qpack_decompression_failed.description());

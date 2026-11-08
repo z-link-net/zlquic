@@ -173,7 +173,7 @@ pub const TlsHandshakeProvider = struct {
 // 单元测试：CipherSuite helper 与 ServerFlight/AppSecrets 默认字段
 // ============================================================================
 
-test "CipherSuite helper table matches RFC 9001 §5.1" {
+test "tls_provider: CipherSuite helper table matches RFC 9001 §5.1" {
     const Suite = CipherSuite;
     // key/hp 长度
     try std.testing.expectEqual(@as(usize, 16), Suite.aes_128_gcm.keyLen());
@@ -195,7 +195,7 @@ test "CipherSuite helper table matches RFC 9001 §5.1" {
     try std.testing.expectEqual(crypto_provider.AeadAlgorithm.chacha20_poly1305, Suite.chacha20_poly1305.aeadAlgorithm());
 }
 
-test "ServerFlight/AppSecrets default cipher_suite=aes_128_gcm and key/hp array cap 32B" {
+test "tls_provider: ServerFlight/AppSecrets default cipher_suite=aes_128_gcm and key/hp array cap 32B" {
     // 允许 v4 老 provider 用字面量缺省 cipher_suite，向后兼容
     const flight = ServerFlight{
         .server_hello = &.{},

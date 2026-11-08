@@ -161,7 +161,7 @@ pub fn decodeClient(allocator: std.mem.Allocator, bytes: []const u8, expected_in
     return result;
 }
 
-test "advertised stream limits fit retained stream capacity" {
+test "transport_params: advertised stream limits fit retained stream capacity" {
     var buf: [256]u8 = undefined;
     const scid = ConnectionId.init("server");
     const encoded = try encodeServer(&buf, .{}, ConnectionId.init("original"), scid, null);
@@ -189,7 +189,7 @@ test "advertised stream limits fit retained stream capacity" {
     try std.testing.expect(limits.bidi + limits.uni <= native_max_retained_streams);
 }
 
-test "server parameters include mandatory CIDs and Retry only when used" {
+test "transport_params: server parameters include mandatory CIDs and Retry only when used" {
     const odcid = ConnectionId.init("original");
     const scid = ConnectionId.init("server");
     const retry = ConnectionId.init("retry");
@@ -205,7 +205,7 @@ test "server parameters include mandatory CIDs and Retry only when used" {
     try std.testing.expectError(error.BufferTooShort, encodeServer(buf[0..4], .{}, odcid, scid, null));
 }
 
-test "client parameters validate CID, duplicate and value bounds" {
+test "transport_params: client parameters validate CID, duplicate and value bounds" {
     const scid = ConnectionId.init("client");
     var buf: [128]u8 = undefined;
     var pos: usize = 0;
@@ -226,7 +226,7 @@ test "client parameters validate CID, duplicate and value bounds" {
     try std.testing.expectError(error.ServerOnlyTransportParameter, decodeClient(std.testing.allocator, buf[0..pos], scid));
 }
 
-test "client parameters require SCID and reject malformed or repeated unknown IDs" {
+test "transport_params: client parameters require SCID and reject malformed or repeated unknown IDs" {
     const scid = ConnectionId.init("client");
     try std.testing.expectError(error.InvalidInitialSourceConnectionId, decodeClient(std.testing.allocator, &.{}, scid));
     const zero_scid = ConnectionId.init(&.{});
@@ -241,7 +241,7 @@ test "client parameters require SCID and reject malformed or repeated unknown ID
     try std.testing.expectError(error.InvalidTransportParameter, decodeClient(std.testing.allocator, &.{ 0x0f, 0x06, 'x' }, scid));
 }
 
-test "server encoding validates RFC bounds and exact receive windows" {
+test "transport_params: server encoding validates RFC bounds and exact receive windows" {
     var buf: [256]u8 = undefined;
     const cid = ConnectionId.init("client01");
     var cfg = QuicConfig{};

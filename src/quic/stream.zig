@@ -633,7 +633,7 @@ pub const Stream = struct {
 // ============================================================================
 // 单元测试
 // ============================================================================
-test "consumeRx releases only contiguous application-consumed bytes" {
+test "stream: consumeRx releases only contiguous application-consumed bytes" {
     const testing = std.testing;
     const stream = try Stream.init(testing.allocator, 0);
     defer stream.deinit();
@@ -651,7 +651,7 @@ test "consumeRx releases only contiguous application-consumed bytes" {
     try testing.expectEqual(@as(usize, 0), stream.getRxData().len);
 }
 
-test "completed receive frees retained heap storage without losing final size" {
+test "stream: completed receive frees retained heap storage without losing final size" {
     const testing = std.testing;
     const stream = try Stream.init(testing.allocator, 0);
     defer stream.deinit();
@@ -665,7 +665,7 @@ test "completed receive frees retained heap storage without losing final size" {
     try testing.expectError(error.FinalSizeViolation, stream.previewRxFlowControlDelta(1024, 1, false));
 }
 
-test "StreamType parsing from ID" {
+test "stream: StreamType parsing from ID" {
     try std.testing.expectEqual(StreamType.client_bidi, StreamType.fromId(0));
     try std.testing.expectEqual(StreamType.server_bidi, StreamType.fromId(1));
     try std.testing.expectEqual(StreamType.client_uni, StreamType.fromId(2));
@@ -674,7 +674,7 @@ test "StreamType parsing from ID" {
     try std.testing.expectEqual(StreamType.server_bidi, StreamType.fromId(5));
 }
 
-test "Stream read write and FIN lifecycle" {
+test "stream: Stream read write and FIN lifecycle" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 0);
     defer stream.deinit();
@@ -704,7 +704,7 @@ test "Stream read write and FIN lifecycle" {
     try std.testing.expectEqual(StreamState.closed, stream.state);
 }
 
-test "Stream out of order reassembly buffer" {
+test "stream: Stream out of order reassembly buffer" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 4);
     defer stream.deinit();
@@ -727,7 +727,7 @@ test "Stream out of order reassembly buffer" {
     try std.testing.expectEqualStrings("hello world!", buf[0..n]);
 }
 
-test "乱序分段按 offset 升序入表，空洞一次补齐" {
+test "stream: 乱序分段按 offset 升序入表，空洞一次补齐" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 4);
     defer stream.deinit();
@@ -759,7 +759,7 @@ test "乱序分段按 offset 升序入表，空洞一次补齐" {
     try std.testing.expectEqualStrings("aaaabbbbccccdddd", buf[0..n]);
 }
 
-test "Stream flow control MAX_STREAM_DATA triggering" {
+test "stream: Stream flow control MAX_STREAM_DATA triggering" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 0);
     defer stream.deinit();
@@ -789,7 +789,7 @@ test "Stream flow control MAX_STREAM_DATA triggering" {
     try std.testing.expect(stream.shouldSendMaxStreamData() == null);
 }
 
-test "receive flow control counts highest offset once and validates final size" {
+test "stream: receive flow control counts highest offset once and validates final size" {
     const stream = try Stream.init(std.testing.allocator, 0);
     defer stream.deinit();
     try stream.configureRxFlowControl(64, 64);
@@ -817,7 +817,7 @@ test "receive flow control counts highest offset once and validates final size" 
     try std.testing.expectError(error.FlowControlViolation, stream.previewRxFlowControlDelta(std.math.maxInt(u64), 1, false));
 }
 
-test "Stream write 不受伪造配额门控：整段缓冲，未发出的部分留在 tx_buf" {
+test "stream: Stream write 不受伪造配额门控：整段缓冲，未发出的部分留在 tx_buf" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 0);
     defer stream.deinit();
@@ -834,7 +834,7 @@ test "Stream write 不受伪造配额门控：整段缓冲，未发出的部分�
     try std.testing.expectEqual(@as(usize, big.len - 1024), stream.getPendingTxData().len);
 }
 
-test "Stream hybrid inline buffer <= 256 bytes and > 256 bytes spillover" {
+test "stream: Stream hybrid inline buffer <= 256 bytes and > 256 bytes spillover" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 0);
     defer stream.deinit();
@@ -881,7 +881,7 @@ test "Stream hybrid inline buffer <= 256 bytes and > 256 bytes spillover" {
     try std.testing.expectEqualStrings(big_rx[0..100], rx_out[0..100]);
 }
 
-test "Stream writeDirect zero-copy and fallback lifecycle" {
+test "stream: Stream writeDirect zero-copy and fallback lifecycle" {
     const allocator = std.testing.allocator;
     const stream = try Stream.init(allocator, 0);
     defer stream.deinit();

@@ -22,6 +22,7 @@ pub const frame = @import("frame.zig");
 pub const crypto = @import("crypto.zig");
 pub const connection = @import("connection.zig");
 const transport_params = @import("transport_params.zig");
+const swallowed = @import("../../swallowed.zig");
 
 pub const NativeConnection = connection.NativeConnection;
 pub const ConnectionState = connection.ConnectionState;
@@ -112,7 +113,9 @@ pub const NativeQuicEngine = struct {
         while (it.next()) |entry| {
             const conn = entry.value_ptr.*;
             if (!deinit_set.contains(conn)) {
-                deinit_set.put(conn, {}) catch {};
+                deinit_set.put(conn, {}) catch {
+                    swallowed.note(.deinit_put);
+                };
                 conn.deinit();
             }
         }
@@ -566,7 +569,9 @@ pub const NativeQuicEngine = struct {
         const dgrams = [_]trans_p.UdpDatagram{dgram};
         const ingested = try self.quicEngineV2().ingestBatch(&dgrams, self.cached_ts);
         if (ingested > 0) {
-            _ = self.driveAllTx(transport) catch {};
+            _ = self.driveAllTx(transport) catch {
+                swallowed.note(.tx_drive);
+            };
         }
         return ingested;
     }
@@ -638,7 +643,7 @@ pub const NativeQuicEngine = struct {
 // 单元测试：NativeQuicEngine 全链路端到端握手批处理与出站拉取
 // ============================================================================
 
-test "drain schedules close and reclaims aliases and pending references at deadline" {
+test "engine: drain schedules close and reclaims aliases and pending references at deadline" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});
     defer engine.deinit();
@@ -665,7 +670,7 @@ test "drain schedules close and reclaims aliases and pending references at deadl
     try testing.expectEqual(@as(?u64, null), engine.getEarliestExpiry());
 }
 
-test "pollTransmit retains uncommitted datagrams and never truncates" {
+test "engine: pollTransmit retains uncommitted datagrams and never truncates" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});
     defer engine.deinit();
@@ -705,7 +710,7 @@ test "pollTransmit retains uncommitted datagrams and never truncates" {
     try testing.expectEqual(@as(usize, 0), conn.tx_count);
 }
 
-test "pollTransmit paces established app data by self-clock" {
+test "engine: pollTransmit paces established app data by self-clock" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});
     defer engine.deinit();
@@ -752,7 +757,7 @@ test "pollTransmit paces established app data by self-clock" {
     try testing.expectEqual(@as(u64, T + 2 * interval), conn.next_pacing_ts);
 }
 
-test "pollTransmit bounds established app batch by congestion window" {
+test "engine: pollTransmit bounds established app batch by congestion window" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});
     defer engine.deinit();
@@ -787,7 +792,7 @@ test "pollTransmit bounds established app batch by congestion window" {
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, 1_000_000_000));
 }
 
-test "PTO starts only after a tracked datagram is committed" {
+test "engine: PTO starts only after a tracked datagram is committed" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});
     defer engine.deinit();
@@ -816,7 +821,7 @@ test "PTO starts only after a tracked datagram is committed" {
     try testing.expectEqual(conn.pto_deadline, v2.nextDeadline());
 }
 
-test "NativeQuicEngine full handshake ingest and transmit cycle" {
+test "engine: NativeQuicEngine full handshake ingest and transmit cycle" {
     const testing = std.testing;
     const cfg = QuicConfig{
         .worker_id = 1,
@@ -951,7 +956,7 @@ test "NativeQuicEngine full handshake ingest and transmit cycle" {
     try testing.expectEqual(@as(u16, 54321), mock_tx.last_dst.port);
 }
 
-test "NativeQuicEngine with real POSIX UDP loopback socket handshake" {
+test "engine: NativeQuicEngine with real POSIX UDP loopback socket handshake" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
@@ -1043,7 +1048,9 @@ test "NativeQuicEngine with real POSIX UDP loopback socket handshake" {
             break;
         }
         var pfd = [_]std.posix.pollfd{.{ .fd = @intCast(server_transport.udp_handle), .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.posix.poll(&pfd, 5) catch {};
+        _ = std.posix.poll(&pfd, 5) catch {
+            swallowed.note(.poll);
+        };
     }
     try testing.expect(received_count >= 1);
     const view = &recv_views[0];
@@ -1063,7 +1070,9 @@ test "NativeQuicEngine with real POSIX UDP loopback socket handshake" {
             break;
         }
         var pfd = [_]std.posix.pollfd{.{ .fd = @intCast(client_transport.udp_handle), .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.posix.poll(&pfd, 5) catch {};
+        _ = std.posix.poll(&pfd, 5) catch {
+            swallowed.note(.poll);
+        };
     }
     try testing.expect(client_received >= 1);
     const crx_view = &client_views[0];
@@ -1132,7 +1141,7 @@ test "generateServerScid: 首字节保留 worker_id 亲和位，尾字节跨引�
     }
 }
 
-test "native admission limits and handshake lifetime" {
+test "engine: native admission limits and handshake lifetime" {
     const testing = std.testing;
     try testing.expectError(error.InvalidConnectionIdLength, NativeQuicEngine.init(testing.allocator, .{ .max_connection_id_length = 7 }));
     const engine = try NativeQuicEngine.init(testing.allocator, .{ .max_connections = 0, .max_connection_id_length = 12, .idle_timeout_ms = 0, .handshake_timeout_ms = 10000 });
@@ -1154,7 +1163,7 @@ test "native admission limits and handshake lifetime" {
     try testing.expectEqual(@as(usize, 1), engine.checkAndHandleAllExpiries(10 * std.time.ns_per_s + 10, null));
 }
 
-test "unvalidated transmit budget accounts for offered and committed bytes" {
+test "engine: unvalidated transmit budget accounts for offered and committed bytes" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});
     defer engine.deinit();
@@ -1181,7 +1190,7 @@ test "unvalidated transmit budget accounts for offered and committed bytes" {
     v2.onTxCommitted(1);
 }
 
-test "driveAllTx preserves packet on send failure or short datagram" {
+test "engine: driveAllTx preserves packet on send failure or short datagram" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});
     defer engine.deinit();
@@ -1212,7 +1221,7 @@ test "driveAllTx preserves packet on send failure or short datagram" {
     try testing.expectEqual(@as(usize, 0), engine.tx_offered_count);
 }
 
-test "engine loss deadline runs before PTO and clears after timed detection" {
+test "engine: engine loss deadline runs before PTO and clears after timed detection" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});
     defer engine.deinit();

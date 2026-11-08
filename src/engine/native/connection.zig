@@ -26,6 +26,7 @@ const key_update = @import("key_update.zig");
 pub const recovery = @import("recovery.zig");
 pub const congestion = @import("congestion.zig");
 pub const QuicConfig = @import("../../config.zig").QuicConfig;
+const swallowed = @import("../../swallowed.zig");
 
 pub const ConnectionId = trait.ConnectionId;
 pub const RemoteAddr = trait.RemoteAddr;
@@ -407,7 +408,9 @@ pub const NativeConnection = struct {
         if (self.state == .handshaking or self.state == .established) self.flushRetransmissions();
         if (self.close_pending) self.tryQueueClose();
         if (self.state == .established) self.flushResponses();
-        if (self.state == .established) self.queueAppAck() catch {};
+        if (self.state == .established) self.queueAppAck() catch {
+            swallowed.note(.ack_queue);
+        };
     }
 
     pub fn consumePendingTx(self: *NativeConnection) void {
@@ -747,7 +750,9 @@ pub const NativeConnection = struct {
         if (self.active_peer_cid_sequence < threshold and self.tx_count != 0) {
             for (0..self.tx_count) |i| {
                 const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
-                if (queued.retransmit_reservation) |reservation| self.retransmit_ledger.cancel(reservation) catch {};
+                if (queued.retransmit_reservation) |reservation| self.retransmit_ledger.cancel(reservation) catch {
+                    swallowed.note(.retransmit_cancel);
+                };
             }
             self.tx_count = 0;
             self.tx_head = self.tx_tail;
@@ -910,7 +915,9 @@ pub const NativeConnection = struct {
                 if (self.streams.get(stream_id)) |rs| {
                     if (rs.fin_received) {
                         if (!self.pending_stream_reclaim.contains(stream_id) and self.pending_stream_reclaim.count() >= MAX_RETAINED_STREAMS) return;
-                        self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch {};
+                        self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch {
+                            swallowed.note(.stream_reclaim);
+                        };
                     }
                 }
             }
@@ -1454,7 +1461,9 @@ pub const NativeConnection = struct {
     fn queueStreamRange(self: *NativeConnection, id: retransmit.RangeId, probe: bool) !void {
         const pn = self.app_space.next_tx_pn;
         const reservation = try self.retransmit_ledger.reserve(id, .application, pn, probe);
-        errdefer self.retransmit_ledger.cancel(reservation) catch {};
+        errdefer self.retransmit_ledger.cancel(reservation) catch {
+            swallowed.note(.retransmit_cancel);
+        };
         var data: [1200]u8 = undefined;
         const snapshot = try self.retransmit_ledger.copyPayload(reservation, &data);
         var payload: [1400]u8 = undefined;
@@ -1514,7 +1523,9 @@ pub const NativeConnection = struct {
         const range = self.retransmit_ledger.select(space, probe) orelse return false;
         const pn = pn_space.next_tx_pn;
         const reservation = try self.retransmit_ledger.reserve(range.id, space, pn, probe);
-        errdefer self.retransmit_ledger.cancel(reservation) catch {};
+        errdefer self.retransmit_ledger.cancel(reservation) catch {
+            swallowed.note(.retransmit_cancel);
+        };
         var data: [1200]u8 = undefined;
         const snapshot = try self.retransmit_ledger.copyPayload(reservation, &data);
         var payload: [1200]u8 = undefined;
@@ -1866,7 +1877,7 @@ pub const NativeConnection = struct {
     }
 };
 
-test "handshake ACK is sent in handshake packet number space" {
+test "connection: handshake ACK is sent in handshake packet number space" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
@@ -1896,7 +1907,7 @@ test "handshake ACK is sent in handshake packet number space" {
     try testing.expect(!conn.handshake_space.ack_needed);
 }
 
-test "peer connection IDs are bounded and duplicate frames are idempotent" {
+test "connection: peer connection IDs are bounded and duplicate frames are idempotent" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -1920,7 +1931,7 @@ test "peer connection IDs are bounded and duplicate frames are idempotent" {
     try testing.expectEqual(@as(u64, 0), retirement.kind.retire_connection_id);
 }
 
-test "RESET_STREAM validates final size and accounts connection credit once" {
+test "connection: RESET_STREAM validates final size and accounts connection credit once" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -1953,7 +1964,7 @@ test "RESET_STREAM validates final size and accounts connection credit once" {
     try testing.expectError(error.StreamLimitViolation, conn.validatePeerSendStream(limit));
 }
 
-test "retained reset streams preserve final sizes over 30000 streams" {
+test "connection: retained reset streams preserve final sizes over 30000 streams" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -1966,7 +1977,7 @@ test "retained reset streams preserve final sizes over 30000 streams" {
     try testing.expectError(error.FinalSizeViolation, conn.onResetStream(.{ .stream_id = 0, .app_error_code = 0, .final_size = 1 }));
 }
 
-test "peer CID switch rebuilds queued ledger packets and preserves ACK" {
+test "connection: peer CID switch rebuilds queued ledger packets and preserves ACK" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -1986,7 +1997,7 @@ test "peer CID switch rebuilds queued ledger packets and preserves ACK" {
     try testing.expectEqual(id, conn.retransmit_ledger.select(.application, false).?.id);
 }
 
-test "peer CID retirement retransmits and rolls back on ledger exhaustion" {
+test "connection: peer CID retirement retransmits and rolls back on ledger exhaustion" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -2021,7 +2032,7 @@ test "peer CID retirement retransmits and rolls back on ledger exhaustion" {
 // 单元测试：首包握手闭环与状态推进
 // ============================================================================
 
-test "NativeConnection Client Initial ingestion produces Server Initial response" {
+test "connection: NativeConnection Client Initial ingestion produces Server Initial response" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
@@ -2124,7 +2135,7 @@ test "NativeConnection Client Initial ingestion produces Server Initial response
     }
 }
 
-test "NativeConnection Coalesced Packet, Steady-State ACK & PTO Probe & CONNECTION_CLOSE" {
+test "connection: NativeConnection Coalesced Packet, Steady-State ACK & PTO Probe & CONNECTION_CLOSE" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
@@ -2242,7 +2253,7 @@ test "NativeConnection Coalesced Packet, Steady-State ACK & PTO Probe & CONNECTI
     try testing.expect(conn.draining_deadline != null);
 }
 
-test "NativeConnection Large Data Packetizer, HTTP3 Uni Control Stream & Congestion Event" {
+test "connection: NativeConnection Large Data Packetizer, HTTP3 Uni Control Stream & Congestion Event" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
@@ -2346,7 +2357,7 @@ test "NativeConnection Large Data Packetizer, HTTP3 Uni Control Stream & Congest
     try testing.expectEqual(congestion.CongestionState.recovery, conn.congestion_ctrl.state);
 }
 
-test "pending queue never overwrites and local close waits for capacity" {
+test "connection: pending queue never overwrites and local close waits for capacity" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, dcp.provider(), null, null, 1000, .cubic);
@@ -2372,7 +2383,7 @@ test "pending queue never overwrites and local close waits for capacity" {
     try testing.expectEqual(@as(?u64, null), conn.pto_deadline);
 }
 
-test "HTTP3 response remains owned across queue refill" {
+test "connection: HTTP3 response remains owned across queue refill" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
@@ -2404,7 +2415,7 @@ test "HTTP3 response remains owned across queue refill" {
     try testing.expectEqual(@as(u64, body.len), conn.stream_tx_offsets.get(0).?);
 }
 
-test "CRYPTO message reassembles out of order and rejects conflicting replay" {
+test "connection: CRYPTO message reassembles out of order and rejects conflicting replay" {
     const testing = std.testing;
     var message = CryptoMessage{};
     defer message.deinit(testing.allocator);
@@ -2419,7 +2430,7 @@ test "CRYPTO message reassembles out of order and rejects conflicting replay" {
     try testing.expectError(error.CryptoDataBeyondMessage, message.append(testing.allocator, hello.len, "X", 0x01, 32));
 }
 
-test "CRYPTO message enforces declared length and level type" {
+test "connection: CRYPTO message enforces declared length and level type" {
     const testing = std.testing;
     var oversized = CryptoMessage{};
     defer oversized.deinit(testing.allocator);
@@ -2433,7 +2444,7 @@ test "CRYPTO message enforces declared length and level type" {
     try testing.expectEqualSlices(u8, &.{ 0x14, 0, 0, 2, 0xaa, 0xbb }, (try finished.append(testing.allocator, 2, &.{ 0, 2, 0xaa, 0xbb }, 0x14, 64)).?);
 }
 
-test "encrypted Initial CRYPTO fragments call TLS provider once" {
+test "connection: encrypted Initial CRYPTO fragments call TLS provider once" {
     const testing = std.testing;
     const Mock = struct {
         calls: usize = 0,
@@ -2498,7 +2509,7 @@ test "encrypted Initial CRYPTO fragments call TLS provider once" {
     try testing.expectEqual(@as(usize, 1), mock.frees);
 }
 
-test "CRYPTO loss retransmits with a new packet number and late ACK retires it" {
+test "connection: CRYPTO loss retransmits with a new packet number and late ACK retires it" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 100, .cubic);
@@ -2524,7 +2535,7 @@ test "CRYPTO loss retransmits with a new packet number and late ACK retires it" 
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
 }
 
-test "CRYPTO PTO copies an in-flight range and queue saturation defers it" {
+test "connection: CRYPTO PTO copies an in-flight range and queue saturation defers it" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server02"), ConnectionId.init("client02"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 100, .cubic);
@@ -2562,7 +2573,7 @@ test "CRYPTO PTO copies an in-flight range and queue saturation defers it" {
     }
 }
 
-test "CRYPTO capacity failure and close release queued reservations" {
+test "connection: CRYPTO capacity failure and close release queued reservations" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server03"), ConnectionId.init("client03"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 100, .cubic);
@@ -2577,7 +2588,7 @@ test "CRYPTO capacity failure and close release queued reservations" {
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
 }
 
-test "CRYPTO copy exhaustion closes instead of stalling" {
+test "connection: CRYPTO copy exhaustion closes instead of stalling" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server04"), ConnectionId.init("client04"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 100, .cubic);
@@ -2606,7 +2617,7 @@ fn testStreamConnection(allocator: std.mem.Allocator, prov: cp.CryptoProvider) !
     return conn;
 }
 
-test "handshake done survives loss until an acknowledged copy" {
+test "connection: handshake done survives loss until an acknowledged copy" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try testStreamConnection(a, provider.provider());
@@ -2625,7 +2636,7 @@ test "handshake done survives loss until an acknowledged copy" {
     try std.testing.expect(conn.retransmit_ledger.select(.application, true) == null);
 }
 
-test "HTTP3 control stream retries after send queue backpressure" {
+test "connection: HTTP3 control stream retries after send queue backpressure" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try testStreamConnection(a, provider.provider());
@@ -2648,7 +2659,7 @@ test "HTTP3 control stream retries after send queue backpressure" {
     try std.testing.expect(conn.stream_tx_offsets.contains(3));
 }
 
-test "H3 request is dispatched and consumed only after contiguous FIN" {
+test "connection: H3 request is dispatched and consumed only after contiguous FIN" {
     const testing = std.testing;
     const Mock = struct {
         calls: usize = 0,
@@ -2703,7 +2714,7 @@ test "H3 request is dispatched and consumed only after contiguous FIN" {
     try testing.expectEqual(@as(usize, 0), conn.streams.get(0).?.getRxData().len);
 }
 
-test "application ACK is emitted for data but does not acknowledge an ACK" {
+test "connection: application ACK is emitted for data but does not acknowledge an ACK" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
@@ -2743,7 +2754,7 @@ test "application ACK is emitted for data but does not acknowledge an ACK" {
     try testing.expectEqual(@as(usize, 0), conn.tx_count);
 }
 
-test "invalid HTTP3 frame closes with application error" {
+test "connection: invalid HTTP3 frame closes with application error" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
@@ -2787,7 +2798,7 @@ test "invalid HTTP3 frame closes with application error" {
     }
 }
 
-test "malformed HTTP3 message resets only its stream and retries reset" {
+test "connection: malformed HTTP3 message resets only its stream and retries reset" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
@@ -2830,7 +2841,7 @@ test "malformed HTTP3 message resets only its stream and retries reset" {
     try conn.sendStreamData(4, "ok", true);
 }
 
-test "message reset waits for retransmission ledger capacity" {
+test "connection: message reset waits for retransmission ledger capacity" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try testStreamConnection(testing.allocator, provider.provider());
@@ -2847,7 +2858,7 @@ test "message reset waits for retransmission ledger capacity" {
     try testing.expectEqual(@as(usize, 1), conn.tx_count);
 }
 
-test "consumed connection credit is sent and survives a lost update" {
+test "connection: consumed connection credit is sent and survives a lost update" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
@@ -2880,7 +2891,7 @@ test "consumed connection credit is sent and survives a lost update" {
     try testing.expect(conn.retransmit_ledger.select(.application, true) == null);
 }
 
-test "connection credit retries after ledger backpressure clears" {
+test "connection: connection credit retries after ledger backpressure clears" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try testStreamConnection(testing.allocator, provider.provider());
@@ -2898,7 +2909,7 @@ test "connection credit retries after ledger backpressure clears" {
     try testing.expectEqual(@as(usize, 1), conn.tx_count);
 }
 
-test "stream credit waits for application consumption and retries on backpressure" {
+test "connection: stream credit waits for application consumption and retries on backpressure" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
@@ -2937,7 +2948,7 @@ test "stream credit waits for application consumption and retries on backpressur
     try testing.expectEqual(@as(u64, 12), credit.max_data);
 }
 
-test "STREAM loss and late ACK preserve offsets and release reservation" {
+test "connection: STREAM loss and late ACK preserve offsets and release reservation" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
@@ -2980,7 +2991,7 @@ test "STREAM loss and late ACK preserve offsets and release reservation" {
     try testing.expectEqual(@as(usize, 2), conn.retransmit_ledger.payload_bytes);
 }
 
-test "STREAM admission rolls back allocation failure and enforces capacity" {
+test "connection: STREAM admission rolls back allocation failure and enforces capacity" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try testStreamConnection(testing.allocator, provider.provider());
@@ -3002,7 +3013,7 @@ test "STREAM admission rolls back allocation failure and enforces capacity" {
     try testing.expect(conn.stream_tx_offsets.get(0) == null);
 }
 
-test "STREAM FIN-only PTO and close cleanup" {
+test "connection: STREAM FIN-only PTO and close cleanup" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try testStreamConnection(testing.allocator, provider.provider());
@@ -3022,7 +3033,7 @@ test "STREAM FIN-only PTO and close cleanup" {
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
 }
 
-test "STREAM packet construction failure rolls back every accepted resource" {
+test "connection: STREAM packet construction failure rolls back every accepted resource" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
@@ -3044,7 +3055,7 @@ test "STREAM packet construction failure rolls back every accepted resource" {
     try testing.expect(!conn.stream_tx_finished.contains(0));
 }
 
-test "STREAM uncommitted packet cannot be acknowledged and queue full is backpressure" {
+test "connection: STREAM uncommitted packet cannot be acknowledged and queue full is backpressure" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try testStreamConnection(testing.allocator, provider.provider());
@@ -3061,7 +3072,7 @@ test "STREAM uncommitted packet cannot be acknowledged and queue full is backpre
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
 }
 
-test "peer control consumes split frames and detects duplicate qpack streams" {
+test "connection: peer control consumes split frames and detects duplicate qpack streams" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -3091,7 +3102,7 @@ test "peer control consumes split frames and detects duplicate qpack streams" {
     try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
 }
 
-test "peer qpack decoder FIN closes the connection" {
+test "connection: peer qpack decoder FIN closes the connection" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -3104,7 +3115,7 @@ test "peer qpack decoder FIN closes the connection" {
     try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
 }
 
-test "zero capacity QPACK instructions are validated incrementally" {
+test "connection: zero capacity QPACK instructions are validated incrementally" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -3138,7 +3149,7 @@ test "zero capacity QPACK instructions are validated incrementally" {
     try std.testing.expectEqual(@as(u8, 0x01), conn.close_payload[2]);
 }
 
-test "zero capacity QPACK rejects invalid decoder acknowledgments" {
+test "connection: zero capacity QPACK rejects invalid decoder acknowledgments" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -3153,7 +3164,7 @@ test "zero capacity QPACK rejects invalid decoder acknowledgments" {
     try std.testing.expectEqual(@as(u8, 0x02), conn.close_payload[2]);
 }
 
-test "zero capacity QPACK rejects inserts and decoder increments" {
+test "connection: zero capacity QPACK rejects inserts and decoder increments" {
     const a = std.testing.allocator;
     for ([_][3]u8{ .{ 2, 0x80, 0x01 }, .{ 2, 0x40, 0x01 }, .{ 2, 0x00, 0x01 }, .{ 3, 0x01, 0x02 }, .{ 3, 0x00, 0x02 } }) |case| {
         var provider = cp.DefaultCryptoProvider.init(a);
@@ -3169,7 +3180,7 @@ test "zero capacity QPACK rejects inserts and decoder increments" {
     }
 }
 
-test "ack_delay encodes from rx timestamp and decodes with peer parameters" {
+test "connection: ack_delay encodes from rx timestamp and decodes with peer parameters" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
@@ -3196,7 +3207,7 @@ test "ack_delay encodes from rx timestamp and decodes with peer parameters" {
     try std.testing.expectEqual(@as(u64, 25 * std.time.ns_per_ms), conn.peerAckDelayNs(std.math.maxInt(u64)));
 }
 
-test "out of order peer stream IDs remain independent" {
+test "connection: out of order peer stream IDs remain independent" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const prov = provider.provider();
@@ -3224,7 +3235,7 @@ test "out of order peer stream IDs remain independent" {
     try std.testing.expect(conn.streams.get(0) != null);
 }
 
-test "reclaimed stream preserves exact final size" {
+test "connection: reclaimed stream preserves exact final size" {
     const a = std.testing.allocator;
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try testStreamConnection(a, provider.provider());
@@ -3246,7 +3257,7 @@ test "reclaimed stream preserves exact final size" {
     try std.testing.expect(conn.streams.get(0) != null);
 }
 
-test "loss timer rearms ledger retransmission before PTO without backoff" {
+test "connection: loss timer rearms ledger retransmission before PTO without backoff" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try testStreamConnection(testing.allocator, provider.provider());
@@ -3274,7 +3285,7 @@ test "loss timer rearms ledger retransmission before PTO without backoff" {
     try testing.expectEqual(@as(?u64, null), conn.recoveryDeadline());
 }
 
-test "tracked admission backpressures each packet number space without eviction" {
+test "connection: tracked admission backpressures each packet number space without eviction" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 0, .cubic);
@@ -3289,7 +3300,7 @@ test "tracked admission backpressures each packet number space without eviction"
     }
 }
 
-test "configured tracker sustains and releases more than 64 ledger packets" {
+test "connection: configured tracker sustains and releases more than 64 ledger packets" {
     if (recovery.MAX_TRACKED_PACKETS <= 64) return error.SkipZigTest;
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);

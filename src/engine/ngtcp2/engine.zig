@@ -27,6 +27,7 @@ const Stream = stream_mod.Stream;
 const http3_server = @import("../../http3/server.zig");
 const logging = @import("../../logging.zig");
 const Config = @import("../../config.zig").QuicConfig;
+const swallowed = @import("../../swallowed.zig");
 
 /// PMTUD 探测载荷尺寸表（ngtcp2_settings.pmtud_probes）。必须是文件级常量：
 /// ngtcp2 只在 settings 里保存指针，生命周期短于 conn 的栈数组会悬垂。
@@ -1340,7 +1341,9 @@ pub const Ngtcp2Engine = struct {
 
             if (had_expiry) {
                 if (is_sender) {
-                    _ = self.driveConnectionTx(ctx, sender) catch {};
+                    _ = self.driveConnectionTx(ctx, sender) catch {
+                        swallowed.note(.tx_drive);
+                    };
                 } else if (is_schedule) {
                     self.markTxBusy(ctx);
                 }
@@ -1358,7 +1361,9 @@ pub const Ngtcp2Engine = struct {
                             c.ngtcp2_conn_set_keep_alive_timeout(ctx.conn, @intCast(ka_ms * std.time.ns_per_ms));
                             ctx.last_keepalive_ts = @intCast(ts);
                             if (is_sender) {
-                                _ = self.driveConnectionTx(ctx, sender) catch {};
+                                _ = self.driveConnectionTx(ctx, sender) catch {
+                                    swallowed.note(.tx_drive);
+                                };
                             } else if (is_schedule) {
                                 // keepalive PING 由 ngtcp2 下次 write_pkt 生成，排入 TX 队列交 poll
                                 self.markTxBusy(ctx);
@@ -2695,7 +2700,7 @@ fn recvClientInitialCallback(
     return rv;
 }
 
-test "applyConfig 把 QuicConfig 逐项接线到 ngtcp2 settings 与 transport parameters" {
+test "engine: applyConfig 把 QuicConfig 逐项接线到 ngtcp2 settings 与 transport parameters" {
     var settings: c.ngtcp2_settings = undefined;
     var params: c.ngtcp2_transport_params = undefined;
     c.ngtcp2_settings_default_versioned(c.NGTCP2_SETTINGS_VERSION, &settings);
@@ -2739,7 +2744,7 @@ test "applyConfig 把 QuicConfig 逐项接线到 ngtcp2 settings 与 transport p
     try std.testing.expectEqual(@as(u64, 0), params.max_datagram_frame_size);
 }
 
-test "applyConfig 默认配置：关闭 PMTUD 与 stateless reset 时的置位" {
+test "engine: applyConfig 默认配置：关闭 PMTUD 与 stateless reset 时的置位" {
     var settings: c.ngtcp2_settings = undefined;
     var params: c.ngtcp2_transport_params = undefined;
     c.ngtcp2_settings_default_versioned(c.NGTCP2_SETTINGS_VERSION, &settings);
@@ -2754,7 +2759,7 @@ test "applyConfig 默认配置：关闭 PMTUD 与 stateless reset 时的置位" 
     try std.testing.expectEqual(@as(u8, 0), params.stateless_reset_token_present);
 }
 
-test "Stateless Reset：仅对已登记地址的足长报文回注，尾部 16 字节即发放的 token" {
+test "engine: Stateless Reset：仅对已登记地址的足长报文回注，尾部 16 字节即发放的 token" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const eng = try Ngtcp2Engine.init(arena.allocator(), Config{});
@@ -2839,7 +2844,7 @@ const MockTxSender = struct {
     }
 };
 
-test "onPacketIngest：未知 CID 报文静默丢弃且不回注复位（本仓库内实例化该泛型入口）" {
+test "engine: onPacketIngest：未知 CID 报文静默丢弃且不回注复位（本仓库内实例化该泛型入口）" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const eng = try Ngtcp2Engine.init(arena.allocator(), Config{});
@@ -2878,7 +2883,7 @@ fn h3DispatchBoom(ctx: ?*anyopaque, req: *const http3_server.Request, resp: *htt
     return error.InternalError;
 }
 
-test "路由决策：无 dispatcher 一律 501 并计数，业务方结果原样透传、抛错给 500" {
+test "engine: 路由决策：无 dispatcher 一律 501 并计数，业务方结果原样透传、抛错给 500" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const eng = try Ngtcp2Engine.init(arena.allocator(), Config{});
@@ -2907,7 +2912,7 @@ test "路由决策：无 dispatcher 一律 501 并计数，业务方结果原样
     try std.testing.expectEqual(@as(?anyerror, error.InternalError), d2.dispatch_err);
 }
 
-test "V2 offer-then-consume：未 commit 前禁止再入站，commit 后恢复（与 native 对称）" {
+test "engine: V2 offer-then-consume：未 commit 前禁止再入站，commit 后恢复（与 native 对称）" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const eng = try Ngtcp2Engine.init(arena.allocator(), Config{});
@@ -2934,13 +2939,13 @@ test "V2 offer-then-consume：未 commit 前禁止再入站，commit 后恢复�
     try std.testing.expectEqual(@as(u32, 0), try v2.ingestBatch(empty, 1002));
 }
 
-test "GOAWAY 宣告 ID：已受理最大流 ID + 4，一个都没受理则宣告 0" {
+test "engine: GOAWAY 宣告 ID：已受理最大流 ID + 4，一个都没受理则宣告 0" {
     try std.testing.expectEqual(@as(i64, 0), goawayAdvertisedId(-1));
     try std.testing.expectEqual(@as(i64, 4), goawayAdvertisedId(0));
     try std.testing.expectEqual(@as(i64, 1020), goawayAdvertisedId(1016));
 }
 
-test "TX 队列保留判据：WouldBlock 不等于『没有数据要发』" {
+test "engine: TX 队列保留判据：WouldBlock 不等于『没有数据要发』" {
     // P0-5 回归锁定：只有 sent==0 且既没被阻塞也没被 burst 截断才允许出队
     try std.testing.expect(!Ngtcp2Engine.keepInTxQueue(.{}));
     try std.testing.expect(Ngtcp2Engine.keepInTxQueue(.{ .sent = 1 }));
@@ -2986,7 +2991,7 @@ const LegacyMockSender = struct {
     }
 };
 
-test "flushTxPackets：批量 sender 一次调用带走整批报文并透传目的地址" {
+test "engine: flushTxPackets：批量 sender 一次调用带走整批报文并透传目的地址" {
     var pool: [TX_PKT_BATCH][TX_PKT_SIZE]u8 = undefined;
     @memset(&pool[0], 'A');
     @memset(&pool[1], 'B');
@@ -3006,7 +3011,7 @@ test "flushTxPackets：批量 sender 一次调用带走整批报文并透传目�
     try std.testing.expectEqual(@as(usize, 1), try flushTxPackets(&starved, dst, &bufs));
 }
 
-test "flushTxPackets：老 sender 下 WouldBlock 收敛为短返回、硬错误原样上抛" {
+test "engine: flushTxPackets：老 sender 下 WouldBlock 收敛为短返回、硬错误原样上抛" {
     var pool: [TX_PKT_BATCH][TX_PKT_SIZE]u8 = undefined;
     @memset(&pool[0], 'a');
     const bufs = [_][]const u8{ pool[0][0..8], pool[1][0..8], pool[2][0..8] };
@@ -3019,7 +3024,7 @@ test "flushTxPackets：老 sender 下 WouldBlock 收敛为短返回、硬错误�
     try std.testing.expectError(error.NetworkUnreachable, flushTxPackets(&boom, dst, &bufs));
 }
 
-test "解析错误分类：未 FIN 的残缺可等待，已 FIN 或其他违例必须给终态" {
+test "engine: 解析错误分类：未 FIN 的残缺可等待，已 FIN 或其他违例必须给终态" {
     // 帧被分包切断 / body 未收全：FIN 之前都是"等一下"，不是畸形
     try std.testing.expect(parseErrorIsIncomplete(error.IncompleteFrame, false));
     try std.testing.expect(parseErrorIsIncomplete(error.UnexpectedEof, false));
@@ -3033,7 +3038,7 @@ test "解析错误分类：未 FIN 的残缺可等待，已 FIN 或其他违例�
     try std.testing.expect(!parseErrorIsIncomplete(error.MissingPseudoHeaderMethod, false));
 }
 
-test "Stateless Reset：enable_stateless_reset=false 时完全不应答" {
+test "engine: Stateless Reset：enable_stateless_reset=false 时完全不应答" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var cfg = Config{};
@@ -3051,7 +3056,7 @@ test "Stateless Reset：enable_stateless_reset=false 时完全不应答" {
     try std.testing.expectEqual(@as(u64, 0), eng.counters.stateless_reset_sent);
 }
 
-test "Ngtcp2Engine structure compilation" {
+test "engine: Ngtcp2Engine structure compilation" {
     // 注意：此测试需要注入 CryptoProvider，在 zlcore 集成测试中验证
     // 此处仅验证引擎结构的编译正确性
     _ = Ngtcp2Engine;

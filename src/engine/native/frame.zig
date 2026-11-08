@@ -603,7 +603,7 @@ pub const FrameIterator = struct {
     }
 };
 
-test "NEW_CONNECTION_ID parsing validates boundaries and preserves following frames" {
+test "frame: NEW_CONNECTION_ID parsing validates boundaries and preserves following frames" {
     const wire = [_]u8{ 0x18, 1, 0, 2, 0xaa, 0xbb } ++ [_]u8{0x42} ** 16 ++ [_]u8{0x01};
     var iter = FrameIterator.init(&wire);
     const frame = (try iter.next()).?.new_connection_id;
@@ -621,7 +621,7 @@ test "NEW_CONNECTION_ID parsing validates boundaries and preserves following fra
     try std.testing.expectEqual(@as(u64, 1), (try retire.next()).?.retire_connection_id);
 }
 
-test "ACK multiple ranges and ECN are retained, invalid ranges are rejected" {
+test "frame: ACK multiple ranges and ECN are retained, invalid ranges are rejected" {
     const testing = std.testing;
     const ranges = [_]AckRange{ .{ .gap = 1, .range_length = 2 }, .{ .gap = 0, .range_length = 1 } };
     var buf: [64]u8 = undefined;
@@ -705,7 +705,7 @@ test "Frame serialization & parsing roundtrip: PING, CRYPTO, STREAM, ACK" {
     try testing.expectEqual(@as(?Frame, null), try iter.next());
 }
 
-test "FrameWriter helper serialization" {
+test "frame: FrameWriter helper serialization" {
     const testing = std.testing;
     var buf: [256]u8 = undefined;
     var pos: usize = 0;
@@ -753,7 +753,7 @@ test "FrameWriter helper serialization" {
     try testing.expectEqual(@as(?Frame, null), try iter.next());
 }
 
-test "MAX_DATA MAX_STREAM_DATA and MAX_STREAMS roundtrip and limits" {
+test "frame: MAX_DATA MAX_STREAM_DATA and MAX_STREAMS roundtrip and limits" {
     const testing = std.testing;
     var buf: [64]u8 = undefined;
     var pos: usize = 0;

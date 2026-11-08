@@ -149,7 +149,7 @@ pub const HttpClient3 = struct {
 // ============================================================================
 // 单元测试
 // ============================================================================
-test "HttpClient3 request encode and response decode roundtrip" {
+test "client: HttpClient3 request encode and response decode roundtrip" {
     const allocator = std.testing.allocator;
 
     var client = HttpClient3.init(allocator);
@@ -192,7 +192,7 @@ test "HttpClient3 request encode and response decode roundtrip" {
     try std.testing.expectEqual(@as(u16, 200), resp.status);
 }
 
-test "HttpClient3 control stream and QPACK stream init" {
+test "client: HttpClient3 control stream and QPACK stream init" {
     const allocator = std.testing.allocator;
     var client = HttpClient3.init(allocator);
 
@@ -217,7 +217,7 @@ test "HttpClient3 control stream and QPACK stream init" {
     try std.testing.expectEqual(@as(u8, 0x03), dec_buf.items[0]);
 }
 
-test "HttpClient3 decodeResponse with DATA and trailers" {
+test "client: HttpClient3 decodeResponse with DATA and trailers" {
     const allocator = std.testing.allocator;
     var client = HttpClient3.init(allocator);
 

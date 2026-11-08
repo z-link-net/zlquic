@@ -338,7 +338,7 @@ test "Huffman encode: 已知向量（RFC 7541 C.4 + aioquic 实发字节）" {
     try std.testing.expectEqualStrings(&path_expect, path);
 }
 
-test "Huffman encode/decode 往返一致（含填充边界与空串）" {
+test "huffman: Huffman encode/decode 往返一致（含填充边界与空串）" {
     const allocator = std.testing.allocator;
     const samples = [_][]const u8{
         "",
@@ -359,7 +359,7 @@ test "Huffman encode/decode 往返一致（含填充边界与空串）" {
     }
 }
 
-test "Huffman encodedLength：压缩与膨胀的实际边界（择优依据）" {
+test "huffman: Huffman encodedLength：压缩与膨胀的实际边界（择优依据）" {
     // 常见头部字面量确实变短：路径/UA/自定义头都是这个量级
     try std.testing.expectEqual(@as(usize, 8), encodedLength("/api/status")); // 11 -> 8
     try std.testing.expectEqual(@as(usize, 11), encodedLength("x-custom-header")); // 15 -> 11
@@ -377,7 +377,7 @@ pub fn decodeHuffmanAlloc(src: []const u8, allocator: std.mem.Allocator) ![]cons
     return out.toOwnedSlice(allocator);
 }
 
-test "Huffman trie build and decode" {
+test "huffman: Huffman trie build and decode" {
     const allocator = std.testing.allocator;
 
     // aioquic 发送的 "/api/status" Huffman 编码字节序列：
@@ -390,7 +390,7 @@ test "Huffman trie build and decode" {
     try std.testing.expectEqualStrings("/api/status", out.items);
 }
 
-test "Huffman decode rejects invalid padding with zeroes" {
+test "huffman: Huffman decode rejects invalid padding with zeroes" {
     const allocator = std.testing.allocator;
 
     // 原始 "/api/status" 最后一个字节是 0x1f (0001 1111)，后 5 位是全 1 的有效 padding

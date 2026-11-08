@@ -270,7 +270,7 @@ fn c_malloc(size: usize) ?*anyopaque {
 // 单元测试：createAeadCtx shim + createAeadCtxAlgo 严格长度校验
 // ============================================================================
 
-test "createAeadCtxAlgo fails closed on key length mismatch" {
+test "crypto: createAeadCtxAlgo fails closed on key length mismatch" {
     var provider_buf: [1]u8 = .{0};
     // 仅覆盖 createAeadCtxAlgo 走到的 vtable 槽位：aeadCreate + aeadDestroy；
     // 其余槽位保持 dummy（不会被调用；测试路径里 key 长度不匹配会在 aeadCreate 前直接 return null）。

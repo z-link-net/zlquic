@@ -587,7 +587,7 @@ pub const Connection = struct {
 // ============================================================================
 // 单元测试
 // ============================================================================
-test "Connection and Stream lifecycle" {
+test "connection: Connection and Stream lifecycle" {
     const allocator = std.testing.allocator;
     const cid = ConnectionId.init("test_cid_001");
     const addr = RemoteAddr{ .ip = 0x7F000001, .port = 8080 };
@@ -619,7 +619,7 @@ test "Connection and Stream lifecycle" {
     try std.testing.expect(conn.getStream(0) == null);
 }
 
-test "Connection stream pool recycling" {
+test "connection: Connection stream pool recycling" {
     const allocator = std.testing.allocator;
     const cid = ConnectionId.init("test_cid_pool");
     const addr = RemoteAddr{ .ip = 0x7F000001, .port = 443 };
@@ -649,7 +649,7 @@ test "Connection stream pool recycling" {
     try std.testing.expectEqual(@as(usize, 0), s4.getPendingTxData().len);
 }
 
-test "Connection state machine six states transitions and fail-closed checks" {
+test "connection: Connection state machine six states transitions and fail-closed checks" {
     const allocator = std.testing.allocator;
     const cid = ConnectionId.init("test_cid_fsm");
     const addr = RemoteAddr{ .ip = 0x7F000001, .port = 443 };
@@ -676,7 +676,7 @@ test "Connection state machine six states transitions and fail-closed checks" {
     try std.testing.expectError(error.InvalidStateTransition, conn.transitionTo(.handshaking, now));
 }
 
-test "Connection timer PTO and idle timeout drivers" {
+test "connection: Connection timer PTO and idle timeout drivers" {
     const allocator = std.testing.allocator;
     const cid = ConnectionId.init("test_cid_timer");
     const addr = RemoteAddr{ .ip = 0x7F000001, .port = 443 };
@@ -712,7 +712,7 @@ test "Connection timer PTO and idle timeout drivers" {
     try std.testing.expectEqual(ConnectionState.closed, conn.state);
 }
 
-test "Connection draining 3*PTO quiet destruction" {
+test "connection: Connection draining 3*PTO quiet destruction" {
     const allocator = std.testing.allocator;
     const cid = ConnectionId.init("test_cid_drain");
     const addr = RemoteAddr{ .ip = 0, .port = 0 };
@@ -735,7 +735,7 @@ test "Connection draining 3*PTO quiet destruction" {
     try std.testing.expectEqual(ConnectionState.closed, conn.state);
 }
 
-test "drainH3PendingStreams 不泄漏缓冲区（双缓冲容量复用）" {
+test "connection: drainH3PendingStreams 不泄漏缓冲区（双缓冲容量复用）" {
     // 1000 轮 mark→drain→finish：任何一轮丢弃缓冲都会被 testing.allocator 报为泄漏
     const conn = try Connection.init(
         std.testing.allocator,
@@ -762,7 +762,7 @@ test "drainH3PendingStreams 不泄漏缓冲区（双缓冲容量复用）" {
     }
 }
 
-test "mark* 入队失败不得置 flag（否则该流永久失联）" {
+test "connection: mark* 入队失败不得置 flag（否则该流永久失联）" {
     const conn = try Connection.init(
         std.testing.allocator,
         .{ .len = 8, .data = [_]u8{1} ** 20 },

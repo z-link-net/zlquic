@@ -256,7 +256,7 @@ pub const Header = union(enum) {
     }
 };
 
-test "VarInt RFC 9000 §16 roundtrip and limits" {
+test "packet: VarInt RFC 9000 §16 roundtrip and limits" {
     const testing = std.testing;
     var buf: [8]u8 = undefined;
 
@@ -288,14 +288,14 @@ test "VarInt RFC 9000 §16 roundtrip and limits" {
     try testing.expectError(error.ValueTooLarge, VarInt.encode(VarInt.MAX + 1, &buf));
 }
 
-test "PacketNumber reconstruction RFC 9000 Appendix A" {
+test "packet: PacketNumber reconstruction RFC 9000 Appendix A" {
     const testing = std.testing;
     // Expected PN = 0xa82f30ea, decoded 16-bit truncated PN = 0x9b32 -> reconstructed = 0xa82f9b32
     const reconstructed = PacketNumber.decode(0xa82f30e9, 0x9b32, 16);
     try testing.expectEqual(@as(u64, 0xa82f9b32), reconstructed);
 }
 
-test "Long Header raw parse (Initial packet)" {
+test "packet: Long Header raw parse (Initial packet)" {
     const testing = std.testing;
     // Construct valid Initial header
     var raw_pkt: [64]u8 = undefined;
@@ -354,7 +354,7 @@ fn goldenInitialLike(first: u8) [25]u8 {
     return b;
 }
 
-test "T1b 跨仓 golden：zlquic Header.parseRaw 对锁定向量的判定" {
+test "packet: T1b 跨仓 golden：zlquic Header.parseRaw 对锁定向量的判定" {
     const testing = std.testing;
 
     // long-parse：三型共用同一 dcid/scid，仅首字节 type 位不同。

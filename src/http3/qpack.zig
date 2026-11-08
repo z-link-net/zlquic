@@ -9,6 +9,7 @@
 const std = @import("std");
 const huffman = @import("huffman.zig");
 pub const qpack_dyn = @import("qpack_dyn.zig");
+const swallowed = @import("../swallowed.zig");
 pub const DynTable = qpack_dyn.DynTable;
 
 pub const Header = struct {
@@ -347,10 +348,14 @@ pub fn decodeHeadersWithDyn(
 
     // 性能优化：为高频请求解析预分配初始容量，避免 1->2->4->8->16 逐级重新分配与内存拷贝
     if (out_headers.capacity == 0) {
-        out_headers.ensureTotalCapacity(allocator, 16) catch {};
+        out_headers.ensureTotalCapacity(allocator, 16) catch {
+            swallowed.note(.qpack_alloc);
+        };
     }
     if (allocated_strings.capacity == 0) {
-        allocated_strings.ensureTotalCapacity(allocator, 8) catch {};
+        allocated_strings.ensureTotalCapacity(allocator, 8) catch {
+            swallowed.note(.qpack_alloc);
+        };
     }
 
     while (offset < data.len) {
@@ -585,12 +590,12 @@ fn freeOwnedStrings(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(
     list.deinit(allocator);
 }
 
-test "QPACK static entry exact match" {
+test "qpack: QPACK static entry exact match" {
     const res = findStaticEntry(":method", "GET");
     try std.testing.expectEqual(@as(?usize, 17), res.exact);
 }
 
-test "QPACK encode and decode roundtrip" {
+test "qpack: QPACK encode and decode roundtrip" {
     const allocator = std.testing.allocator;
     const headers = [_]Header{
         .{ .name = ":method", .value = "GET" },
@@ -622,7 +627,7 @@ test "QPACK encode and decode roundtrip" {
     }
 }
 
-test "QPACK 发送侧逐字段择优 Huffman：H 位与净收益" {
+test "qpack: QPACK 发送侧逐字段择优 Huffman：H 位与净收益" {
     // 这条用例锚定"择优"的两个方向：ASCII 字面量确实压短并置 H=1；
     // 多字节 UTF-8 会膨胀，必须保持原文 H=0（否则对端解出来的字节和发送侧语义不一致、且白白多耗带宽）。
     const allocator = std.testing.allocator;
@@ -671,7 +676,7 @@ test "QPACK 发送侧逐字段择优 Huffman：H 位与净收益" {
     }
 }
 
-test "QPACK static table all 99 entries full coverage" {
+test "qpack: QPACK static table all 99 entries full coverage" {
     for (STATIC_TABLE, 0..) |entry, idx| {
         const res = findStaticEntry(entry.name, entry.value);
         try std.testing.expect(res.name_only != null);
@@ -683,7 +688,7 @@ test "QPACK static table all 99 entries full coverage" {
     }
 }
 
-test "QPACK findStaticEntry critical entries and newly mapped prefixes" {
+test "qpack: QPACK findStaticEntry critical entries and newly mapped prefixes" {
     // 验证先前缺失的前缀与关键条目
     const ua = findStaticEntry("user-agent", "");
     try std.testing.expectEqual(@as(?usize, 95), ua.name_only);
@@ -713,7 +718,7 @@ test "QPACK findStaticEntry critical entries and newly mapped prefixes" {
     try std.testing.expectEqual(@as(?usize, 97), xfo.exact);
 }
 
-test "QPACK full 99-entry encode/decode roundtrip (wire format)" {
+test "qpack: QPACK full 99-entry encode/decode roundtrip (wire format)" {
     // 覆盖静态表每一项，验证 6-bit prefix 边界 62/63 与 varint 续接分支
     // 都对称可逆；P1 bug 曾在此处漏测（idx 63+ 编码溢出后解码不消费续字节）。
     const allocator = std.testing.allocator;
@@ -741,7 +746,7 @@ test "QPACK full 99-entry encode/decode roundtrip (wire format)" {
     }
 }
 
-test "QPACK 6-bit prefix boundary idx=62/63/64 wire bytes" {
+test "qpack: QPACK 6-bit prefix boundary idx=62/63/64 wire bytes" {
     // 明确锚定 RFC 9204 §4.5.2 的溢出边界：
     //   idx < 63  → 单字节 0xC0 | idx
     //   idx == 63 → 0xFF 0x00 (varint 0)
@@ -803,7 +808,7 @@ test "QPACK 6-bit prefix boundary idx=62/63/64 wire bytes" {
     }
 }
 
-test "QPACK decodeHeaders rejects over-large static index (idx >= 99)" {
+test "qpack: QPACK decodeHeaders rejects over-large static index (idx >= 99)" {
     const allocator = std.testing.allocator;
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
@@ -814,7 +819,7 @@ test "QPACK decodeHeaders rejects over-large static index (idx >= 99)" {
     try std.testing.expectError(error.InvalidStaticIndex, decodeHeaders(&bad, &decoded, &owned, allocator));
 }
 
-test "QPACK decodeHeaders rejects invalid instruction fail-closed" {
+test "qpack: QPACK decodeHeaders rejects invalid instruction fail-closed" {
     const allocator = std.testing.allocator;
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
@@ -826,7 +831,7 @@ test "QPACK decodeHeaders rejects invalid instruction fail-closed" {
     try std.testing.expectError(error.InvalidQpackInstruction, decodeHeaders(&invalid_data, &decoded, &owned, allocator));
 }
 
-test "QPACK decodeHeadersWithDyn rejects dynamic index without dyn_table (fail-closed)" {
+test "qpack: QPACK decodeHeadersWithDyn rejects dynamic index without dyn_table (fail-closed)" {
     const allocator = std.testing.allocator;
     var decoded: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer decoded.deinit(allocator);
@@ -839,7 +844,7 @@ test "QPACK decodeHeadersWithDyn rejects dynamic index without dyn_table (fail-c
     try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&dyn_data, &decoded, &owned, allocator, null));
 }
 
-test "QPACK decodeHeadersWithDyn with dynamic table" {
+test "qpack: QPACK decodeHeadersWithDyn with dynamic table" {
     const allocator = std.testing.allocator;
     var dyn_table = DynTable.init(allocator);
     defer dyn_table.deinit();
@@ -945,11 +950,11 @@ test "QPACK decodeHeadersWithDyn RIC prefix: 127 vs 255" {
     try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&data_255, &decoded2, &owned2, allocator, null));
 }
 
-test "QPACK continuation integer overflow is rejected" {
+test "qpack: QPACK continuation integer overflow is rejected" {
     try std.testing.expectError(error.IntegerOverflow, decodeVarInt(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f }));
 }
 
-test "QPACK literal name standard wire and following field" {
+test "qpack: QPACK literal name standard wire and following field" {
     const allocator = std.testing.allocator;
     var wire: std.ArrayListUnmanaged(u8) = .empty;
     defer wire.deinit(allocator);
@@ -970,7 +975,7 @@ test "QPACK literal name standard wire and following field" {
     try std.testing.expectEqualStrings("GET", decoded.items[1].value);
 }
 
-test "QPACK literal name three bit length boundaries" {
+test "qpack: QPACK literal name three bit length boundaries" {
     const allocator = std.testing.allocator;
     for ([_]usize{ 1, 6, 7, 8, 134, 135 }) |len| {
         var name: [135]u8 = undefined;
@@ -992,7 +997,7 @@ test "QPACK literal name three bit length boundaries" {
     }
 }
 
-test "QPACK literal name Huffman standard bytes and truncation" {
+test "qpack: QPACK literal name Huffman standard bytes and truncation" {
     const allocator = std.testing.allocator;
     // RFC 7541 Huffman representation of www.example.com, embedded in QPACK.
     const wire = [_]u8{ 0, 0, 0x2f, 5, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff, 0, 0xd1 };
@@ -1011,7 +1016,7 @@ test "QPACK literal name Huffman standard bytes and truncation" {
     try std.testing.expectError(error.UnexpectedEof, decodeHeaders(wire[0..8], &truncated, &truncated_owned, allocator));
 }
 
-test "QPACK RFC 9204 required count wrapping and base references" {
+test "qpack: QPACK RFC 9204 required count wrapping and base references" {
     const a = std.testing.allocator;
     var table = DynTable.initWithLimit(a, 100);
     defer table.deinit();

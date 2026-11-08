@@ -277,7 +277,7 @@ fn decodeString(data: []const u8, start: usize, allocator: std.mem.Allocator, al
 // ============================================================================
 // 单元测试
 // ============================================================================
-test "DynTable insert and lookup" {
+test "qpack_dyn: DynTable insert and lookup" {
     var dt = DynTable.init(std.testing.allocator);
     defer dt.deinit();
     try dt.insert("content-type", "application/json");
@@ -288,7 +288,7 @@ test "DynTable insert and lookup" {
     try std.testing.expectEqualStrings("application/json", entry.value);
 }
 
-test "DynTable RIC=0 means no dynamic dependency" {
+test "qpack_dyn: DynTable RIC=0 means no dynamic dependency" {
     const ric = try DynTable.decodeRequiredInsertCount(&[_]u8{ 0x00, 0x00 });
     try std.testing.expectEqual(@as(u64, 0), ric.ric);
     var dt = DynTable.init(std.testing.allocator);
@@ -296,7 +296,7 @@ test "DynTable RIC=0 means no dynamic dependency" {
     try std.testing.expect(dt.canDecode(0));
 }
 
-test "DynTable eviction on capacity exceeded" {
+test "qpack_dyn: DynTable eviction on capacity exceeded" {
     var dt = DynTable.init(std.testing.allocator);
     defer dt.deinit();
     dt.max_capacity = 100; // 很小，只能容纳 2-3 个条目
@@ -310,7 +310,7 @@ test "DynTable eviction on capacity exceeded" {
     try std.testing.expectEqualStrings("c", e.name);
 }
 
-test "DynTable feedEncoderStream with literal name insert" {
+test "qpack_dyn: DynTable feedEncoderStream with literal name insert" {
     var dt = DynTable.init(std.testing.allocator);
     defer dt.deinit();
     // RFC 9204 §4.3.3: 01H + 5-bit Name Length (010_00001 = 0x41) + name "x" + 00000001 (0x01) + value "y"
@@ -323,7 +323,7 @@ test "DynTable feedEncoderStream with literal name insert" {
     try std.testing.expectEqualStrings("y", e.value);
 }
 
-test "DynTable feedEncoderStream duplicate instruction" {
+test "qpack_dyn: DynTable feedEncoderStream duplicate instruction" {
     var dt = DynTable.init(std.testing.allocator);
     defer dt.deinit();
     try dt.insert("host", "example.com");
@@ -344,7 +344,7 @@ test "DynTable feedEncoderStream duplicate instruction" {
     try std.testing.expectEqual(@as(u64, 3), dt.insert_count);
 }
 
-test "encoder capacity respects advertised limit without narrowing overflow" {
+test "qpack_dyn: encoder capacity respects advertised limit without narrowing overflow" {
     const testing = std.testing;
     var dt = DynTable.initWithLimit(testing.allocator, 64);
     defer dt.deinit();
@@ -363,7 +363,7 @@ test "encoder capacity respects advertised limit without narrowing overflow" {
     try testing.expect(dt.lookup(0) == null);
 }
 
-test "zero advertised qpack capacity rejects any positive capacity" {
+test "qpack_dyn: zero advertised qpack capacity rejects any positive capacity" {
     const testing = std.testing;
     var dt = DynTable.initWithLimit(testing.allocator, 0);
     defer dt.deinit();
@@ -372,7 +372,7 @@ test "zero advertised qpack capacity rejects any positive capacity" {
     try testing.expectEqual(@as(u32, 0), dt.max_capacity);
 }
 
-test "oversized insert fails without mutating table" {
+test "qpack_dyn: oversized insert fails without mutating table" {
     var table = DynTable.initWithLimit(std.testing.allocator, 64);
     defer table.deinit();
     table.max_capacity = 64;
@@ -382,7 +382,7 @@ test "oversized insert fails without mutating table" {
     try std.testing.expectEqualStrings("a", table.lookup(0).?.name);
 }
 
-test "encoded required insert count uses eight bit prefix" {
+test "qpack_dyn: encoded required insert count uses eight bit prefix" {
     const direct = try DynTable.decodeRequiredInsertCount(&.{ 127, 0 });
     try std.testing.expectEqual(@as(u64, 127), direct.ric);
     try std.testing.expectEqual(@as(usize, 1), direct.next);

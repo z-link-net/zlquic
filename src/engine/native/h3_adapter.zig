@@ -68,7 +68,7 @@ pub const NativeH3Handler = struct {
     }
 };
 
-test "NativeH3Handler request parsing and response building" {
+test "h3_adapter: NativeH3Handler request parsing and response building" {
     const testing = std.testing;
     var handler = NativeH3Handler.init(testing.allocator);
 
@@ -113,7 +113,7 @@ test "NativeH3Handler request parsing and response building" {
     try testing.expectEqual(@as(u8, @intCast(http3.FrameType.HEADERS)), resp_arr.items[0]);
 }
 
-test "NativeH3Handler waits for complete FIN and owns request body" {
+test "h3_adapter: NativeH3Handler waits for complete FIN and owns request body" {
     const testing = std.testing;
     var handler = NativeH3Handler.init(testing.allocator);
     const stream = try stream_mod.Stream.init(testing.allocator, 0);
@@ -150,7 +150,7 @@ test "NativeH3Handler waits for complete FIN and owns request body" {
     try testing.expectEqualStrings("POST", req.method);
 }
 
-test "NativeH3Handler rejects incomplete frame at FIN" {
+test "h3_adapter: NativeH3Handler rejects incomplete frame at FIN" {
     const testing = std.testing;
     var handler = NativeH3Handler.init(testing.allocator);
     const stream = try stream_mod.Stream.init(testing.allocator, 0);

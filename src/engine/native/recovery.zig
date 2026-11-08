@@ -366,7 +366,7 @@ pub const SentPacketTracker = struct {
     }
 };
 
-test "RttEstimator initialization, update and PTO computation" {
+test "recovery: RttEstimator initialization, update and PTO computation" {
     const testing = std.testing;
     var rtt = RttEstimator{};
 
@@ -392,7 +392,7 @@ test "RttEstimator initialization, update and PTO computation" {
     try testing.expectEqual(@as(u64, 120_000_000), pto_hs);
 }
 
-test "RttEstimator ignores ack_delay before handshake confirmed (RFC 9002 5.3)" {
+test "recovery: RttEstimator ignores ack_delay before handshake confirmed (RFC 9002 5.3)" {
     const testing = std.testing;
     var rtt = RttEstimator{};
     rtt.update(40_000_000, 0, true); // 首样本：min_rtt = 40ms
@@ -410,7 +410,7 @@ test "RttEstimator ignores ack_delay before handshake confirmed (RFC 9002 5.3)" 
     try testing.expectEqual(@as(u64, 100_000_000), rtt2.latest_rtt); // latest_rtt 存原始样本，不被 delay 修改
 }
 
-test "SentPacketTracker sent, ack, and packet threshold loss detection" {
+test "recovery: SentPacketTracker sent, ack, and packet threshold loss detection" {
     const testing = std.testing;
     var tracker = SentPacketTracker{};
 
@@ -435,7 +435,7 @@ test "SentPacketTracker sent, ack, and packet threshold loss detection" {
     try testing.expect(res.lost_packets >= 2);
 }
 
-test "ACK ranges confirm discontiguous packets and report actual lost send time" {
+test "recovery: ACK ranges confirm discontiguous packets and report actual lost send time" {
     const testing = std.testing;
     var tracker = SentPacketTracker{};
     for (0..8) |pn| {
@@ -461,7 +461,7 @@ test "ACK ranges confirm discontiguous packets and report actual lost send time"
     try testing.expectEqual(before, tracker.bytes_in_flight);
 }
 
-test "ACK interval decoding validates all ranges before returning" {
+test "recovery: ACK interval decoding validates all ranges before returning" {
     var ack = frame.Frame.AckFrame{ .largest_acknowledged = 10, .ack_delay = 0, .first_ack_range = 1, .range_count = 2 };
     ack.ranges[0] = .{ .gap = 1, .range_length = 2 };
     ack.ranges[1] = .{ .gap = 0, .range_length = 1 };
@@ -474,7 +474,7 @@ test "ACK interval decoding validates all ranges before returning" {
     try std.testing.expectError(error.InvalidAckRange, decodeAckRanges(ack));
 }
 
-test "sent-number history rejects ACK of uncommitted and skipped packets" {
+test "recovery: sent-number history rejects ACK of uncommitted and skipped packets" {
     var history = SentNumberHistory{};
     try history.canRecord(0);
     try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 0, .high = 0 }}));
@@ -494,7 +494,7 @@ test "sent-number history rejects ACK of uncommitted and skipped packets" {
     try history.validateAck(&.{ .{ .low = 3, .high = 3 }, .{ .low = 5, .high = 5 } });
 }
 
-test "sent-number history refuses a gap before bounded storage is exhausted" {
+test "recovery: sent-number history refuses a gap before bounded storage is exhausted" {
     var history = SentNumberHistory{};
     for (0..64) |i| try history.record(@as(u64, @intCast(i)) * 2 + 1);
     try std.testing.expectError(error.SentNumberHistoryFull, history.canRecord(129));
@@ -502,7 +502,7 @@ test "sent-number history refuses a gap before bounded storage is exhausted" {
     try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 126, .high = 128 }}));
 }
 
-test "rx packet-number ranges merge and round-trip through ACK codec" {
+test "recovery: rx packet-number ranges merge and round-trip through ACK codec" {
     var rx = frame.RxPacketRanges{};
     // 乱序/重复插入：期望合并为 [0,2] [5,6] [10,10]
     for ([_]u64{ 0, 5, 10, 1, 6, 2, 5, 10 }) |pn| rx.insert(pn);
@@ -535,7 +535,7 @@ test "rx packet-number ranges merge and round-trip through ACK codec" {
     _ = try iter2.next();
 }
 
-test "time threshold uses latest RTT and one millisecond granularity" {
+test "recovery: time threshold uses latest RTT and one millisecond granularity" {
     const testing = std.testing;
     const ack = frame.Frame.AckFrame{ .largest_acknowledged = 1, .ack_delay = 0, .first_ack_range = 0 };
     var rising = SentPacketTracker{};
@@ -553,7 +553,7 @@ test "time threshold uses latest RTT and one millisecond granularity" {
     try testing.expectEqual(@as(u32, 1), minimum.onAckFrame(ack, 1_000_000, 1, 1).lost_packets);
 }
 
-test "loss timer expires without another ACK and excludes newer packet numbers" {
+test "recovery: loss timer expires without another ACK and excludes newer packet numbers" {
     const testing = std.testing;
     var tracker = SentPacketTracker{};
     try tracker.onPacketSent(.{ .packet_number = 0, .time_sent_ns = 0, .bytes_sent = 100 });
@@ -571,7 +571,7 @@ test "loss timer expires without another ACK and excludes newer packet numbers" 
     try testing.expectEqual(@as(u32, 0), tracker.detectLost(99_000_000, 8_000_000, 8_000_000).lost_packets);
 }
 
-test "loss timer uses highest ACK across reordered ACK frames" {
+test "recovery: loss timer uses highest ACK across reordered ACK frames" {
     const testing = std.testing;
     var tracker = SentPacketTracker{};
     try tracker.onPacketSent(.{ .packet_number = 1, .time_sent_ns = 0, .bytes_sent = 100 });
@@ -582,7 +582,7 @@ test "loss timer uses highest ACK across reordered ACK frames" {
     try testing.expectEqualSlices(u64, &.{1}, tracker.detectLost(9_000_000, 8_000_000, 8_000_000).lostPnSlice());
 }
 
-test "tracker full preserves outstanding packets and permits reuse after ACK" {
+test "recovery: tracker full preserves outstanding packets and permits reuse after ACK" {
     var tracker = SentPacketTracker{};
     for (0..MAX_TRACKED_PACKETS) |i| try tracker.onPacketSent(.{ .packet_number = i, .bytes_sent = 1200 });
     try std.testing.expectError(error.TrackerFull, tracker.onPacketSent(.{ .packet_number = MAX_TRACKED_PACKETS, .bytes_sent = 1200 }));

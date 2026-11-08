@@ -678,7 +678,7 @@ pub fn fillRandomBestEffort(buf: []u8) bool {
 // ============================================================================
 // 单元测试
 // ============================================================================
-test "fillRandom 填满请求长度且跨调用不复用同一字节" {
+test "crypto_provider: fillRandom 填满请求长度且跨调用不复用同一字节" {
     // 旧实现丢弃 getrandom 返回值：短读时尾部保持未初始化。用整段哨兵值锁定
     // "缓冲区每个位置都必须被改写"（32 字节全同的概率约 2^-220，不会造成 flaky）。
     var a: [32]u8 = [_]u8{0xA5} ** 32;
@@ -695,7 +695,7 @@ test "fillRandom 填满请求长度且跨调用不复用同一字节" {
     try std.testing.expect(!std.mem.allEqual(u8, &c, 0xEE));
 }
 
-test "DefaultCryptoProvider RFC 9001 Appendix A Initial Secrets Vector" {
+test "crypto_provider: DefaultCryptoProvider RFC 9001 Appendix A Initial Secrets Vector" {
     const allocator = std.testing.allocator;
     var dcp = DefaultCryptoProvider.init(allocator);
     const provider = dcp.provider();
@@ -771,7 +771,7 @@ test "DefaultCryptoProvider RFC 9001 Appendix A Initial Secrets Vector" {
     try std.testing.expect(std.mem.allEqual(u8, &sec.server_hp, 0));
 }
 
-test "DefaultCryptoProvider AEAD and HP mask roundtrip" {
+test "crypto_provider: DefaultCryptoProvider AEAD and HP mask roundtrip" {
     const allocator = std.testing.allocator;
     var dcp = DefaultCryptoProvider.init(allocator);
     const provider = dcp.provider();
@@ -813,7 +813,7 @@ test "DefaultCryptoProvider AEAD and HP mask roundtrip" {
 // 参考：NIST SP 800-38D Appendix C.3 Test Case 2/3；FIPS-197 C.1 AES-128 ECB
 // ============================================================================
 
-test "DefaultCryptoProvider AES-128-GCM NIST SP 800-38D KAT Case 2 (empty PT)" {
+test "crypto_provider: DefaultCryptoProvider AES-128-GCM NIST SP 800-38D KAT Case 2 (empty PT)" {
     const allocator = std.testing.allocator;
     var dcp = DefaultCryptoProvider.init(allocator);
     const provider = dcp.provider();
@@ -837,7 +837,7 @@ test "DefaultCryptoProvider AES-128-GCM NIST SP 800-38D KAT Case 2 (empty PT)" {
     try std.testing.expectEqualSlices(u8, &expected_tag, out[0..16]);
 }
 
-test "DefaultCryptoProvider AES-128-GCM NIST SP 800-38D KAT Case 3 (16B zero PT)" {
+test "crypto_provider: DefaultCryptoProvider AES-128-GCM NIST SP 800-38D KAT Case 3 (16B zero PT)" {
     const allocator = std.testing.allocator;
     var dcp = DefaultCryptoProvider.init(allocator);
     const provider = dcp.provider();
@@ -869,7 +869,7 @@ test "DefaultCryptoProvider AES-128-GCM NIST SP 800-38D KAT Case 3 (16B zero PT)
     try std.testing.expectEqualSlices(u8, &pt, back[0..16]);
 }
 
-test "DefaultCryptoProvider AES-128-GCM 与 std.crypto 差分一致（覆盖 0..64B PT/AAD 长度）" {
+test "crypto_provider: DefaultCryptoProvider AES-128-GCM 与 std.crypto 差分一致（覆盖 0..64B PT/AAD 长度）" {
     // 用 std 的参考实现对拍我们的手工实现，锁定 Ghash/CTR/tag 组合的位级一致
     const allocator = std.testing.allocator;
     var dcp = DefaultCryptoProvider.init(allocator);
@@ -915,7 +915,7 @@ test "DefaultCryptoProvider AES-128-GCM 与 std.crypto 差分一致（覆盖 0..
     }
 }
 
-test "DefaultCryptoProvider HP mask FIPS-197 zero-key AES-128 ECB" {
+test "crypto_provider: DefaultCryptoProvider HP mask FIPS-197 zero-key AES-128 ECB" {
     // AES-128 ECB, key=0^16, block=0^16 → 66e94bd4 ef8a2c3b 884cfa59 ca342b2e
     // HP mask 取前 5 字节：66 e9 4b d4 ef
     const allocator = std.testing.allocator;
@@ -934,7 +934,7 @@ test "DefaultCryptoProvider HP mask FIPS-197 zero-key AES-128 ECB" {
     try std.testing.expectEqualSlices(u8, &expected, &mask);
 }
 
-test "DefaultCryptoProvider AEAD 解密错误 tag 必须 fail-closed" {
+test "crypto_provider: DefaultCryptoProvider AEAD 解密错误 tag 必须 fail-closed" {
     const allocator = std.testing.allocator;
     var dcp = DefaultCryptoProvider.init(allocator);
     const provider = dcp.provider();

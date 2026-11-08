@@ -736,7 +736,7 @@ pub const NewReno = struct {
     }
 };
 
-test "NewReno mode slow start, congestion avoidance, loss recovery and pacing" {
+test "congestion: NewReno mode slow start, congestion avoidance, loss recovery and pacing" {
     const testing = std.testing;
     var cc = CongestionController.init(.reno, 1200);
 
@@ -764,7 +764,7 @@ test "NewReno mode slow start, congestion avoidance, loss recovery and pacing" {
     try testing.expect(pacing > 0 and pacing < 50_000_000);
 }
 
-test "Cubic mode slow start, loss recovery, cubic window calculation and pacing" {
+test "congestion: Cubic mode slow start, loss recovery, cubic window calculation and pacing" {
     const testing = std.testing;
     var cc = CongestionController.init(.cubic, 1200);
 
@@ -796,7 +796,7 @@ test "Cubic mode slow start, loss recovery, cubic window calculation and pacing"
     try testing.expect(pacing > 0);
 }
 
-test "congestion recovery uses lost packet send time" {
+test "congestion: congestion recovery uses lost packet send time" {
     const testing = std.testing;
     var cc = CongestionController.init(.reno, 1200);
     cc.onCongestionEvent(100, 0, 0, 0);
@@ -807,7 +807,7 @@ test "congestion recovery uses lost packet send time" {
     try testing.expectEqual(@as(usize, 3000), cc.congestion_window);
 }
 
-test "BBR startup grows cwnd per ACK and ignores loss window halving" {
+test "congestion: BBR startup grows cwnd per ACK and ignores loss window halving" {
     const testing = std.testing;
     var cc = CongestionController.init(.bbr, 1200);
 
@@ -844,7 +844,7 @@ test "BBR startup grows cwnd per ACK and ignores loss window halving" {
     try testing.expect(pacing < 1_000_000);
 }
 
-test "BBR ProbeRTT entered after 10 seconds caps cwnd at 4 datagrams" {
+test "congestion: BBR ProbeRTT entered after 10 seconds caps cwnd at 4 datagrams" {
     const testing = std.testing;
     var cc = CongestionController.init(.bbr, 1200);
     var now: u64 = 1_000_000;
@@ -875,7 +875,7 @@ test "BBR ProbeRTT entered after 10 seconds caps cwnd at 4 datagrams" {
     try testing.expectEqual(BbrMode.probe_bw, cc.bbr_mode);
 }
 
-test "BBRv2 startup loss enters recover without halving, then recovers to ProbeBW" {
+test "congestion: BBRv2 startup loss enters recover without halving, then recovers to ProbeBW" {
     const testing = std.testing;
     var cc = CongestionController.init(.bbr2, 1200);
     var now: u64 = 1_000_000;
@@ -915,7 +915,7 @@ test "BBRv2 startup loss enters recover without halving, then recovers to ProbeB
     try testing.expectEqual(BbrMode.probe_bw, cc.bbr_mode);
 }
 
-test "BBRv2 per-round loss rate is EWMA smoothed in permille" {
+test "congestion: BBRv2 per-round loss rate is EWMA smoothed in permille" {
     const testing = std.testing;
     var cc = CongestionController.init(.bbr2, 1200);
     var now: u64 = 1_000_000;
@@ -938,7 +938,7 @@ test "BBRv2 per-round loss rate is EWMA smoothed in permille" {
     try testing.expect(cc.bbr_round_lost_pkts == 0); // 轮结束计数器清零
 }
 
-test "BBRv3 loss in ProbeBW stays in ProbeBW with inflight_hi bound and cruise gain" {
+test "congestion: BBRv3 loss in ProbeBW stays in ProbeBW with inflight_hi bound and cruise gain" {
     const testing = std.testing;
     var cc = CongestionController.init(.bbr3, 1200);
     var now: u64 = 1_000_000;
@@ -977,7 +977,7 @@ test "BBRv3 loss in ProbeBW stays in ProbeBW with inflight_hi bound and cruise g
     try testing.expectEqual(@as(usize, 8000), cc.ssthresh); // 单调收紧后 ssthresh 同步
 }
 
-test "BBRv3 ProbeRTT cwnd is min(4 datagrams, BDP)" {
+test "congestion: BBRv3 ProbeRTT cwnd is min(4 datagrams, BDP)" {
     const testing = std.testing;
     var cc = CongestionController.init(.bbr3, 1200);
     var now: u64 = 10_000_000;
@@ -1007,7 +1007,7 @@ fn testBbrAck(cc: *CongestionController, bytes: usize, now: u64, rtt: u64) void 
     cc.onPacketAcked(bytes, now, rtt);
 }
 
-test "delivery sampler bounds compressed delayed ACK by send interval" {
+test "congestion: delivery sampler bounds compressed delayed ACK by send interval" {
     var sampler = DeliverySampler{};
     _ = sampler.sent(0, 0, 1200, false);
     const second = sampler.sent(10_000_000, 1200, 1200, false);
@@ -1021,7 +1021,7 @@ test "delivery sampler bounds compressed delayed ACK by send interval" {
     try std.testing.expect(compressed.rate <= 240_000);
 }
 
-test "delivery sampling ignores lower application limited bandwidth and legacy ACK estimates" {
+test "congestion: delivery sampling ignores lower application limited bandwidth and legacy ACK estimates" {
     var cc = CongestionController.init(.bbr, 1200);
     const full = cc.delivery.sent(0, 0, 1200, false);
     cc.onPacketAckedWithDelivery(1200, 1_000_000, 1_000_000, 1_000_000, full);
@@ -1033,7 +1033,7 @@ test "delivery sampling ignores lower application limited bandwidth and legacy A
     try std.testing.expectEqual(bandwidth, cc.bbrGetBtlBw());
 }
 
-test "delivery sampler reordered ACKs and invalid clocks are bounded" {
+test "congestion: delivery sampler reordered ACKs and invalid clocks are bounded" {
     var sampler = DeliverySampler{};
     const old = sampler.sent(10, 0, 1200, false);
     const newer = sampler.sent(20, 1200, 1200, false);
@@ -1044,7 +1044,7 @@ test "delivery sampler reordered ACKs and invalid clocks are bounded" {
     try std.testing.expect(sampler.acked(1, null, 201) == null);
 }
 
-test "delivery rounds use global delivered snapshots across packet number spaces" {
+test "congestion: delivery rounds use global delivered snapshots across packet number spaces" {
     var cc = CongestionController.init(.bbr, 1200);
     // Initial and Handshake both start at PN zero, but share delivery accounting.
     const initial = cc.delivery.sent(0, 0, 1200, false);
@@ -1059,7 +1059,7 @@ test "delivery rounds use global delivered snapshots across packet number spaces
     try std.testing.expectEqual(@as(u64, 3600), cc.delivery.delivered);
 }
 
-test "delivery ACK retains CUBIC smoothed RTT and BBR latest RTT semantics" {
+test "congestion: delivery ACK retains CUBIC smoothed RTT and BBR latest RTT semantics" {
     var legacy = CongestionController.init(.cubic, 1200);
     legacy.state = .congestion_avoidance;
     legacy.epoch_start_time_ns = 1;

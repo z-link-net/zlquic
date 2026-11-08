@@ -329,7 +329,7 @@ pub const PortTemplates = struct {
     }
 };
 
-test "PortTemplates 按端口生成 alt-svc 且与通用编码路径字节一致" {
+test "server: PortTemplates 按端口生成 alt-svc 且与通用编码路径字节一致" {
     const allocator = std.testing.allocator;
     const tpl = PortTemplates.init(4433);
 
@@ -881,7 +881,7 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
 // ============================================================================
 // 单元测试
 // ============================================================================
-test "parseRequest 多 DATA 帧必须全量拼接，且不丢 trailers/帧序违例" {
+test "server: parseRequest 多 DATA 帧必须全量拼接，且不丢 trailers/帧序违例" {
     const allocator = std.testing.allocator;
 
     // 单个 HEADERS 帧 + 两个 DATA 帧（模拟客户端按帧切分的请求体）
@@ -924,7 +924,7 @@ test "parseRequest 多 DATA 帧必须全量拼接，且不丢 trailers/帧序违
     try std.testing.expectError(error.TooManyHeadersFrames, parseRequest(req_buf.items, allocator));
 }
 
-test "parseRequest 拒绝帧序违例、content-length 矛盾与超量头部" {
+test "server: parseRequest 拒绝帧序违例、content-length 矛盾与超量头部" {
     const allocator = std.testing.allocator;
 
     // DATA 先于 HEADERS
@@ -969,7 +969,7 @@ test "parseRequest 拒绝帧序违例、content-length 矛盾与超量头部" {
     try std.testing.expectError(error.InvalidContentLength, parseRequest(bad.items, allocator));
 }
 
-test "parseRequest 请求体超过显式上限立即判畸形" {
+test "server: parseRequest 请求体超过显式上限立即判畸形" {
     const allocator = std.testing.allocator;
 
     var hdr: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
@@ -1014,7 +1014,7 @@ test "parseRequest 请求体超过显式上限立即判畸形" {
     try std.testing.expectEqual(MAX_REQUEST_BODY, req.body.len);
 }
 
-test "request rejects malformed field sections and conflicting lengths" {
+test "server: request rejects malformed field sections and conflicting lengths" {
     const a = std.testing.allocator;
     const common = [_]Header{
         .{ .name = ":method", .value = "GET" },
@@ -1049,7 +1049,7 @@ test "request rejects malformed field sections and conflicting lengths" {
     try std.testing.expectError(error.ContentLengthMismatch, parseRequest(request.items, a));
 }
 
-test "parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
+test "server: parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
     const allocator = std.testing.allocator;
 
     // 1. 完整序列：type 0x00 + SETTINGS
@@ -1094,7 +1094,7 @@ test "parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
     try std.testing.expectEqual(std.math.maxInt(u64), ps5.max_field_section_size);
 }
 
-test "HTTP/3 VarInt roundtrip" {
+test "server: HTTP/3 VarInt roundtrip" {
     const allocator = std.testing.allocator;
     const test_values = [_]u64{ 0, 1, 63, 64, 16383, 16384, 1073741823, 1073741824, 4611686018427387903 };
 
@@ -1109,7 +1109,7 @@ test "HTTP/3 VarInt roundtrip" {
     }
 }
 
-test "HTTP/3 Response encoding and Request parsing roundtrip" {
+test "server: HTTP/3 Response encoding and Request parsing roundtrip" {
     const allocator = std.testing.allocator;
 
     // 1. 模拟生成客户端请求帧序列
@@ -1156,7 +1156,7 @@ test "HTTP/3 Response encoding and Request parsing roundtrip" {
     try std.testing.expect(resp_buf.items.len > 0);
 }
 
-test "HTTP/3 Control Stream and Settings Frame encode/decode" {
+test "server: HTTP/3 Control Stream and Settings Frame encode/decode" {
     const allocator = std.testing.allocator;
     var ctrl_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
     defer ctrl_buf.deinit(allocator);
@@ -1182,7 +1182,7 @@ test "HTTP/3 Control Stream and Settings Frame encode/decode" {
     try std.testing.expectEqual(SETTINGS_QPACK_MAX_TABLE_CAPACITY, settings.items[1].value);
 }
 
-test "PeerSettings 头部额度：字段块与未压缩列表分别裁决" {
+test "server: PeerSettings 头部额度：字段块与未压缩列表分别裁决" {
     const h = [_]Header{.{ .name = "content-type", .value = "text/plain" }};
     var ps = PeerSettings{};
     // 默认额度放行。字节账：:status = 10 未压缩 / 42 字段块；
@@ -1203,7 +1203,7 @@ test "PeerSettings 头部额度：字段块与未压缩列表分别裁决" {
     try std.testing.expect(!ps.acceptsFieldSection(&.{}));
 }
 
-test "encodeGoaway 产出 RFC 9114 §7.2.6 的帧字节" {
+test "server: encodeGoaway 产出 RFC 9114 §7.2.6 的帧字节" {
     var out = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
     defer out.deinit(std.testing.allocator);
 
@@ -1216,7 +1216,7 @@ test "encodeGoaway 产出 RFC 9114 §7.2.6 的帧字节" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x07, 0x02, 0x43, 0xfc }, out.items);
 }
 
-test "HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
+test "server: HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
     const allocator = std.testing.allocator;
     const default_headers = [_]Header{
         .{ .name = "content-type", .value = "text/plain" },
@@ -1249,14 +1249,14 @@ test "HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
     try std.testing.expectEqualSlices(u8, ResponseTemplate.ROOT_200_FINAL, wire.items);
 }
 
-test "GOAWAY frame parse" {
+test "server: GOAWAY frame parse" {
     // GOAWAY 帧 payload: varint stream ID
     const payload = [_]u8{0x00}; // stream ID = 0
     const info = try parseGoAway(&payload);
     try std.testing.expectEqual(@as(u64, 0), info.max_id);
 }
 
-test "GOAWAY frame parse large ID" {
+test "server: GOAWAY frame parse large ID" {
     // stream ID = 100 encoded as QUIC varint (RFC 9000 §16)
     // 100 = 0x64, prefix=00 (1 byte), so byte = 0b00_1100100 = 0x64
     // But 100 > 63, so needs 2 bytes: 0b01_000000 0b0_1100100 = 0x40 0x64
@@ -1265,7 +1265,7 @@ test "GOAWAY frame parse large ID" {
     try std.testing.expectEqual(@as(u64, 100), info.max_id);
 }
 
-test "PRIORITY_UPDATE frame parse" {
+test "server: PRIORITY_UPDATE frame parse" {
     // 1. 兼容旧二进制格式
     const payload = [_]u8{ 0x00, 0x03 };
     const pf = try parsePriorityUpdate(&payload);
@@ -1306,7 +1306,7 @@ test "PRIORITY_UPDATE frame parse" {
     try std.testing.expect(pf_rt.incremental);
 }
 
-test "parseRequest 拒绝在双向请求流上出现控制帧 (RFC 9114 §7.2.4.1 / H3_FRAME_UNEXPECTED)" {
+test "server: parseRequest 拒绝在双向请求流上出现控制帧 (RFC 9114 §7.2.4.1 / H3_FRAME_UNEXPECTED)" {
     const allocator = std.testing.allocator;
     // 构造合法的 HEADERS 帧，后面非法插入 SETTINGS 帧
     var req_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
@@ -1329,7 +1329,7 @@ test "parseRequest 拒绝在双向请求流上出现控制帧 (RFC 9114 §7.2.4.
     try std.testing.expectError(error.FrameUnexpected, parseRequest(req_buf.items, allocator));
 }
 
-test "SETTINGS frame with dynamic table capacity" {
+test "server: SETTINGS frame with dynamic table capacity" {
     const allocator = std.testing.allocator;
     var ctrl_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
     defer ctrl_buf.deinit(allocator);
@@ -1355,7 +1355,7 @@ test "SETTINGS frame with dynamic table capacity" {
     }
     try std.testing.expect(has_dyn_cap);
 }
-test "恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界、泄漏或谎报成功" {
+test "server: 恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界、泄漏或谎报成功" {
     // 确定性语料 + 固定种子位翻转：不吃随机数、不吃环境，任何一次失败都能原样复现。
     // 被测的不是"报什么错"，而是三条底线：不越界、不泄漏（testing.allocator 兜底）、
     // 不把畸形输入当成一个可用响应返回。
@@ -1451,7 +1451,7 @@ test "恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界、泄�
     }
 }
 
-test "peer settings reject duplicates and reserved identifiers atomically" {
+test "server: peer settings reject duplicates and reserved identifiers atomically" {
     const invalid = [_][]const u8{
         &.{ 0x00, 0x04, 0x04, 0x01, 0x01, 0x01, 0x02 },
         &.{ 0x00, 0x04, 0x02, 0x02, 0x00 },
@@ -1468,7 +1468,7 @@ test "peer settings reject duplicates and reserved identifiers atomically" {
     }
 }
 
-test "peer settings bound unique identifiers and detect duplicate unknown identifiers" {
+test "server: peer settings bound unique identifiers and detect duplicate unknown identifiers" {
     const a = std.testing.allocator;
     var payload: std.ArrayListUnmanaged(u8) = .empty;
     defer payload.deinit(a);

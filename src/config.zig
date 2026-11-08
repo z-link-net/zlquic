@@ -143,12 +143,12 @@ pub const QuicConfig = struct {
     }
 };
 
-test "QuicConfig validate default passes" {
+test "config: QuicConfig validate default passes" {
     const cfg = QuicConfig{};
     try cfg.validate();
 }
 
-test "QuicConfig validate invalid idle timeout (0 不宣告，允许；超上限拒绝)" {
+test "config: QuicConfig validate invalid idle timeout (0 不宣告，允许；超上限拒绝)" {
     var cfg = QuicConfig{};
     cfg.idle_timeout_ms = 0; // 显式关闭空闲超时是合法配置
     try cfg.validate();
@@ -157,7 +157,7 @@ test "QuicConfig validate invalid idle timeout (0 不宣告，允许；超上限
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
 }
 
-test "QuicConfig validate CID 长度边界（1..=20，RFC 9000 §5.1.1）" {
+test "config: QuicConfig validate CID 长度边界（1..=20，RFC 9000 §5.1.1）" {
     var cfg = QuicConfig{};
     cfg.max_connection_id_length = 0;
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
@@ -169,19 +169,19 @@ test "QuicConfig validate CID 长度边界（1..=20，RFC 9000 §5.1.1）" {
     try cfg.validate();
 }
 
-test "QuicConfig validate active connection id limit" {
+test "config: QuicConfig validate active connection id limit" {
     var cfg = QuicConfig{};
     cfg.active_connection_id_limit = 1;
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
 }
 
-test "QuicConfig validate ack delay exponent" {
+test "config: QuicConfig validate ack delay exponent" {
     var cfg = QuicConfig{};
     cfg.ack_delay_exponent = 9;
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
 }
 
-test "QuicConfig validate rejects zero handshake/initial_rtt/ack_frequency" {
+test "config: QuicConfig validate rejects zero handshake/initial_rtt/ack_frequency" {
     var cfg = QuicConfig{};
     cfg.handshake_timeout_ms = 0;
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
@@ -193,7 +193,7 @@ test "QuicConfig validate rejects zero handshake/initial_rtt/ack_frequency" {
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
 }
 
-test "QuicConfig validate MTU 边界（>=1200 且 max >= initial 且 <=65527）" {
+test "config: QuicConfig validate MTU 边界（>=1200 且 max >= initial 且 <=65527）" {
     var cfg = QuicConfig{};
     cfg.initial_ptu = 1199;
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
@@ -206,7 +206,7 @@ test "QuicConfig validate MTU 边界（>=1200 且 max >= initial 且 <=65527）"
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
 }
 
-test "QuicConfig validate max_ack_delay 与 ack_delay_exponent 边界" {
+test "config: QuicConfig validate max_ack_delay 与 ack_delay_exponent 边界" {
     var cfg = QuicConfig{};
     // RFC 9000 §18.2：max_ack_delay 不得超过 2^21-1 ms
     cfg.max_ack_delay_ms = (1 << 21);

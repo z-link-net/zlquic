@@ -250,7 +250,7 @@ pub const QuicEngineV2 = struct {
     }
 };
 
-test "ConnectionId init, slice, eql, and hash" {
+test "trait: ConnectionId init, slice, eql, and hash" {
     const raw = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const cid1 = ConnectionId.init(&raw);
     try std.testing.expectEqual(@as(u8, 8), cid1.len);
@@ -273,7 +273,7 @@ test "ConnectionId init, slice, eql, and hash" {
     try std.testing.expectEqual(ctx.hash(cid1), ctx.hash(cid2));
 }
 
-test "RemoteAddr default v4 backward-compat literal + family/ip6 eql dispatch" {
+test "trait: RemoteAddr default v4 backward-compat literal + family/ip6 eql dispatch" {
     // 兼容旧字面量：只填 ip/port，family/ip6 走默认值
     const v4_a = RemoteAddr{ .ip = 0x7F000001, .port = 8443 };
     try std.testing.expectEqual(AddrFamily.ipv4, v4_a.family);
@@ -296,7 +296,7 @@ test "RemoteAddr default v4 backward-compat literal + family/ip6 eql dispatch" {
     try std.testing.expectEqual(@as(u32, 0), v6_a.ipv4Host());
 }
 
-test "RemoteAddr.ipv4NetOrder swaps host-order ip for firewall compat" {
+test "trait: RemoteAddr.ipv4NetOrder swaps host-order ip for firewall compat" {
     // 10.1.2.3：主机序数值 0x0A010203（首段在 MSB）；网络序 native u32 应为 0x0302010a
     const a = RemoteAddr{ .ip = 0x0A010203, .port = 443, .family = .ipv4 };
     try std.testing.expectEqual(@as(u32, 0x0302010a), a.ipv4NetOrder());
@@ -306,7 +306,7 @@ test "RemoteAddr.ipv4NetOrder swaps host-order ip for firewall compat" {
     try std.testing.expectEqual(@as(u32, 0), v6.ipv4NetOrder());
 }
 
-test "QuicEngineV2 mock implementation and lifecycle dispatch" {
+test "trait: QuicEngineV2 mock implementation and lifecycle dispatch" {
     const MockEngine = struct {
         drained: bool = false,
         ingested: u32 = 0,

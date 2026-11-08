@@ -1,5 +1,7 @@
 # 08 · 配置、错误码与日志
 
+> 通用编写风格见跨仓基线 [docs/coding-conventions.md](../../../docs/coding-conventions.md)；本页只描述 zlquic 的配置、错误码与日志实现。
+
 ## 1. QuicConfig（[src/config.zig](../../src/config.zig)）
 
 `QuicConfig` 共 **24 个配置字段**：其中 **18 个经 `engine.applyConfig` 写入 `ngtcp2_settings` / `ngtcp2_transport_params`**，1 个（`max_connection_id_length`）经 `get_new_connection_id` 回调生效，其余 5 个由引擎内部消费（逐字段去向见下节全表；分组概览见 [03-Ngtcp2-Engine.md](03-Ngtcp2-Engine.md) §4.11）。CI 用 [scripts/check_config_wiring.py](../../scripts/check_config_wiring.py) 做**哑火配置审计**：每个字段必须在 config.zig 之外被读取，否则门禁红。原则：**无旋钮可接的字段应当删除，而不是留着假装可配**（历史上曾有 15 个此类字段：拥塞窗口/pacing/证书路径/DATAGRAM 尺寸等）。

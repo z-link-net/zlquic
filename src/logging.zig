@@ -100,7 +100,7 @@ pub const LogThrottle = struct {
     }
 };
 
-test "LogThrottle 首次放行、此后每 INTERVAL 次放行一条" {
+test "logging: LogThrottle 首次放行、此后每 INTERVAL 次放行一条" {
     var t: LogThrottle = .{};
     try std.testing.expectEqual(@as(?u64, 1), t.gate());
     var i: u64 = 0;
@@ -111,14 +111,14 @@ test "LogThrottle 首次放行、此后每 INTERVAL 次放行一条" {
     try std.testing.expectEqual(@as(?u64, null), t.gate());
 }
 
-test "LogThrottle 计数饱和后不会绕回首条窗口" {
+test "logging: LogThrottle 计数饱和后不会绕回首条窗口" {
     var t: LogThrottle = .{ .count = std.math.maxInt(u64) - 1 };
     try std.testing.expectEqual(@as(?u64, null), t.gate());
     try std.testing.expectEqual(@as(?u64, null), t.gate());
     try std.testing.expectEqual(std.math.maxInt(u64), t.count);
 }
 
-test "LogLevel asString" {
+test "logging: LogLevel asString" {
     try std.testing.expectEqualStrings("DEBUG", LogLevel.debug.asString());
     try std.testing.expectEqualStrings("INFO", LogLevel.info.asString());
     try std.testing.expectEqualStrings("WARN", LogLevel.warn.asString());

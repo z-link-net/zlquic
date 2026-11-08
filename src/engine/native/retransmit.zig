@@ -458,7 +458,7 @@ pub const Ledger = struct {
     }
 };
 
-test "late ACK, duplicate loss and packet number space isolation" {
+test "retransmit: late ACK, duplicate loss and packet number space isolation" {
     var ledger = try Ledger.init(std.testing.allocator, 2, 4, 32);
     defer ledger.deinit();
     var source = [_]u8{ 1, 2, 3 };
@@ -481,7 +481,7 @@ test "late ACK, duplicate loss and packet number space isolation" {
     try std.testing.expectError(error.UnknownRange, ledger.reserve(id, .initial, 9, false));
 }
 
-test "out of order ACKs release all copies and packet may carry multiple ranges" {
+test "retransmit: out of order ACKs release all copies and packet may carry multiple ranges" {
     var ledger = try Ledger.init(std.testing.allocator, 3, 5, 5);
     defer ledger.deinit();
     const a = try ledger.add(.{ .stream = .{ .id = 4, .fin = false } }, .application, 0, "abc");
@@ -499,7 +499,7 @@ test "out of order ACKs release all copies and packet may carry multiple ranges"
     _ = try ledger.add(.{ .crypto = {} }, .application, 0, "12345");
 }
 
-test "limits, invalid ranges and retained copies fail closed" {
+test "retransmit: limits, invalid ranges and retained copies fail closed" {
     var ledger = try Ledger.init(std.testing.allocator, 1, 1, 2);
     defer ledger.deinit();
     try std.testing.expectError(error.EmptyRange, ledger.add(.{ .crypto = {} }, .application, 0, ""));
@@ -516,7 +516,7 @@ test "limits, invalid ranges and retained copies fail closed" {
     _ = try ledger.add(.{ .crypto = {} }, .application, 0, "ab");
 }
 
-test "PTO reservation survives late ACK without borrowing payload" {
+test "retransmit: PTO reservation survives late ACK without borrowing payload" {
     var ledger = try Ledger.init(std.testing.allocator, 1, 2, 8);
     defer ledger.deinit();
     const id = try ledger.add(.{ .crypto = {} }, .handshake, 5, "data");
@@ -536,7 +536,7 @@ test "PTO reservation survives late ACK without borrowing payload" {
     try ledger.commit(try ledger.reserve(next, .handshake, 4, false));
 }
 
-test "space selection probe and discard invalidate reservations" {
+test "retransmit: space selection probe and discard invalidate reservations" {
     var ledger = try Ledger.init(std.testing.allocator, 3, 3, 16);
     defer ledger.deinit();
     const initial = try ledger.add(.{ .crypto = {} }, .initial, 0, "i");
@@ -554,7 +554,7 @@ test "space selection probe and discard invalidate reservations" {
     try std.testing.expectEqual(@as(usize, 0), ledger.payload_bytes);
 }
 
-test "ACK ranges handle lost packets and reject invalid ranges atomically" {
+test "retransmit: ACK ranges handle lost packets and reject invalid ranges atomically" {
     var ledger = try Ledger.init(std.testing.allocator, 2, 4, 8);
     defer ledger.deinit();
     const a = try ledger.add(.{ .crypto = {} }, .initial, 0, "a");
@@ -570,7 +570,7 @@ test "ACK ranges handle lost packets and reject invalid ranges atomically" {
     try std.testing.expectEqual(@as(usize, 0), ledger.payload_bytes);
 }
 
-test "QUIC varint bounds and explicit capacity failure" {
+test "retransmit: QUIC varint bounds and explicit capacity failure" {
     var ledger = try Ledger.init(std.testing.allocator, 1, 0, 1);
     defer ledger.deinit();
     try std.testing.expectError(error.InvalidRange, ledger.add(.{ .crypto = {} }, .initial, MAX_VARINT, "a"));
@@ -580,7 +580,7 @@ test "QUIC varint bounds and explicit capacity failure" {
     try std.testing.expectError(error.CopyLimit, ledger.reserve(id, .initial, 1, false));
 }
 
-test "flow control frames retain independent values through loss and probe" {
+test "retransmit: flow control frames retain independent values through loss and probe" {
     var ledger = try Ledger.init(std.testing.allocator, 3, 5, 0);
     defer ledger.deinit();
     const old = try ledger.add(.{ .max_data = .{ .maximum = 10 } }, .application, 0, "");
@@ -613,7 +613,7 @@ test "flow control frames retain independent values through loss and probe" {
     try std.testing.expectEqual(@as(usize, 0), ledger.payload_bytes);
 }
 
-test "flow control frame admission validates fields and space" {
+test "retransmit: flow control frame admission validates fields and space" {
     var ledger = try Ledger.init(std.testing.allocator, 2, 2, 1);
     defer ledger.deinit();
     const data: Kind = .{ .max_data = .{ .maximum = MAX_VARINT } };

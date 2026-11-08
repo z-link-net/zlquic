@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const transport_provider = @import("transport_provider.zig");
+const swallowed = @import("swallowed.zig");
 
 pub const UdpDatagramView = transport_provider.UdpDatagram;
 pub const TransportProvider = transport_provider.TransportProvider;
@@ -494,7 +495,7 @@ pub const UdpTransport = struct {
     }
 };
 
-test "IPv4-mapped IPv6 peer preserves IPv4 address" {
+test "transport: IPv4-mapped IPv6 peer preserves IPv4 address" {
     var raw: SockRaw = .{};
     const addr: *std.posix.sockaddr.in6 = @ptrCast(&raw);
     addr.* = .{
@@ -516,7 +517,7 @@ test "IPv4-mapped IPv6 peer preserves IPv4 address" {
 // sendmmsg 少传 flags（第 4 参落在随机寄存器）。
 // ============================================================================
 
-test "errno 细分：可重试 / 报文不可发 / 路径不通 不再混为一谈" {
+test "transport: errno 细分：可重试 / 报文不可发 / 路径不通 不再混为一谈" {
     // 稍后重试类
     try std.testing.expectError(error.WouldBlock, posixSendErrnoToError(.AGAIN));
     try std.testing.expectError(error.WouldBlock, posixSendErrnoToError(.INTR));
@@ -532,7 +533,7 @@ test "errno 细分：可重试 / 报文不可发 / 路径不通 不再混为一�
     try std.testing.expectError(error.SystemResources, posixSendErrnoToError(.INVAL));
 }
 
-test "recvBatch：一次带回多个报文，且地址族不被压平" {
+test "transport: recvBatch：一次带回多个报文，且地址族不被压平" {
     var rx = try UdpTransport.init(0); // port 0 → 内核分配临时端口
     defer rx.deinit();
     var tx = try UdpTransport.init(0);
@@ -579,7 +580,9 @@ test "recvBatch：一次带回多个报文，且地址族不被压平" {
         };
         if (got < payloads.len) {
             var pfd = [_]std.posix.pollfd{.{ .fd = @intCast(rx.udp_handle), .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.posix.poll(&pfd, 5) catch {};
+            _ = std.posix.poll(&pfd, 5) catch {
+                swallowed.note(.poll);
+            };
         }
     }
     try std.testing.expectEqual(payloads.len, got);
@@ -595,7 +598,7 @@ test "recvBatch：一次带回多个报文，且地址族不被压平" {
     }
 }
 
-test "sendmmsgBatch/recvmmsgBatch 环回批量收发一致" {
+test "transport: sendmmsgBatch/recvmmsgBatch 环回批量收发一致" {
     var rx = try UdpTransport.init(0); // port 0 → 内核分配临时端口
     defer rx.deinit();
     var tx = try UdpTransport.init(0);
@@ -644,7 +647,9 @@ test "sendmmsgBatch/recvmmsgBatch 环回批量收发一致" {
         if (got < payloads.len) {
             // 非阻塞 socket：等环回投递就绪，避免调度抖动把确定性用例变成 flaky
             var pfd = [_]std.posix.pollfd{.{ .fd = @intCast(rx.udp_handle), .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.posix.poll(&pfd, 5) catch {};
+            _ = std.posix.poll(&pfd, 5) catch {
+                swallowed.note(.poll);
+            };
         }
     }
     try std.testing.expectEqual(payloads.len, got);

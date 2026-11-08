@@ -174,7 +174,7 @@ fn testSecrets(prov: cp.CryptoProvider, suite: tp.CipherSuite, server: bool) !tp
     return sec;
 }
 
-test "1-RTT update authenticates phase and retains old receive keys" {
+test "key_update: 1-RTT update authenticates phase and retains old receive keys" {
     for ([_]tp.CipherSuite{ .aes_128_gcm, .aes_256_gcm }) |suite| {
         var default = cp.DefaultCryptoProvider.init(std.testing.allocator);
         const prov = default.provider();
@@ -231,7 +231,7 @@ test "1-RTT update authenticates phase and retains old receive keys" {
     }
 }
 
-test "key derivation follows negotiated hash length" {
+test "key_update: key derivation follows negotiated hash length" {
     var default = cp.DefaultCryptoProvider.init(std.testing.allocator);
     const prov = default.provider();
     for ([_]tp.CipherSuite{ .aes_128_gcm, .aes_256_gcm, .chacha20_poly1305 }) |suite| {

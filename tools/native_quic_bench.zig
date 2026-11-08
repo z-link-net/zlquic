@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const zlquic = @import("zlquic");
+const swallowed = @import("../src/swallowed.zig");
 
 const cp = zlquic.crypto_provider;
 const trait = zlquic.engine.trait;
@@ -258,11 +259,15 @@ fn benchHandshakeThroughput(allocator: std.mem.Allocator, total_iterations: usiz
             if (n > 0) {
                 for (recv_views[0..n]) |*v| {
                     defer v.release();
-                    _ = engine.ingestPacketAndScheduleTx(v.data, v.toRemoteAddr(), &server_transport) catch {};
+                    _ = engine.ingestPacketAndScheduleTx(v.data, v.toRemoteAddr(), &server_transport) catch {
+                        swallowed.note(.bench_ingest);
+                    };
                 }
                 got_server = true;
             } else {
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
             }
         }
 
@@ -277,7 +282,9 @@ fn benchHandshakeThroughput(allocator: std.mem.Allocator, total_iterations: usiz
                 }
                 got_client = true;
             } else {
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
             }
         }
 
@@ -457,11 +464,15 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize, cc_al
         if (n > 0) {
             for (recv_views[0..n]) |*v| {
                 defer v.release();
-                _ = engine.ingestPacketAndScheduleTx(v.data, v.toRemoteAddr(), &server_transport) catch {};
+                _ = engine.ingestPacketAndScheduleTx(v.data, v.toRemoteAddr(), &server_transport) catch {
+                    swallowed.note(.bench_ingest);
+                };
             }
             break;
         }
-        std.Thread.yield() catch {};
+        std.Thread.yield() catch {
+            swallowed.note(.thread_yield);
+        };
     }
 
     // 提取服务端为该连接分配的 NativeConnection
@@ -563,7 +574,9 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize, cc_al
             if (sn > 0) {
                 for (recv_views[0..sn]) |*v| {
                     defer v.release();
-                    _ = engine.ingestPacketAndScheduleTx(v.data, v.toRemoteAddr(), &server_transport) catch {};
+                    _ = engine.ingestPacketAndScheduleTx(v.data, v.toRemoteAddr(), &server_transport) catch {
+                        swallowed.note(.bench_ingest);
+                    };
                 }
             }
 
@@ -611,7 +624,9 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize, cc_al
                 }
                 got_resp = true;
             } else {
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
             }
         }
 

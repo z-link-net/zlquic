@@ -358,7 +358,7 @@ pub fn protectShortPacketWithPhase(
     return pos;
 }
 
-test "RFC 9001 Appendix A Initial Secrets & Packet Protection Verification" {
+test "crypto: RFC 9001 Appendix A Initial Secrets & Packet Protection Verification" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
@@ -408,7 +408,7 @@ test "RFC 9001 Appendix A Initial Secrets & Packet Protection Verification" {
     try testing.expectEqual(sec.client_iv[11] ^ 2, nonce[11]);
 }
 
-test "protectLongPacket and unprotectPacket roundtrip" {
+test "crypto: protectLongPacket and unprotectPacket roundtrip" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
@@ -465,7 +465,7 @@ test "protectLongPacket and unprotectPacket roundtrip" {
     try testing.expectEqualSlices(u8, plaintext, unprotect_res.payload);
 }
 
-test "RFC 9001 Appendix A.2 Client Initial Packet decryption" {
+test "crypto: RFC 9001 Appendix A.2 Client Initial Packet decryption" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
@@ -527,7 +527,7 @@ test "RFC 9001 Appendix A.2 Client Initial Packet decryption" {
     try testing.expectEqualSlices(u8, &plaintext, res.payload);
 }
 
-test "protectShortPacket and unprotectPacket roundtrip" {
+test "crypto: protectShortPacket and unprotectPacket roundtrip" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
