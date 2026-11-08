@@ -373,7 +373,7 @@ pub const NativeConnection = struct {
             .handshake => &self.handshake_space.sent_numbers,
             .app => &self.app_space.sent_numbers,
         };
-        history.record(pkt.pn) catch unreachable;
+        history.record(pkt.pn) catch unreachable; // unreachable-proof: pn is reserved before record; duplicates are impossible
         if (pkt.retransmit_reservation) |reservation| {
             self.retransmit_ledger.commit(reservation) catch |err| switch (err) {
                 error.AlreadyAcknowledged => {},
@@ -397,7 +397,7 @@ pub const NativeConnection = struct {
                 .bytes_sent = pkt.len,
                 .ack_eliciting = pkt.ack_eliciting,
                 .in_flight = pkt.ack_eliciting,
-            }) catch unreachable;
+            }) catch unreachable; // unreachable-proof: pending TX capacity is reserved before send
             if (pkt.ack_eliciting and self.pto_deadline == null and self.state != .closing and self.state != .draining and self.state != .closed) {
                 self.pto_deadline = now_ts +| self.rtt.computePto(self.pto_count, self.ptoIncludesMaxAckDelay());
             }
@@ -731,7 +731,7 @@ pub const NativeConnection = struct {
         if (!exists) try self.peer_cids.ensureUnusedCapacity(self.allocator, 1);
         var ids: [129]retransmit.RangeId = undefined;
         var count: usize = 0;
-        errdefer for (ids[0..count]) |id| self.retransmit_ledger.removeUnsent(id) catch unreachable;
+        errdefer for (ids[0..count]) |id| self.retransmit_ledger.removeUnsent(id) catch unreachable; // unreachable-proof: ids were added successfully above
         if (self.peer_retire_prior_to == 0 and threshold > 0) {
             ids[count] = try self.retransmit_ledger.add(.{ .retire_connection_id = 0 }, .application, 0, &.{});
             count += 1;
@@ -1484,7 +1484,7 @@ pub const NativeConnection = struct {
         // 账本预留已建立，加密失败必须一并回滚，交由调用方 flushRetransmissions 关连接。
         const slot = try self.reserveSpaceFor(.app, probe);
         const wire_len = self.protectApp(pn, payload[0..pos], slot.data[0..]) catch |err| {
-            self.retransmit_ledger.cancel(reservation) catch unreachable;
+            self.retransmit_ledger.cancel(reservation) catch unreachable; // unreachable-proof: reservation was created by add() above
             rollbackPendingTxSlot(self);
             return err;
         };
@@ -1519,7 +1519,12 @@ pub const NativeConnection = struct {
             .application => unreachable,
         };
         if (pn_space.crypto_keys.tx_aead == null or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(tx_space, 1, probe) or (!probe and (self.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
-        if (probe and self.retransmit_ledger.free_copies == 0) return false;
+        if (probe and self.retransmit_ledger.free_copies == 0) {
+            // 握手中没有其它可用的探针空间；继续返回 false 会让连接静默停住。
+            // 已建立连接仍可回退到 STREAM/PING，因此只在 handshaking 时失败关闭。
+            if (self.state == .handshaking) return error.CopyLimit;
+            return false;
+        }
         const range = self.retransmit_ledger.select(space, probe) orelse return false;
         const pn = pn_space.next_tx_pn;
         const reservation = try self.retransmit_ledger.reserve(range.id, space, pn, probe);
@@ -1544,7 +1549,7 @@ pub const NativeConnection = struct {
         // P1-opt: 直接加密到出站槽位，省去 1500 字节 wire 暂存与二次 memcpy
         const slot = try self.reserveSpaceFor(tx_space, probe);
         const wire_len = crypto.protectLongPacket(self.crypto_prov, &pn_space.crypto_keys, if (space == .initial) .initial else .handshake, packet.QUIC_VERSION_V1, self.dcid, self.scid, &.{}, pn, 2, payload[0..pos], slot.data[0..]) catch |err| {
-            self.retransmit_ledger.cancel(reservation) catch unreachable;
+            self.retransmit_ledger.cancel(reservation) catch unreachable; // unreachable-proof: reservation was created by add() above
             rollbackPendingTxSlot(self);
             return err;
         };
@@ -1672,7 +1677,7 @@ pub const NativeConnection = struct {
 
         var added: [MAX_PENDING_TX]retransmit.RangeId = undefined;
         var added_count: usize = 0;
-        errdefer for (added[0..added_count]) |id| self.retransmit_ledger.removeUnsent(id) catch unreachable;
+        errdefer for (added[0..added_count]) |id| self.retransmit_ledger.removeUnsent(id) catch unreachable; // unreachable-proof: added ids are valid ledger ranges
         var offset: usize = 0;
         while (added_count < needed) {
             const end = @min(offset + chunk_size, data.len);
@@ -1691,7 +1696,7 @@ pub const NativeConnection = struct {
         errdefer {
             for (old_count..self.tx_count) |i| {
                 const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
-                if (queued.retransmit_reservation) |reservation| self.retransmit_ledger.cancel(reservation) catch unreachable;
+                if (queued.retransmit_reservation) |reservation| self.retransmit_ledger.cancel(reservation) catch unreachable; // unreachable-proof: queued reservation is owned by this TX
             }
             self.tx_tail = old_tail;
             self.tx_count = old_count;

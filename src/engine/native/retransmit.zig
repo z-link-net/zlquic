@@ -323,7 +323,7 @@ pub const Ledger = struct {
         const copy_index = self.findReservationIndex(reservation_id) orelse return error.UnknownReservation;
         const slot = optCopy(&self.copies[copy_index]).?;
         const entry = self.find(slot.id) orelse {
-            self.cancel(reservation_id) catch unreachable;
+            self.cancel(reservation_id) catch unreachable; // unreachable-proof: slot exists and cancel cannot fail
             return error.AlreadyAcknowledged;
         };
         slot.state = .sent;

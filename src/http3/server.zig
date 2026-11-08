@@ -1444,7 +1444,7 @@ test "server: 恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界
             }
             const cut = @as(usize, prng >> 4) % (n + 1);
             Probe.all(buf[0..cut]) catch |err| {
-                std.debug.print("fuzz-lite 不变式不成立 seed[{d}] round={d} bytes={x}\n", .{ si, round, buf[0..cut] });
+                std.debug.print("fuzz-lite 不变式不成立 seed[{d}] round={d} bytes={x}\n", .{ si, round, buf[0..cut] }); // allow-debug-print: fuzz invariant guard
                 return err;
             };
         }
