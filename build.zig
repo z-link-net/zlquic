@@ -23,9 +23,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Fixed upper bound keeps per-connection memory predictable. Larger windows
+    // are an explicit build choice until the tracker is dynamically allocated.
+    const tracked_packets = b.option(usize, "native-tracked-packets", "Native per-PN-space sent packet capacity (64..256)") orelse 64;
+    if (tracked_packets < 64 or tracked_packets > 256) @panic("native-tracked-packets must be between 64 and 256");
+
     // 编译选项
     const options = b.addOptions();
     options.addOption([]const u8, "engine_type", engine_type);
+    options.addOption(usize, "native_tracked_packets", tracked_packets);
     lib_mod.addOptions("build_options", options);
 
     lib_mod.link_libc = true;
@@ -95,6 +101,23 @@ pub fn build(b: *std.Build) void {
     }
     const bench_step = b.step("bench", "Run Native QUIC stress benchmark");
     bench_step.dependOn(&run_bench.step);
+
+    // 乱序/ACK 区间合并/重传副本链 收敛微基准（与 HEAD 基线 A/B 对账用）
+    const ooo_bench_mod = b.createModule(.{
+        .root_source_file = b.path("tools/ooo_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zlquic", .module = lib_mod },
+        },
+    });
+    ooo_bench_mod.link_libc = true;
+
+    const ooo_bench_exe = b.addExecutable(.{
+        .name = "ooo_bench",
+        .root_module = ooo_bench_mod,
+    });
+    b.installArtifact(ooo_bench_exe);
 }
 
 /// ngtcp2 头文件目录解析优先级：

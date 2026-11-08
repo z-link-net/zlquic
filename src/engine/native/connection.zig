@@ -53,6 +53,12 @@ pub const PnSpace = struct {
     crypto_keys: LevelCrypto = .{},
     next_tx_pn: u64 = 0,
     largest_rx_pn: ?u64 = null,
+    /// P0-opt: largest_rx_pn 所在数据报的接收时刻（ns）。出向 ACK 的 ack_delay
+    /// 自此计时（RFC 9000 §19.3.1）；0 表示未采样（上报 0）。
+    largest_rx_ts: u64 = 0,
+    /// P0-opt: 接收包号区间集合，用于生成带 gap 的完整 ACK（取代只确认 largest）。
+    /// 与 largest_rx_pn 同步更新；仅在 deinit/空间丢弃时重置。
+    rx_pns: frame.RxPacketRanges = .{},
     largest_acked_pn: ?u64 = null,
     ack_needed: bool = false,
     crypto_tx_offset: u64 = 0,
@@ -72,6 +78,7 @@ pub const PendingTxPacket = struct {
     data: [1500]u8 = undefined,
     pn: u64 = 0,
     tracked: bool = false,
+    pto_probe: bool = false,
     space: TxSpace = .app,
     ack_eliciting: bool = true,
     retransmit_reservation: ?retransmit.Reservation = null,
@@ -153,6 +160,12 @@ pub const NativeConnection = struct {
     dcid: ConnectionId,
     original_dcid: ConnectionId,
     first_client_scid: ?ConnectionId = null,
+    /// P0-opt: 对端 TP 的 ack 相关参数（RFC 9002 §5.3）：收到 ACK 时把 ack_delay
+    /// 字段按其 exponent 解码为 ns，并用对端 max_ack_delay 封顶（防异常值过度校正）。
+    /// 默认值为 RFC 规定值，在 Client 参数解析完成后被替换。
+    peer_ack_delay_exponent: u8 = 3,
+    peer_max_ack_delay_ns: u64 = 25 * std.time.ns_per_ms,
+    peer_idle_timeout_ms: u64 = 0,
     peer_retire_prior_to: u64 = 0,
     active_peer_cid_sequence: u64 = 0,
     peer_cids: std.ArrayListUnmanaged(PeerConnectionId) = .{ .items = &.{}, .capacity = 0 },
@@ -189,9 +202,9 @@ pub const NativeConnection = struct {
     max_streams_sent_uni: u64 = 0,
     // Completed peer-initiated bidi streams; drives MAX_STREAMS re-advertising.
     peer_bidi_streams_closed: u64 = 0,
-    // RFC 9000 §4.5：流表回收后必须记住已消费的对端 bidi 流序号水位线，
-    // 防止 credit 滑窗再次放行同一个 stream id 造成新旧流状态混叠。
-    peer_next_bidi_index: u64 = 0,
+    // Retain exact final sizes for reclaimed streams; a high stream ID does not
+    // imply that lower IDs have already arrived or been reclaimed.
+    reclaimed_streams: std.AutoHashMapUnmanaged(i64, u64) = .{},
     data_received: u64 = 0,
     data_consumed: u64 = 0,
     pending_stream_credit: std.AutoHashMapUnmanaged(i64, void) = .{},
@@ -214,7 +227,14 @@ pub const NativeConnection = struct {
     last_activity_ts: u64,
     bytes_received: u64 = 0,
     bytes_sent: u64 = 0,
+    address_validated: bool = false,
+    rx_datagram_ts: u64 = 0,
+    handshake_done_pending: bool = false,
+    h3_control_pending: bool = false,
     pto_deadline: ?u64 = null,
+    /// 起搏自时钟下一可发时刻（RFC 9002 §7.3 Pacing）。仅由 engine.v2PollTransmit
+    /// 在 established 连接 app 空间数据派发时读写，0 表示尚未对齐。
+    next_pacing_ts: u64 = 0,
 
     // TLS 握手状态句柄（用于 processClientFinished）
     tls_state: ?*anyopaque = null,
@@ -260,7 +280,7 @@ pub const NativeConnection = struct {
     ) !*NativeConnection {
         const self = try allocator.create(NativeConnection);
         errdefer allocator.destroy(self);
-        var ledger = try retransmit.Ledger.init(allocator, 128, 256, 128 * 1024);
+        var ledger = try retransmit.Ledger.init(allocator, recovery.MAX_TRACKED_PACKETS * 2, recovery.MAX_TRACKED_PACKETS * 4, recovery.MAX_TRACKED_PACKETS * 2048);
         errdefer ledger.deinit();
         self.* = .{
             .allocator = allocator,
@@ -312,6 +332,7 @@ pub const NativeConnection = struct {
         self.pending_stream_credit.deinit(self.allocator);
         self.pending_message_resets.deinit(self.allocator);
         self.pending_stream_reclaim.deinit(self.allocator);
+        self.reclaimed_streams.deinit(self.allocator);
         var responses = self.pending_responses.valueIterator();
         while (responses.next()) |pending| self.allocator.free(pending.bytes);
         self.pending_responses.deinit(self.allocator);
@@ -365,14 +386,19 @@ pub const NativeConnection = struct {
                 .app => &self.app_sent,
             };
             tracker.onPacketSent(.{
+                // Queue emptiness cannot prove application limitation: flow control,
+                // tracker capacity and pacing can also stop packet production. Until
+                // explicit producer state exists, keep production samples unmarked.
+                .delivery = if (pkt.ack_eliciting) self.congestion_ctrl.delivery.sent(now_ts, self.initial_sent.bytes_in_flight + self.handshake_sent.bytes_in_flight + self.app_sent.bytes_in_flight, pkt.len, false) else null,
+                .pto_probe = pkt.pto_probe,
                 .packet_number = pkt.pn,
                 .time_sent_ns = now_ts,
                 .bytes_sent = pkt.len,
                 .ack_eliciting = pkt.ack_eliciting,
                 .in_flight = pkt.ack_eliciting,
-            });
+            }) catch unreachable;
             if (pkt.ack_eliciting and self.pto_deadline == null and self.state != .closing and self.state != .draining and self.state != .closed) {
-                self.pto_deadline = now_ts +| self.rtt.computePto(self.pto_count);
+                self.pto_deadline = now_ts +| self.rtt.computePto(self.pto_count, self.ptoIncludesMaxAckDelay());
             }
         }
         self.bytes_sent += pkt.len;
@@ -410,8 +436,36 @@ pub const NativeConnection = struct {
         return slot;
     }
 
+    /// 回滚最近一次 `reservePendingTxSlot`：仅用于尚未写入任何账本预留、也尚未
+    /// 分配包号的失败分支（例如加密本身报错），把环形队列尾部指针还原。
+    fn rollbackPendingTxSlot(self: *NativeConnection) void {
+        if (self.tx_count == 0) return;
+        self.tx_tail = (self.tx_tail + MAX_PENDING_TX - 1) % MAX_PENDING_TX;
+        self.tx_count -= 1;
+    }
+
     fn appKeysReady(self: *const NativeConnection) bool {
         return self.app_key_update != null or self.app_space.crypto_keys.tx_aead != null;
+    }
+
+    /// P0-opt: 本端 ACK 的 ack_delay 编码值（RFC 9000 §19.3.1）：自 largest_rx_pn
+    /// 接收到现在的 µs 数，按本端自己宣告的 ack_delay_exponent 缩放（对端用该
+    /// exponent 解码）；封顶在本端宣告的 max_ack_delay，避免异常排队时对端过度校正。
+    fn ackDelayEncoded(self: *const NativeConnection, space: *const PnSpace) u64 {
+        if (space.largest_rx_ts == 0 or self.last_activity_ts <= space.largest_rx_ts) return 0;
+        const elapsed_us = (self.last_activity_ts - space.largest_rx_ts) / std.time.ns_per_us;
+        const capped = @min(elapsed_us, self.config.max_ack_delay_ms *% std.time.ns_per_ms / std.time.ns_per_us);
+        const exp: u6 = @intCast(@min(self.config.ack_delay_exponent, 63));
+        return capped >> exp;
+    }
+
+    /// P0-opt: 生成某空间的 ACK 帧（含真实 ack_delay）。常规接收路径用 rx_pns 的
+    /// 完整区间（含 gap）；若仅直接设置了 largest_rx_pn（少数单测）则退化为
+    /// 「单区间确认 largest」。调用方均已确认 largest_rx_pn != null。
+    fn appendAckFrame(self: *const NativeConnection, space: *const PnSpace, out: []u8) !usize {
+        const delay = self.ackDelayEncoded(space);
+        if (space.rx_pns.len != 0) return space.rx_pns.writeAck(out, delay);
+        return FrameWriter.writeAck(out, space.largest_rx_pn.?, delay, 0);
     }
 
     fn protectApp(self: *NativeConnection, pn: u64, payload: []const u8, out: []u8) !usize {
@@ -420,15 +474,17 @@ pub const NativeConnection = struct {
     }
 
     fn queueHandshakeAck(self: *NativeConnection) !void {
-        if (!self.handshake_space.ack_needed) return;
-        const largest = self.handshake_space.largest_rx_pn orelse return;
-        var payload: [32]u8 = undefined;
-        const payload_len = try FrameWriter.writeAck(&payload, largest, 0, 0);
-        var wire: [1500]u8 = undefined;
+        if (!self.handshake_space.ack_needed or self.tx_count >= MAX_PENDING_TX - 1) return;
+        if (self.handshake_space.largest_rx_pn == null) return;
+        var payload: [64]u8 = undefined;
+        const payload_len = try self.appendAckFrame(&self.handshake_space, &payload);
         const pn = self.handshake_space.next_tx_pn;
-        const wire_len = try crypto.protectLongPacket(self.crypto_prov, &self.handshake_space.crypto_keys, .handshake, packet.QUIC_VERSION_V1, self.dcid, self.scid, &.{}, pn, 2, payload[0..payload_len], &wire);
+        // P1-opt: 直接加密到出站槽位，省去 1500 字节 wire 暂存与二次 memcpy
         const slot = try self.reservePendingTxSlot();
-        @memcpy(slot.data[0..wire_len], wire[0..wire_len]);
+        const wire_len = crypto.protectLongPacket(self.crypto_prov, &self.handshake_space.crypto_keys, .handshake, packet.QUIC_VERSION_V1, self.dcid, self.scid, &.{}, pn, 2, payload[0..payload_len], slot.data[0..]) catch |err| {
+            rollbackPendingTxSlot(self);
+            return err;
+        };
         slot.len = wire_len;
         slot.space = .handshake;
         slot.pn = pn;
@@ -438,15 +494,17 @@ pub const NativeConnection = struct {
     }
 
     fn queueAppAck(self: *NativeConnection) !void {
-        if (!self.app_space.ack_needed or !self.appKeysReady() or self.tx_count == MAX_PENDING_TX) return;
-        const largest = self.app_space.largest_rx_pn orelse return;
-        var payload: [32]u8 = undefined;
-        const payload_len = try FrameWriter.writeAck(&payload, largest, 0, 0);
-        var wire: [1500]u8 = undefined;
+        if (!self.app_space.ack_needed or !self.appKeysReady() or self.tx_count >= MAX_PENDING_TX - 1) return;
+        if (self.app_space.largest_rx_pn == null) return;
+        var payload: [64]u8 = undefined;
+        const payload_len = try self.appendAckFrame(&self.app_space, &payload);
         const pn = self.app_space.next_tx_pn;
-        const wire_len = try self.protectApp(pn, payload[0..payload_len], &wire);
+        // P1-opt: 直接加密到出站槽位，省去 1500 字节 wire 暂存与二次 memcpy
         const slot = try self.reservePendingTxSlot();
-        @memcpy(slot.data[0..wire_len], wire[0..wire_len]);
+        const wire_len = self.protectApp(pn, payload[0..payload_len], slot.data[0..]) catch |err| {
+            rollbackPendingTxSlot(self);
+            return err;
+        };
         slot.len = wire_len;
         slot.space = .app;
         slot.pn = pn;
@@ -465,20 +523,28 @@ pub const NativeConnection = struct {
     }
 
     fn reserveSpace(self: *NativeConnection, space: TxSpace) !*PendingTxPacket {
-        if (!self.trackerHasCapacity(space, 1)) return error.WouldBlock;
+        return self.reserveSpaceFor(space, false);
+    }
+
+    fn reserveSpaceFor(self: *NativeConnection, space: TxSpace, probe: bool) !*PendingTxPacket {
+        if (!self.trackerHasCapacityFor(space, 1, probe) or (!probe and self.tx_count >= MAX_PENDING_TX - 1)) return error.WouldBlock;
         const slot = try self.reservePendingTxSlot();
         slot.space = space;
         return slot;
     }
 
     fn trackerHasCapacity(self: *const NativeConnection, space: TxSpace, needed: usize) bool {
+        return self.trackerHasCapacityFor(space, needed, false);
+    }
+
+    fn trackerHasCapacityFor(self: *const NativeConnection, space: TxSpace, needed: usize, probe: bool) bool {
         const tracker = switch (space) {
             .initial => &self.initial_sent,
             .handshake => &self.handshake_sent,
             .app => &self.app_sent,
         };
         const queued = self.countQueued(space);
-        if (needed > recovery.MAX_TRACKED_PACKETS -| (tracker.count + queued)) return false;
+        if (needed > (recovery.MAX_TRACKED_PACKETS - @as(usize, if (probe) 0 else 1)) -| (tracker.count + queued)) return false;
         for (0..needed) |i| {
             if (tracker.slots[(tracker.tail + queued + i) % recovery.MAX_TRACKED_PACKETS] != null) return false;
         }
@@ -487,8 +553,43 @@ pub const NativeConnection = struct {
 
     /// 入队一个待发数据报（保留作为兼容入口）
     pub fn pushPendingTx(self: *NativeConnection, pkt: PendingTxPacket) !void {
+        if (self.tx_count >= MAX_PENDING_TX - 1 or (pkt.tracked and !self.trackerHasCapacity(pkt.space, 1))) return error.WouldBlock;
         const slot = try self.reservePendingTxSlot();
         slot.* = pkt;
+    }
+
+    /// RFC 9002 §5.3/A.2.2：握手确认前 in-flight 的是 Initial/Handshake 空间的
+    /// 包，PTO 不得计入本端宣告的 max_ack_delay（对端在那几个空间不对其
+    /// 做定时器校正）；确认后（1-RTT）才计入。服务端以 established（Client
+    /// Finished 处理成功）作为握手确认点。draining/旧密钥窗口不依赖此函数，
+    /// 固定含 max_ack_delay 取保守上界。
+    fn ptoIncludesMaxAckDelay(self: *const NativeConnection) bool {
+        return self.state == .established;
+    }
+
+    pub fn lossDeadline(self: *const NativeConnection) ?u64 {
+        if (self.state == .closing or self.state == .draining or self.state == .closed) return null;
+        var earliest: ?u64 = null;
+        for ([_]?u64{ self.initial_sent.loss_time, self.handshake_sent.loss_time, self.app_sent.loss_time }) |time| {
+            if (time) |value| earliest = @min(earliest orelse std.math.maxInt(u64), value);
+        }
+        return earliest;
+    }
+
+    /// A pending time-threshold loss takes priority over PTO (RFC 9002 §6.2).
+    pub fn recoveryDeadline(self: *const NativeConnection) ?u64 {
+        if (self.state == .closing or self.state == .draining or self.state == .closed) return null;
+        return self.lossDeadline() orelse self.pto_deadline;
+    }
+
+    fn processLoss(self: *NativeConnection, space: retransmit.Space, result: recovery.SentPacketTracker.AckProcessResult, now_ts: u64) void {
+        for (result.lostPnSlice()) |pn| self.retransmit_ledger.lost(space, pn);
+        if (result.lost_bytes > 0) self.congestion_ctrl.onCongestionEvent(
+            now_ts,
+            result.largest_lost_sent_time_ns orelse now_ts,
+            self.initial_sent.bytes_in_flight + self.handshake_sent.bytes_in_flight + self.app_sent.bytes_in_flight,
+            result.lost_bytes,
+        );
     }
 
     /// 超时处理与 PTO 退避（支持 handshaking 与 established 稳态探测）
@@ -500,10 +601,31 @@ pub const NativeConnection = struct {
             }
         }
         if (self.state == .closing or self.state == .draining or self.state == .closed) return;
+        if (self.lossDeadline()) |deadline| {
+            if (deadline > now_ts) return;
+            self.processLoss(.initial, self.initial_sent.detectLost(now_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt), now_ts);
+            self.processLoss(.handshake, self.handshake_sent.detectLost(now_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt), now_ts);
+            self.processLoss(.application, self.app_sent.detectLost(now_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt), now_ts);
+            self.flushRetransmissions();
+            if (self.initial_sent.bytes_in_flight == 0 and self.handshake_sent.bytes_in_flight == 0 and self.app_sent.bytes_in_flight == 0) self.pto_deadline = null;
+            return;
+        }
         self.pto_count +|= 1;
-        const pto_dur = self.rtt.computePto(self.pto_count);
-        self.pto_deadline = now_ts + pto_dur;
+        const pto_dur = self.rtt.computePto(self.pto_count, self.ptoIncludesMaxAckDelay());
+        self.pto_deadline = now_ts +| pto_dur;
 
+        for ([_]TxSpace{ .initial, .handshake, .app }) |space| {
+            const tracker = switch (space) {
+                .initial => &self.initial_sent,
+                .handshake => &self.handshake_sent,
+                .app => &self.app_sent,
+            };
+            if (tracker.retireProbe()) |pn| self.retransmit_ledger.retireProbe(switch (space) {
+                .initial => .initial,
+                .handshake => .handshake,
+                .app => .application,
+            }, pn);
+        }
         if (self.queueCrypto(.initial, true) catch {
             self.close(0x01, "CRYPTO retransmission failure");
             return;
@@ -522,17 +644,28 @@ pub const NativeConnection = struct {
             var ping_payload: [8]u8 = undefined;
             const ping_len = FrameWriter.writePing(&ping_payload) catch 0;
             if (ping_len > 0) {
-                const slot = self.reserveSpace(.app) catch return;
+                const slot = self.reserveSpaceFor(.app, true) catch return;
                 const tx_pn = self.app_space.next_tx_pn;
                 self.app_space.next_tx_pn += 1;
                 slot.len = self.protectApp(tx_pn, ping_payload[0..ping_len], &slot.data) catch 0;
                 if (slot.len > 0) {
                     slot.pn = tx_pn;
                     slot.tracked = true;
+                    slot.pto_probe = true;
                     slot.space = .app;
                 }
             }
         }
+    }
+
+    /// P0-opt: 把对端 ACK 的 ack_delay 编码值解码为 ns：raw µs×2^exponent，
+    /// 封顶在对端宣告的 max_ack_delay（先除后乘避免移位溢出）。
+    fn peerAckDelayNs(self: *const NativeConnection, raw: u64) u64 {
+        const exp: u6 = @intCast(@min(self.peer_ack_delay_exponent, 63));
+        const cap_us = self.peer_max_ack_delay_ns / std.time.ns_per_us;
+        const scale: u64 = @as(u64, 1) << exp;
+        const us = if (raw > cap_us / scale) cap_us else raw * scale;
+        return us *% std.time.ns_per_us;
     }
 
     fn onAck(self: *NativeConnection, space: *PnSpace, tracker: *recovery.SentPacketTracker, ack: Frame.AckFrame) !void {
@@ -543,28 +676,20 @@ pub const NativeConnection = struct {
         if (space.largest_acked_pn == null or ack.largest_acknowledged > space.largest_acked_pn.?) {
             space.largest_acked_pn = ack.largest_acknowledged;
         }
-        const result = tracker.onAckFrame(ack, self.last_activity_ts, self.rtt.smoothed_rtt);
-        for (result.lostPnSlice()) |pn| self.retransmit_ledger.lost(ledger_space, pn);
-        self.flushRetransmissions();
-        if (self.state == .established) self.flushResponses();
-        if (result.rtt_sample) |sample| self.rtt.update(sample, 0);
+        if (tracker.ackRttSample(ack, self.last_activity_ts)) |sample| self.rtt.update(sample, self.peerAckDelayNs(ack.ack_delay), self.state == .established);
+        const result = tracker.onAckFrame(ack, self.last_activity_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt);
         if (result.acked_bytes > 0) {
-            self.congestion_ctrl.onPacketAcked(result.acked_bytes, self.last_activity_ts, self.rtt.smoothed_rtt);
+            self.congestion_ctrl.onPacketAckedWithDelivery(result.delivered_bytes, self.last_activity_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt, result.delivery);
             self.pto_count = 0;
         }
-        if (result.lost_bytes > 0) {
-            self.congestion_ctrl.onCongestionEvent(
-                self.last_activity_ts,
-                result.largest_lost_sent_time_ns orelse self.last_activity_ts,
-                self.app_sent.bytes_in_flight,
-                result.lost_bytes,
-            );
-        }
+        self.processLoss(ledger_space, result, self.last_activity_ts);
+        self.flushRetransmissions();
+        if (self.state == .established) self.flushResponses();
         if (result.acked_packets > 0 or result.lost_packets > 0) {
             if (self.initial_sent.bytes_in_flight == 0 and self.handshake_sent.bytes_in_flight == 0 and self.app_sent.bytes_in_flight == 0) {
                 self.pto_deadline = null;
             } else if (result.acked_packets > 0) {
-                self.pto_deadline = self.last_activity_ts +| self.rtt.computePto(self.pto_count);
+                self.pto_deadline = self.last_activity_ts +| self.rtt.computePto(self.pto_count, self.ptoIncludesMaxAckDelay());
             }
         }
     }
@@ -679,14 +804,19 @@ pub const NativeConnection = struct {
         }
     }
 
+    fn validateReclaimedStream(self: *const NativeConnection, id: i64, offset: u64, len: usize, fin: bool) !bool {
+        const final_size = self.reclaimed_streams.get(id) orelse return false;
+        const end = std.math.add(u64, offset, @intCast(len)) catch return error.FinalSizeViolation;
+        if (end > final_size or (fin and end != final_size)) return error.FinalSizeViolation;
+        return true;
+    }
+
     fn onResetStream(self: *NativeConnection, reset: Frame.ResetStreamFrame) !void {
         try self.validatePeerSendStream(reset.stream_id);
         var stream = self.streams.get(reset.stream_id);
         if (stream == null) {
-            if (self.streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
-            // 水位线以下：该 bidi 流已回收（响应已发完），迟到的 RESET_STREAM 直接忽略。
-            // 不能报错：否则 ingest 层会因协议违规杀掉整条连接（慢网络重传场景下会级联失败）。
-            if ((reset.stream_id & 3) == 0 and @as(u64, @intCast(reset.stream_id)) / 4 < self.peer_next_bidi_index) return;
+            if (try self.validateReclaimedStream(reset.stream_id, reset.final_size, 0, true)) return;
+            if (self.streams.count() + self.reclaimed_streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
             const fresh = try Stream.init(self.allocator, reset.stream_id);
             errdefer fresh.deinit();
             try fresh.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
@@ -707,7 +837,10 @@ pub const NativeConnection = struct {
 
     fn onPeerClose(self: *NativeConnection) void {
         self.state = .draining;
-        self.draining_deadline = self.last_activity_ts +| (3 *| self.rtt.computePto(0));
+        self.initial_sent.loss_time = null;
+        self.handshake_sent.loss_time = null;
+        self.app_sent.loss_time = null;
+        self.draining_deadline = self.last_activity_ts +| (3 *| self.rtt.computePto(0, true));
         self.pto_deadline = null;
         self.close_pending = false;
         self.retransmit_ledger.discardSpace(.initial);
@@ -731,6 +864,23 @@ pub const NativeConnection = struct {
         self.pending_response_bytes += owned.len;
         // 不在此处同步 flush：调用点（handleShortPacket 帧处理）仍持有 Stream 指针，
         // 提前发完会标记回收并在包末 sweep 后造成悬挂引用；由 ingestDatagram 包末统一 flush。
+    }
+
+    /// P1-opt: 接管「已拥有」的响应字节并入队（调用方经 ArrayList.toOwnedSlice 取得，
+    /// 恰好 len 尺寸、由 self.allocator 分配），省去对整段响应的一次 dupe 拷贝。
+    /// 无论成功或失败都接管 `owned`：失败路径就地释放，成功路径交由 pending_responses 回收。
+    fn queueResponseOwned(self: *NativeConnection, stream_id: i64, owned: []u8) !void {
+        if (self.pending_responses.contains(stream_id)) {
+            self.allocator.free(owned);
+            return error.ResponseAlreadyQueued;
+        }
+        if (owned.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) {
+            self.allocator.free(owned);
+            return error.ResponseTooLarge;
+        }
+        errdefer self.allocator.free(owned);
+        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = owned });
+        self.pending_response_bytes += owned.len;
     }
 
     fn flushResponses(self: *NativeConnection) void {
@@ -770,22 +920,20 @@ pub const NativeConnection = struct {
     fn tryQueueClose(self: *NativeConnection) void {
         if (!self.close_pending) return;
         if (self.appKeysReady()) {
-            const slot = self.reserveSpace(.app) catch return;
+            const slot = self.reserveSpaceFor(.app, true) catch return;
             const pn = self.app_space.next_tx_pn;
             slot.len = self.protectApp(pn, self.close_payload[0..self.close_payload_len], &slot.data) catch {
-                self.tx_tail = (self.tx_tail + MAX_PENDING_TX - 1) % MAX_PENDING_TX;
-                self.tx_count -= 1;
+                rollbackPendingTxSlot(self);
                 return;
             };
             self.app_space.next_tx_pn += 1;
             slot.pn = pn;
             slot.tracked = true;
         } else if (self.initial_space.crypto_keys.tx_aead != null) {
-            const slot = self.reserveSpace(.initial) catch return;
+            const slot = self.reserveSpaceFor(.initial, true) catch return;
             const pn = self.initial_space.next_tx_pn;
             slot.len = crypto.protectLongPacket(self.crypto_prov, &self.initial_space.crypto_keys, .initial, packet.QUIC_VERSION_V1, self.dcid, self.scid, &.{}, pn, 2, self.close_payload[0..self.close_payload_len], &slot.data) catch {
-                self.tx_tail = (self.tx_tail + MAX_PENDING_TX - 1) % MAX_PENDING_TX;
-                self.tx_count -= 1;
+                rollbackPendingTxSlot(self);
                 return;
             };
             self.initial_space.next_tx_pn += 1;
@@ -803,6 +951,10 @@ pub const NativeConnection = struct {
     fn closeWithKind(self: *NativeConnection, is_app: bool, error_code: u64, reason: []const u8) void {
         if (self.state == .closing or self.state == .draining or self.state == .closed) return;
         self.state = .closing;
+        self.pto_deadline = null;
+        self.initial_sent.loss_time = null;
+        self.handshake_sent.loss_time = null;
+        self.app_sent.loss_time = null;
         for (0..self.tx_count) |i| {
             const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
             queued.retransmit_reservation = null;
@@ -810,7 +962,7 @@ pub const NativeConnection = struct {
         self.retransmit_ledger.discardSpace(.initial);
         self.retransmit_ledger.discardSpace(.handshake);
         self.retransmit_ledger.discardSpace(.application);
-        self.draining_deadline = self.last_activity_ts +| (3 *| self.rtt.computePto(0));
+        self.draining_deadline = self.last_activity_ts +| (3 *| self.rtt.computePto(0, true));
 
         self.close_payload_len = FrameWriter.writeConnectionClose(&self.close_payload, is_app, error_code, if (is_app) null else 0, reason) catch return;
         self.close_pending = true;
@@ -830,6 +982,9 @@ pub const NativeConnection = struct {
             };
             // 对端 FIN 晚于响应发完的流，留待后续 sweep 再检查。
             if (!st.fin_received) continue;
+            const final_size = st.rx_final_size orelse continue;
+            // If allocation fails, retain the original stream and retry later.
+            self.reclaimed_streams.put(self.allocator, stream_id, final_size) catch continue;
             _ = self.streams.fetchRemove(stream_id);
             // Stream.deinit 内部已自行 allocator.destroy(self)，不可重复 destroy。
             st.deinit();
@@ -842,8 +997,8 @@ pub const NativeConnection = struct {
 
     /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包）
     pub fn ingestDatagram(self: *NativeConnection, raw_pkt: []u8, now_ts: u64) !void {
-        self.last_activity_ts = now_ts;
-        self.bytes_received += raw_pkt.len;
+        self.rx_datagram_ts = now_ts;
+        self.bytes_received +|= raw_pkt.len;
         if (raw_pkt.len == 0 or self.state == .closed or self.state == .draining) return;
         self.sweepReclaimableStreams();
 
@@ -866,6 +1021,9 @@ pub const NativeConnection = struct {
             if (is_long) {
                 const raw_hdr = Header.parseRaw(remaining, self.scid.len) catch break;
                 const lh = raw_hdr.long_header;
+                // The rule applies to the UDP datagram, including an Initial
+                // that follows another coalesced long-header packet.
+                if (lh.packet_type == .initial and raw_pkt.len < 1200) break;
 
                 consumed = switch (lh.packet_type) {
                     .initial => try self.handleInitialPacket(remaining, lh),
@@ -881,6 +1039,7 @@ pub const NativeConnection = struct {
             if (consumed == 0 or consumed >= remaining.len) break;
             offset += consumed;
         }
+        self.flushRetransmissions();
         self.flushResponses();
         if (self.state == .established) try self.queueAppAck();
     }
@@ -895,6 +1054,7 @@ pub const NativeConnection = struct {
             self.scid.len,
             &self.plaintext_scratch,
         );
+        self.last_activity_ts = self.rx_datagram_ts;
 
         // 记下客户端 SCID（对端在此包后指定自己的 SCID 作为后续发包的 DCID）
         if (self.first_client_scid) |first| {
@@ -905,7 +1065,9 @@ pub const NativeConnection = struct {
         const pn = unprotect_res.packet_number;
         if (self.initial_space.largest_rx_pn == null or pn > self.initial_space.largest_rx_pn.?) {
             self.initial_space.largest_rx_pn = pn;
+            self.initial_space.largest_rx_ts = self.last_activity_ts;
         }
+        self.initial_space.rx_pns.insert(pn);
         self.initial_space.ack_needed = true;
 
         var client_hello_data: ?[]const u8 = null;
@@ -957,6 +1119,10 @@ pub const NativeConnection = struct {
             var flight = try t_prov.processClientHello(self.allocator, ch, server_params);
             errdefer if (self.tls_flight == null) t_prov.freeFlight(self.allocator, &flight);
             const client_params = try transport_params.decodeClient(self.allocator, flight.client_transport_params orelse return error.MissingTransportParameters, self.first_client_scid orelse return error.MissingInitialSourceConnectionId);
+            self.peer_idle_timeout_ms = client_params.max_idle_timeout;
+            // P0-opt: 存下对端 ack_delay 解码参数（decode 已校验 exponent<=20、ms<=16383）
+            self.peer_ack_delay_exponent = @intCast(client_params.ack_delay_exponent);
+            self.peer_max_ack_delay_ns = client_params.max_ack_delay *% std.time.ns_per_ms;
             self.max_data_remote = client_params.initial_max_data;
             self.max_stream_data_remote_bidi_local = client_params.initial_max_stream_data_bidi_local;
             self.max_stream_data_remote_bidi_remote = client_params.initial_max_stream_data_bidi_remote;
@@ -1020,6 +1186,29 @@ pub const NativeConnection = struct {
     fn flushRetransmissions(self: *NativeConnection) void {
         self.flushCrypto();
         if (self.state != .established) return;
+        if (self.handshake_done_pending and self.retransmit_ledger.canAddAndReserve(1, 0)) {
+            _ = self.retransmit_ledger.add(.{ .handshake_done = {} }, .application, 0, &.{}) catch {
+                self.close(0x01, "handshake confirmation failure");
+                return;
+            };
+            self.handshake_done_pending = false;
+        }
+        if (self.h3_control_pending) {
+            var control = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+            defer control.deinit(self.allocator);
+            http3_server.encodeControlStreamInit(&control, self.allocator) catch {
+                self.close(0x01, "HTTP/3 control stream failure");
+                return;
+            };
+            self.sendStreamData(3, control.items, false) catch |err| switch (err) {
+                error.WouldBlock, error.StreamLimitReached => {},
+                else => {
+                    self.close(0x01, "HTTP/3 control stream failure");
+                    return;
+                },
+            };
+            if (self.stream_tx_offsets.contains(3)) self.h3_control_pending = false;
+        }
         self.queueMessageResets() catch {
             self.close(0x01, "request reset failure");
             return;
@@ -1255,7 +1444,8 @@ pub const NativeConnection = struct {
     }
 
     fn queueStream(self: *NativeConnection, probe: bool) !bool {
-        if (self.state != .established or !self.appKeysReady() or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacity(.app, 1)) return false;
+        if (self.state != .established or !self.appKeysReady() or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(.app, 1, probe) or (!probe and (self.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
+        if (probe and self.retransmit_ledger.free_copies == 0) return false;
         const range = self.retransmit_ledger.select(.application, probe) orelse return false;
         try self.queueStreamRange(range.id, probe);
         return true;
@@ -1270,7 +1460,7 @@ pub const NativeConnection = struct {
         var payload: [1400]u8 = undefined;
         var pos: usize = 0;
         const include_ack = self.app_space.ack_needed and self.app_space.largest_rx_pn != null;
-        if (include_ack) pos += try FrameWriter.writeAck(payload[pos..], self.app_space.largest_rx_pn.?, 0, 0);
+        if (include_ack) pos += try self.appendAckFrame(&self.app_space, payload[pos..]);
         pos += switch (snapshot.kind) {
             .stream => |stream| try FrameWriter.writeStream(payload[pos..], @intCast(stream.id), snapshot.offset, data[0..snapshot.len], stream.fin),
             .max_data => |credit| try FrameWriter.writeMaxData(payload[pos..], credit.maximum),
@@ -1278,15 +1468,21 @@ pub const NativeConnection = struct {
             .max_streams => |credit| try FrameWriter.writeMaxStreams(payload[pos..], credit.is_bidi, credit.maximum),
             .retire_connection_id => |sequence| try FrameWriter.writeRetireConnectionId(payload[pos..], sequence),
             .reset_stream => |reset| try FrameWriter.writeResetStream(payload[pos..], reset.id, reset.code, reset.final_size),
+            .handshake_done => try FrameWriter.writeHandshakeDone(payload[pos..]),
             else => return error.InvalidRangeKind,
         };
-        var wire: [1500]u8 = undefined;
-        const wire_len = try self.protectApp(pn, payload[0..pos], &wire);
-        const slot = try self.reserveSpace(.app);
-        @memcpy(slot.data[0..wire_len], wire[0..wire_len]);
+        // P1-opt: 直接加密到出站槽位，省去 1500 字节 wire 暂存与二次 memcpy。
+        // 账本预留已建立，加密失败必须一并回滚，交由调用方 flushRetransmissions 关连接。
+        const slot = try self.reserveSpaceFor(.app, probe);
+        const wire_len = self.protectApp(pn, payload[0..pos], slot.data[0..]) catch |err| {
+            self.retransmit_ledger.cancel(reservation) catch unreachable;
+            rollbackPendingTxSlot(self);
+            return err;
+        };
         slot.len = wire_len;
         slot.pn = pn;
         slot.tracked = true;
+        slot.pto_probe = probe;
         slot.retransmit_reservation = reservation;
         self.app_space.next_tx_pn += 1;
         if (include_ack) self.app_space.ack_needed = false;
@@ -1313,7 +1509,8 @@ pub const NativeConnection = struct {
             .handshake => &self.handshake_space,
             .application => unreachable,
         };
-        if (pn_space.crypto_keys.tx_aead == null or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacity(tx_space, 1)) return false;
+        if (pn_space.crypto_keys.tx_aead == null or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(tx_space, 1, probe) or (!probe and (self.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
+        if (probe and self.retransmit_ledger.free_copies == 0) return false;
         const range = self.retransmit_ledger.select(space, probe) orelse return false;
         const pn = pn_space.next_tx_pn;
         const reservation = try self.retransmit_ledger.reserve(range.id, space, pn, probe);
@@ -1323,7 +1520,7 @@ pub const NativeConnection = struct {
         var payload: [1200]u8 = undefined;
         var pos: usize = 0;
         const include_ack = space == .initial and pn_space.ack_needed and pn_space.largest_rx_pn != null;
-        if (include_ack) pos += try FrameWriter.writeAck(payload[pos..], pn_space.largest_rx_pn.?, 0, 0);
+        if (include_ack) pos += try self.appendAckFrame(pn_space, payload[pos..]);
         pos += try FrameWriter.writeCrypto(payload[pos..], snapshot.offset, data[0..snapshot.len]);
         if (space == .initial) {
             // At this size the QUIC length field takes two bytes. Include the
@@ -1333,14 +1530,18 @@ pub const NativeConnection = struct {
             const min_payload = 1200 - overhead;
             if (pos < min_payload) pos += try FrameWriter.writePadding(payload[pos..], min_payload - pos);
         }
-        var wire: [1500]u8 = undefined;
-        const wire_len = try crypto.protectLongPacket(self.crypto_prov, &pn_space.crypto_keys, if (space == .initial) .initial else .handshake, packet.QUIC_VERSION_V1, self.dcid, self.scid, &.{}, pn, 2, payload[0..pos], &wire);
-        const slot = try self.reserveSpace(tx_space);
-        @memcpy(slot.data[0..wire_len], wire[0..wire_len]);
+        // P1-opt: 直接加密到出站槽位，省去 1500 字节 wire 暂存与二次 memcpy
+        const slot = try self.reserveSpaceFor(tx_space, probe);
+        const wire_len = crypto.protectLongPacket(self.crypto_prov, &pn_space.crypto_keys, if (space == .initial) .initial else .handshake, packet.QUIC_VERSION_V1, self.dcid, self.scid, &.{}, pn, 2, payload[0..pos], slot.data[0..]) catch |err| {
+            self.retransmit_ledger.cancel(reservation) catch unreachable;
+            rollbackPendingTxSlot(self);
+            return err;
+        };
         slot.len = wire_len;
         slot.pn = pn;
         slot.space = tx_space;
         slot.tracked = true;
+        slot.pto_probe = probe;
         slot.retransmit_reservation = reservation;
         pn_space.next_tx_pn += 1;
         if (include_ack) pn_space.ack_needed = false;
@@ -1359,11 +1560,15 @@ pub const NativeConnection = struct {
             self.scid.len,
             &self.plaintext_scratch,
         );
+        self.last_activity_ts = self.rx_datagram_ts;
+        self.address_validated = true;
 
         const pn = unprotect_res.packet_number;
         if (self.handshake_space.largest_rx_pn == null or pn > self.handshake_space.largest_rx_pn.?) {
             self.handshake_space.largest_rx_pn = pn;
+            self.handshake_space.largest_rx_ts = self.last_activity_ts;
         }
+        self.handshake_space.rx_pns.insert(pn);
         self.handshake_space.ack_needed = true;
 
         var client_finished_data: ?[]const u8 = null;
@@ -1410,27 +1615,10 @@ pub const NativeConnection = struct {
 
             // 握手完成：发送 HANDSHAKE_DONE (RFC 9000 §19.20)
             if (self.appKeysReady()) {
+                self.handshake_done_pending = true;
+                self.h3_control_pending = true;
                 try self.queueHandshakeAck();
-                var done_payload: [32]u8 = undefined;
-                var dpos: usize = 0;
-                dpos += try FrameWriter.writeHandshakeDone(done_payload[dpos..]);
-
-                const done_slot = try self.reserveSpace(.app);
-                const tx_pn = self.app_space.next_tx_pn;
-                self.app_space.next_tx_pn += 1;
-
-                done_slot.len = try self.protectApp(tx_pn, done_payload[0..dpos], &done_slot.data);
-                done_slot.pn = tx_pn;
-                done_slot.tracked = true;
-                done_slot.space = .app;
-
-                // 发送服务端 HTTP/3 控制流初始序列 (Stream Type 0x00 + SETTINGS 帧, RFC 9114 §6.2.1 / §7.2.4)
-                // 服务端发起的单向流 stream_id = 3 (0b11)
-                var ctrl_buf = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-                defer ctrl_buf.deinit(self.allocator);
-                if (http3_server.encodeControlStreamInit(&ctrl_buf, self.allocator)) {
-                    _ = self.sendStreamData(3, ctrl_buf.items, false) catch {};
-                } else |_| {}
+                self.flushRetransmissions();
             }
         }
         return unprotect_res.consumed_bytes;
@@ -1444,7 +1632,7 @@ pub const NativeConnection = struct {
         const chunk_size: usize = 1200;
         const needed = if (data.len == 0) @as(usize, @intFromBool(fin)) else 1 + (data.len - 1) / chunk_size;
         if (needed == 0) return;
-        if (needed > MAX_PENDING_TX - self.tx_count or !self.trackerHasCapacity(.app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len)) return error.WouldBlock;
+        if (needed > (MAX_PENDING_TX - 1) -| self.tx_count or !self.trackerHasCapacity(.app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
         if (data.len > self.max_data_remote -| self.data_sent) return error.StreamLimitReached;
         const stream_type = stream_mod.StreamType.fromId(stream_id);
         if (stream_type == .server_bidi and @as(u64, @intCast(@divTrunc(stream_id, 4))) >= self.max_streams_remote_bidi) return error.StreamLimitReached;
@@ -1520,14 +1708,17 @@ pub const NativeConnection = struct {
             try ku.unprotect(raw_pkt, self.app_space.largest_rx_pn orelse 0, self.scid.len, &self.plaintext_scratch)
         else
             try crypto.unprotectPacket(self.crypto_prov, &self.app_space.crypto_keys, raw_pkt, self.app_space.largest_rx_pn orelse 0, self.scid.len, &self.plaintext_scratch);
+        self.last_activity_ts = self.rx_datagram_ts;
         if (self.app_key_update) |*ku| {
-            if (ku.rx_phase != old_phase) self.old_key_deadline = self.last_activity_ts +| (3 *| self.rtt.computePto(0));
+            if (ku.rx_phase != old_phase) self.old_key_deadline = self.last_activity_ts +| (3 *| self.rtt.computePto(0, true));
         }
 
         const pn = unprotect_res.packet_number;
         if (self.app_space.largest_rx_pn == null or pn > self.app_space.largest_rx_pn.?) {
             self.app_space.largest_rx_pn = pn;
+            self.app_space.largest_rx_ts = self.last_activity_ts;
         }
+        self.app_space.rx_pns.insert(pn);
         var iter = FrameIterator.init(unprotect_res.payload);
         while (try iter.next()) |f| {
             switch (f) {
@@ -1562,15 +1753,12 @@ pub const NativeConnection = struct {
                     try self.validatePeerSendStream(sf.stream_id);
                     var st = self.streams.get(sf.stream_id);
                     if (st == null) {
-                        // 水位线以下：该 bidi 流已回收完成，迟到的请求重传帧（因 ACK 丢包）静默丢弃。
-                        // 报 InvalidStreamState 会让 ingest 层杀掉整条连接，长压下造成级联失败。
-                        if ((sf.stream_id & 3) == 0 and @as(u64, @intCast(sf.stream_id)) / 4 < self.peer_next_bidi_index) continue;
-                        if (self.streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+                        if (try self.validateReclaimedStream(sf.stream_id, sf.offset, sf.data.len, sf.fin)) continue;
+                        if (self.streams.count() + self.reclaimed_streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
                         const new_stream = try Stream.init(self.allocator, sf.stream_id);
                         errdefer new_stream.deinit();
                         try new_stream.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
                         try self.streams.put(self.allocator, sf.stream_id, new_stream);
-                        if ((sf.stream_id & 3) == 0) self.peer_next_bidi_index = @max(self.peer_next_bidi_index, @as(u64, @intCast(sf.stream_id)) / 4 + 1);
                         st = new_stream;
                     }
                     const delta = try st.?.previewRxFlowControlDelta(sf.offset, sf.data.len, sf.fin);
@@ -1624,7 +1812,9 @@ pub const NativeConnection = struct {
                                         .body = resp_body,
                                     };
                                     try http3_server.encodeResponse(h3_res, &resp_arr, self.allocator);
-                                    try self.queueResponse(sf.stream_id, resp_arr.items);
+                                    // P1-opt: 直接把编码缓冲的所有权移交入队，省去一次 dupe。
+                                    const owned = try resp_arr.toOwnedSlice(self.allocator);
+                                    try self.queueResponseOwned(sf.stream_id, owned);
                                     st.?.response_sent = true;
                                     dispatched = true;
                                 }
@@ -1886,6 +2076,9 @@ test "NativeConnection Client Initial ingestion produces Server Initial response
 
     // 服务端接收数据报
     try conn.ingestDatagram(wire_pkt[0..wire_len], 1001);
+    try testing.expectEqual(ConnectionState.initial, conn.state);
+    @memset(wire_pkt[wire_len..], 0);
+    try conn.ingestDatagram(&wire_pkt, 1002);
 
     // 验证状态推进至 handshaking
     try testing.expectEqual(ConnectionState.handshaking, conn.state);
@@ -2003,7 +2196,7 @@ test "NativeConnection Coalesced Packet, Steady-State ACK & PTO Probe & CONNECTI
 
     // 模拟服务端发包登记到 sent_tracker
     try conn.app_space.sent_numbers.record(10);
-    conn.app_sent.onPacketSent(.{
+    try conn.app_sent.onPacketSent(.{
         .packet_number = 10,
         .time_sent_ns = 1000,
         .bytes_sent = 100,
@@ -2125,7 +2318,7 @@ test "NativeConnection Large Data Packetizer, HTTP3 Uni Control Stream & Congest
     // 模拟服务端发包 50, 51, 52, 53, 54
     for (50..55) |pn| {
         try conn.app_space.sent_numbers.record(pn);
-        conn.app_sent.onPacketSent(.{
+        try conn.app_sent.onPacketSent(.{
             .packet_number = pn,
             .time_sent_ns = 1000,
             .bytes_sent = 1200,
@@ -2198,7 +2391,7 @@ test "HTTP3 response remains owned across queue refill" {
     try conn.queueResponse(0, body);
     // queueResponse 仅入队；出站由包末/引擎驱动的统一 flush 点执行（回收与帧处理指针隔离）。
     conn.flushResponses();
-    try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.tx_count);
+    try testing.expectEqual(@as(usize, MAX_PENDING_TX - 1), conn.tx_count);
     try testing.expectEqual(@as(usize, 1), conn.pending_responses.count());
     var sent: usize = 0;
     while (conn.popPendingTx()) |_| {
@@ -2275,9 +2468,10 @@ test "encrypted Initial CRYPTO fragments call TLS provider once" {
             var payload: [128]u8 = undefined;
             var pos = try FrameWriter.writeCrypto(&payload, offset, data);
             pos += try FrameWriter.writePadding(payload[pos..], 80 - pos);
-            var wire: [256]u8 = undefined;
+            var wire: [1200]u8 = undefined;
             const len = try crypto.protectLongPacket(prov, keys, .initial, packet.QUIC_VERSION_V1, dcid, scid, &.{}, pn, 2, payload[0..pos], &wire);
-            try conn.ingestDatagram(wire[0..len], 1000 + pn);
+            @memset(wire[len..], 0);
+            try conn.ingestDatagram(&wire, 1000 + pn);
         }
     };
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
@@ -2319,7 +2513,7 @@ test "CRYPTO loss retransmits with a new packet number and late ACK retires it" 
     try testing.expectError(error.AckOfUnsentPacket, conn.onAck(&conn.initial_space, &conn.initial_sent, .{ .largest_acknowledged = 3, .ack_delay = 0, .first_ack_range = 0 }));
     for (1..4) |pn| try conn.initial_space.sent_numbers.record(pn);
     conn.initial_space.next_tx_pn = 4;
-    conn.initial_sent.onPacketSent(.{ .packet_number = 3, .time_sent_ns = 110, .bytes_sent = 10 });
+    try conn.initial_sent.onPacketSent(.{ .packet_number = 3, .time_sent_ns = 110, .bytes_sent = 10 });
     conn.last_activity_ts = 120;
     try conn.onAck(&conn.initial_space, &conn.initial_sent, .{ .largest_acknowledged = 3, .ack_delay = 0, .first_ack_range = 0 });
     try testing.expectEqual(@as(usize, 1), conn.tx_count);
@@ -2410,6 +2604,48 @@ fn testStreamConnection(allocator: std.mem.Allocator, prov: cp.CryptoProvider) !
     @memcpy(&conn.app_space.crypto_keys.tx_iv, &iv);
     conn.state = .established;
     return conn;
+}
+
+test "handshake done survives loss until an acknowledged copy" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try testStreamConnection(a, provider.provider());
+    defer conn.deinit();
+    conn.handshake_done_pending = true;
+    conn.flushRetransmissions();
+    const first_pn = conn.peekPendingTx().?.pn;
+    try std.testing.expect(conn.peekPendingTx().?.retransmit_reservation != null);
+    conn.consumePendingTxAt(100);
+    conn.retransmit_ledger.lost(.application, first_pn);
+    conn.flushRetransmissions();
+    const second_pn = conn.peekPendingTx().?.pn;
+    try std.testing.expect(second_pn != first_pn);
+    conn.consumePendingTxAt(200);
+    conn.retransmit_ledger.ack(.application, second_pn);
+    try std.testing.expect(conn.retransmit_ledger.select(.application, true) == null);
+}
+
+test "HTTP3 control stream retries after send queue backpressure" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try testStreamConnection(a, provider.provider());
+    defer conn.deinit();
+    for (0..MAX_PENDING_TX) |_| {
+        const slot = try conn.reservePendingTxSlot();
+        slot.space = .app;
+        slot.pn = conn.app_space.next_tx_pn;
+        conn.app_space.next_tx_pn += 1;
+        slot.len = 1;
+        slot.data[0] = 0;
+    }
+    conn.h3_control_pending = true;
+    conn.flushRetransmissions();
+    try std.testing.expect(conn.h3_control_pending);
+    conn.consumePendingTxAt(100);
+    try std.testing.expect(conn.h3_control_pending);
+    conn.consumePendingTxAt(101);
+    try std.testing.expect(!conn.h3_control_pending);
+    try std.testing.expect(conn.stream_tx_offsets.contains(3));
 }
 
 test "H3 request is dispatched and consumed only after contiguous FIN" {
@@ -2813,14 +3049,14 @@ test "STREAM uncommitted packet cannot be acknowledged and queue full is backpre
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try testStreamConnection(testing.allocator, provider.provider());
     defer conn.deinit();
-    for (0..MAX_PENDING_TX) |i| try conn.sendStreamData(@intCast(i * 4), "x", false);
+    for (0..MAX_PENDING_TX - 1) |i| try conn.sendStreamData(@intCast(i * 4), "x", false);
     try testing.expectError(error.WouldBlock, conn.sendStreamData(40, "x", true));
     try testing.expect(conn.stream_tx_offsets.get(40) == null);
     conn.consumePendingTxAt(100);
     try testing.expectError(error.AckOfUnsentPacket, conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 1, .ack_delay = 0, .first_ack_range = 0 }));
-    try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.retransmit_ledger.payload_bytes);
-    try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
     try testing.expectEqual(@as(usize, MAX_PENDING_TX - 1), conn.retransmit_ledger.payload_bytes);
+    try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
+    try testing.expectEqual(@as(usize, MAX_PENDING_TX - 2), conn.retransmit_ledger.payload_bytes);
     conn.onPeerClose();
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
 }
@@ -2931,4 +3167,147 @@ test "zero capacity QPACK rejects inserts and decoder increments" {
         try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
         try std.testing.expectEqual(case[2], conn.close_payload[2]);
     }
+}
+
+test "ack_delay encodes from rx timestamp and decodes with peer parameters" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
+    defer conn.deinit();
+
+    // 发送侧：elapsed 按本端 exponent 缩放，并封顶在本端宣告的 max_ack_delay
+    conn.config.max_ack_delay_ms = 25;
+    conn.app_space.largest_rx_pn = 5;
+    conn.app_space.largest_rx_ts = 1_000_000;
+    conn.last_activity_ts = 1_009_000; // 9µs → 9 >> 3 = 1
+    try std.testing.expectEqual(@as(u64, 1), conn.ackDelayEncoded(&conn.app_space));
+    conn.app_space.largest_rx_ts = 0; // 未采样 → 0（旧行为/手设字段兼容）
+    try std.testing.expectEqual(@as(u64, 0), conn.ackDelayEncoded(&conn.app_space));
+    conn.config.max_ack_delay_ms = 1;
+    conn.app_space.largest_rx_ts = 1_000_000;
+    conn.last_activity_ts = 1_000_000_000; // ≈999ms ≫ 1ms 上限 → 1000µs >> 3 = 125
+    try std.testing.expectEqual(@as(u64, 125), conn.ackDelayEncoded(&conn.app_space));
+
+    // 接收侧：raw µs × 2^peer exponent → ns；超大 raw 封顶在 peer max_ack_delay
+    conn.peer_ack_delay_exponent = 3;
+    conn.peer_max_ack_delay_ns = 25 * std.time.ns_per_ms;
+    try std.testing.expectEqual(@as(u64, 0), conn.peerAckDelayNs(0));
+    try std.testing.expectEqual(@as(u64, 8_000), conn.peerAckDelayNs(1));
+    try std.testing.expectEqual(@as(u64, 25 * std.time.ns_per_ms), conn.peerAckDelayNs(std.math.maxInt(u64)));
+}
+
+test "out of order peer stream IDs remain independent" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const prov = provider.provider();
+    const conn = try testStreamConnection(a, prov);
+    defer conn.deinit();
+    const key = [_]u8{0x11} ** 16;
+    const iv = [_]u8{0x22} ** 12;
+    const hp = [_]u8{0x33} ** 16;
+    conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&conn.app_space.crypto_keys.rx_iv, &iv);
+    var client = LevelCrypto{};
+    defer client.deinit(prov);
+    client.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    client.tx_hp = try prov.hpCreate(&hp);
+    @memcpy(&client.tx_iv, &iv);
+    var payload: [128]u8 = undefined;
+    var wire: [256]u8 = undefined;
+    for ([_]i64{ 4, 0 }, 0..) |id, pn| {
+        const n = try FrameWriter.writeStream(&payload, id, 0, &.{1}, false);
+        const w = try crypto.protectShortPacket(prov, &client, conn.scid, pn, 2, payload[0..n], &wire);
+        try conn.ingestDatagram(wire[0..w], 110 + pn);
+    }
+    try std.testing.expect(conn.streams.get(4) != null);
+    try std.testing.expect(conn.streams.get(0) != null);
+}
+
+test "reclaimed stream preserves exact final size" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try testStreamConnection(a, provider.provider());
+    defer conn.deinit();
+    const st = try Stream.init(a, 4);
+    try st.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
+    _ = try st.ingestRxDataAtOffset(0, "abc", true);
+    try conn.streams.put(a, 4, st);
+    try conn.pending_stream_reclaim.put(a, 4, {});
+    conn.sweepReclaimableStreams();
+    try std.testing.expect(conn.streams.get(4) == null);
+    try std.testing.expect(try conn.validateReclaimedStream(4, 0, 3, true));
+    try std.testing.expect(!try conn.validateReclaimedStream(0, 0, 0, false));
+    try std.testing.expectError(error.FinalSizeViolation, conn.validateReclaimedStream(4, 0, 2, true));
+    try std.testing.expectError(error.FinalSizeViolation, conn.validateReclaimedStream(4, 3, 1, false));
+    try conn.onResetStream(.{ .stream_id = 4, .app_error_code = 0, .final_size = 3 });
+    try std.testing.expectError(error.FinalSizeViolation, conn.onResetStream(.{ .stream_id = 4, .app_error_code = 0, .final_size = 2 }));
+    try conn.onResetStream(.{ .stream_id = 0, .app_error_code = 0, .final_size = 0 });
+    try std.testing.expect(conn.streams.get(0) != null);
+}
+
+test "loss timer rearms ledger retransmission before PTO without backoff" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+    _ = try conn.retransmit_ledger.add(.{ .crypto = {} }, .initial, 0, "lost flight");
+    conn.flushCrypto();
+    conn.consumePendingTxAt(0);
+    const pn = conn.initial_space.next_tx_pn - 1;
+    conn.initial_sent.largest_acked = pn + 1;
+    _ = conn.initial_sent.detectLost(1, 8_000_000, 8_000_000);
+    conn.rtt.smoothed_rtt = 8_000_000;
+    conn.rtt.latest_rtt = 8_000_000;
+    conn.pto_deadline = 2;
+    conn.pto_count = 3;
+    try testing.expectEqual(@as(?u64, 9_000_000), conn.recoveryDeadline());
+    conn.handleTimeout(9_000_000);
+    try testing.expectEqual(@as(u32, 3), conn.pto_count);
+    try testing.expect(conn.peekPendingTx() != null);
+    try testing.expectEqual(@as(usize, 0), conn.initial_sent.bytes_in_flight);
+    try testing.expectEqual(@as(?u64, null), conn.lossDeadline());
+    conn.handshake_sent.loss_time = 40;
+    conn.app_sent.loss_time = 30;
+    try testing.expectEqual(@as(?u64, 30), conn.recoveryDeadline());
+    conn.close(0, "done");
+    try testing.expectEqual(@as(?u64, null), conn.recoveryDeadline());
+}
+
+test "tracked admission backpressures each packet number space without eviction" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 0, .cubic);
+    defer conn.deinit();
+    const trackers = [_]*recovery.SentPacketTracker{ &conn.initial_sent, &conn.handshake_sent, &conn.app_sent };
+    const spaces = [_]TxSpace{ .initial, .handshake, .app };
+    for (trackers, spaces) |tracker, space| {
+        for (0..recovery.MAX_TRACKED_PACKETS) |i| try tracker.onPacketSent(.{ .packet_number = i, .bytes_sent = 1200 });
+        try testing.expect(!conn.trackerHasCapacity(space, 1));
+        _ = tracker.onAckReceived(1, 1, 0, 1, 1, 1);
+        try testing.expect(conn.trackerHasCapacity(space, 1));
+    }
+}
+
+test "configured tracker sustains and releases more than 64 ledger packets" {
+    if (recovery.MAX_TRACKED_PACKETS <= 64) return error.SkipZigTest;
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+    const payload = [_]u8{'x'} ** 1024;
+    const count: usize = @min(100, recovery.MAX_TRACKED_PACKETS);
+    for (0..count) |i| {
+        try conn.sendStreamData(0, &payload, false);
+        conn.consumePendingTxAt(100 + i);
+    }
+    try testing.expectEqual(count, conn.app_sent.count);
+    try testing.expectEqual(count * payload.len, conn.retransmit_ledger.payload_bytes);
+    // Sparse ACKs retire out-of-order packets and mark sufficiently older packets lost.
+    try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = count - 1, .ack_delay = 0, .first_ack_range = 0 });
+    try testing.expect(conn.app_sent.count < count);
+    // ACK the whole window; ledger must release payload even for earlier lost copies.
+    try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = count - 1, .ack_delay = 0, .first_ack_range = count - 1 });
+    try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
+    try testing.expectEqual(@as(usize, 0), conn.app_sent.bytes_in_flight);
 }

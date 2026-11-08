@@ -44,8 +44,10 @@ pub const DynTable = struct {
     insert_count: u64 = 0,
     /// 当前表内字节数（含开销）
     current_size: u32 = 0,
-    /// 表容量上限（由 SETTINGS 设置）
+    /// Current capacity, changed by encoder instructions.
     max_capacity: u32 = DEFAULT_MAX_TABLE_CAPACITY,
+    /// Maximum advertised to the peer via SETTINGS, independent of current capacity.
+    allowed_capacity: u32 = DEFAULT_MAX_TABLE_CAPACITY,
     /// 已驱逐条目数（P2-2: 用于计算实际有效表长）
     drained_count: u64 = 0,
     /// 用于释放 encoder stream 分配的字符串
@@ -60,6 +62,11 @@ pub const DynTable = struct {
 
     pub fn init(allocator: std.mem.Allocator) DynTable {
         return .{ .allocator = allocator };
+    }
+
+    /// Create a table with the capacity advertised by the local endpoint.
+    pub fn initWithLimit(allocator: std.mem.Allocator, limit: u32) DynTable {
+        return .{ .allocator = allocator, .allowed_capacity = limit, .max_capacity = 0 };
     }
 
     pub fn deinit(self: *DynTable) void {
@@ -105,6 +112,7 @@ pub const DynTable = struct {
                 // 001xxxxx: Set Dynamic Table Capacity (RFC 9204 §4.3.1)
                 const cap_int = try decodePrefixedInteger(data, pos, 5);
                 pos = cap_int.next;
+                if (cap_int.value > self.allowed_capacity) return error.QpackCapacityExceeded;
                 self.max_capacity = @intCast(cap_int.value);
                 self.evict();
             } else if ((b & 0xe0) == 0x00) {
@@ -124,14 +132,13 @@ pub const DynTable = struct {
 
     /// 插入新条目到动态表，必要时驱逐旧条目
     pub fn insert(self: *DynTable, name: []const u8, value: []const u8) !void {
-        const size = entrySize(name, value);
-        if (size > self.max_capacity) {
-            // 条目超过表容量，清空整个表（RFC 9204 §3.2.1）
-            self.clear();
-            return;
-        }
+        const total = std.math.add(usize, name.len, value.len) catch return error.QpackCapacityExceeded;
+        const size_usize = std.math.add(usize, total, 32) catch return error.QpackCapacityExceeded;
+        if (size_usize > self.max_capacity) return error.QpackCapacityExceeded;
+        const size: u32 = @intCast(size_usize);
+        if (self.tableLen() == MAX_ENTRIES) return error.QpackCapacityExceeded;
         // 驱逐旧条目直到有空间
-        while (self.current_size + size > self.max_capacity and self.insert_count > 0) {
+        while (size > self.max_capacity - self.current_size and self.insert_count > 0) {
             self.evictOldest();
         }
         const idx = self.insert_count % MAX_ENTRIES;
@@ -179,16 +186,17 @@ pub const DynTable = struct {
         return entry;
     }
 
-    /// 解码响应头块的 Required Insert Count（前缀第 1 字节）
+    /// Decode the wire-encoded count only; reconstructing the Required Insert
+    /// Count also needs table capacity and the total number of inserts.
     /// RFC 9204 §4.5.1
     pub fn decodeRequiredInsertCount(data: []const u8) !struct { ric: u64, next: usize } {
         if (data.len < 2) return error.IncompleteHeaderBlock;
         const b = data[0];
-        var ric: u64 = b & 0x7f;
+        var ric: u64 = b;
         var pos: usize = 1;
-        if (ric == 0x7f) {
+        if (ric == 0xff) {
             const extra = try decodeVarInt(data[pos..]);
-            ric += extra.val;
+            ric = std.math.add(u64, ric, extra.val) catch return error.QpackIntegerOverflow;
             pos += extra.len;
         }
         return .{ .ric = ric, .next = pos };
@@ -334,4 +342,51 @@ test "DynTable feedEncoderStream duplicate instruction" {
     const c1 = try dt.feedEncoderStream(&instr1);
     try std.testing.expectEqual(@as(usize, 1), c1);
     try std.testing.expectEqual(@as(u64, 3), dt.insert_count);
+}
+
+test "encoder capacity respects advertised limit without narrowing overflow" {
+    const testing = std.testing;
+    var dt = DynTable.initWithLimit(testing.allocator, 64);
+    defer dt.deinit();
+    try testing.expectEqual(@as(u32, 0), dt.max_capacity);
+    _ = try dt.feedEncoderStream(&.{ 0x3f, 33 }); // 31 + 33 = 64
+    try testing.expectEqual(@as(u32, 64), dt.max_capacity);
+    try dt.insert("a", "b");
+    try testing.expectError(error.QpackCapacityExceeded, dt.feedEncoderStream(&.{ 0x3f, 34 }));
+    try testing.expectEqual(@as(u32, 64), dt.max_capacity);
+    try testing.expect(dt.lookup(0) != null);
+    // 31 + 2^32, representable on 64-bit hosts but not in u32.
+    try testing.expectError(error.QpackCapacityExceeded, dt.feedEncoderStream(&.{ 0x3f, 0x80, 0x80, 0x80, 0x80, 0x10 }));
+    try testing.expectEqual(@as(u32, 64), dt.max_capacity);
+    _ = try dt.feedEncoderStream(&.{0x20});
+    try testing.expectEqual(@as(u32, 0), dt.max_capacity);
+    try testing.expect(dt.lookup(0) == null);
+}
+
+test "zero advertised qpack capacity rejects any positive capacity" {
+    const testing = std.testing;
+    var dt = DynTable.initWithLimit(testing.allocator, 0);
+    defer dt.deinit();
+    _ = try dt.feedEncoderStream(&.{0x20});
+    try testing.expectError(error.QpackCapacityExceeded, dt.feedEncoderStream(&.{0x21}));
+    try testing.expectEqual(@as(u32, 0), dt.max_capacity);
+}
+
+test "oversized insert fails without mutating table" {
+    var table = DynTable.initWithLimit(std.testing.allocator, 64);
+    defer table.deinit();
+    table.max_capacity = 64;
+    try table.insert("a", "b");
+    try std.testing.expectError(error.QpackCapacityExceeded, table.insert("oversized", "012345678901234567890123456789"));
+    try std.testing.expectEqual(@as(u64, 1), table.insert_count);
+    try std.testing.expectEqualStrings("a", table.lookup(0).?.name);
+}
+
+test "encoded required insert count uses eight bit prefix" {
+    const direct = try DynTable.decodeRequiredInsertCount(&.{ 127, 0 });
+    try std.testing.expectEqual(@as(u64, 127), direct.ric);
+    try std.testing.expectEqual(@as(usize, 1), direct.next);
+    const extended = try DynTable.decodeRequiredInsertCount(&.{ 255, 1, 0 });
+    try std.testing.expectEqual(@as(u64, 256), extended.ric);
+    try std.testing.expectEqual(@as(usize, 2), extended.next);
 }

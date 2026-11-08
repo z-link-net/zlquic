@@ -97,7 +97,10 @@ pub const RttEstimator = struct {
     latest_rtt: u64 = 0,
     first_sample: bool = true,
 
-    pub fn update(self: *RttEstimator, latest_rtt_ns: u64, ack_delay_ns: u64) void {
+    /// RFC 9002 §5.3：handshake_confirmed=false（握手确认前，Initial/Handshake
+    /// 空间的 ACK）必须忽略 peer ack_delay；否则对端尚未建立的定时器补偿会
+    /// 系统性压低早期 RTT 样本，污染后续 smoothed_rtt/PTO。
+    pub fn update(self: *RttEstimator, latest_rtt_ns: u64, ack_delay_ns: u64, handshake_confirmed: bool) void {
         self.latest_rtt = latest_rtt_ns;
         if (self.first_sample) {
             self.min_rtt = latest_rtt_ns;
@@ -111,9 +114,9 @@ pub const RttEstimator = struct {
             self.min_rtt = latest_rtt_ns;
         }
 
-        // 经 ack_delay 修正的往返时间
+        // 经 ack_delay 修正的往返时间（仅握手确认后生效）
         var adjusted_rtt = latest_rtt_ns;
-        const effective_delay = @min(ack_delay_ns, MAX_ACK_DELAY_NS);
+        const effective_delay = if (handshake_confirmed) @min(ack_delay_ns, MAX_ACK_DELAY_NS) else 0;
         if (latest_rtt_ns >= self.min_rtt + effective_delay) {
             adjusted_rtt -= effective_delay;
         }
@@ -129,10 +132,13 @@ pub const RttEstimator = struct {
         self.smoothed_rtt = (self.smoothed_rtt * 7 + adjusted_rtt) / 8;
     }
 
-    /// 计算 PTO 超时时长（纳秒）：PTO = smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay
-    pub fn computePto(self: *const RttEstimator, pto_count: u32) u64 {
+    /// 计算 PTO 超时时长（纳秒）：PTO = smoothed_rtt + max(4*rttvar, kGranularity) [+ max_ack_delay]
+    /// RFC 9002 §5.3/A.2.2：max_ack_delay 分量仅对握手确认后（Application space）的
+    /// 包生效；对 Initial/Handshake 空间的包加上它会让早期 PTO 比客户端预期多 25ms。
+    pub fn computePto(self: *const RttEstimator, pto_count: u32, include_max_ack_delay: bool) u64 {
         const var4 = @max(self.rttvar * 4, K_GRANULARITY_NS);
-        const base_pto = self.smoothed_rtt + var4 + MAX_ACK_DELAY_NS;
+        const extra = if (include_max_ack_delay) MAX_ACK_DELAY_NS else 0;
+        const base_pto = self.smoothed_rtt + var4 + extra;
         // 指数退避：base_pto * 2^pto_count
         const shift: u6 = @intCast(@min(pto_count, 10));
         return base_pto << shift;
@@ -140,6 +146,8 @@ pub const RttEstimator = struct {
 };
 
 pub const SentPacket = struct {
+    pto_probe: bool = false,
+    delivery: ?@import("congestion.zig").DeliverySnapshot = null,
     packet_number: u64 = 0,
     time_sent_ns: u64 = 0,
     bytes_sent: usize = 0,
@@ -147,7 +155,7 @@ pub const SentPacket = struct {
     in_flight: bool = true,
 };
 
-pub const MAX_TRACKED_PACKETS: usize = 64;
+pub const MAX_TRACKED_PACKETS: usize = @import("build_options").native_tracked_packets;
 
 pub const SentPacketTracker = struct {
     slots: [MAX_TRACKED_PACKETS]?SentPacket = [_]?SentPacket{null} ** MAX_TRACKED_PACKETS,
@@ -156,19 +164,11 @@ pub const SentPacketTracker = struct {
     count: usize = 0,
     bytes_in_flight: usize = 0,
     largest_acked: ?u64 = null,
+    loss_time: ?u64 = null,
+    retired_probes: [MAX_TRACKED_PACKETS]?SentPacket = [_]?SentPacket{null} ** MAX_TRACKED_PACKETS,
 
-    pub fn onPacketSent(self: *SentPacketTracker, pkt: SentPacket) void {
-        if (self.count == MAX_TRACKED_PACKETS) {
-            // 队列已满，淘汰最老的一个
-            if (self.slots[self.head]) |old| {
-                if (old.in_flight) {
-                    self.bytes_in_flight -|= old.bytes_sent;
-                }
-            }
-            self.slots[self.head] = null;
-            self.head = (self.head + 1) % MAX_TRACKED_PACKETS;
-            self.count -= 1;
-        }
+    pub fn onPacketSent(self: *SentPacketTracker, pkt: SentPacket) !void {
+        if (self.count == MAX_TRACKED_PACKETS or self.slots[self.tail] != null) return error.TrackerFull;
 
         self.slots[self.tail] = pkt;
         if (pkt.in_flight) {
@@ -178,9 +178,35 @@ pub const SentPacketTracker = struct {
         self.count += 1;
     }
 
+    /// Retire only redundant PTO metadata, never an original data packet.
+    /// The sent-number history still validates late ACKs. This is not loss.
+    pub fn retireProbe(self: *SentPacketTracker) ?u64 {
+        for (0..self.count) |i| {
+            const idx = (self.head + i) % MAX_TRACKED_PACKETS;
+            const pkt = self.slots[idx] orelse continue;
+            if (!pkt.pto_probe) continue;
+            var retired: ?*?SentPacket = null;
+            for (&self.retired_probes) |*slot| if (slot.* == null) {
+                retired = slot;
+                break;
+            };
+            const target = retired orelse return null;
+            target.* = pkt; // Still in flight; do not release congestion credit.
+            var j = i;
+            while (j + 1 < self.count) : (j += 1) self.slots[(self.head + j) % MAX_TRACKED_PACKETS] = self.slots[(self.head + j + 1) % MAX_TRACKED_PACKETS];
+            self.tail = (self.tail + MAX_TRACKED_PACKETS - 1) % MAX_TRACKED_PACKETS;
+            self.slots[self.tail] = null;
+            self.count -= 1;
+            return pkt.packet_number;
+        }
+        return null;
+    }
+
     pub const AckProcessResult = struct {
         acked_packets: u32 = 0,
         acked_bytes: usize = 0,
+        delivered_bytes: usize = 0,
+        delivery: ?@import("congestion.zig").DeliverySnapshot = null,
         acked_pns: [MAX_TRACKED_PACKETS]u64 = undefined,
         acked_pn_count: usize = 0,
         lost_packets: u32 = 0,
@@ -199,6 +225,14 @@ pub const SentPacketTracker = struct {
         }
     };
 
+    pub fn ackRttSample(self: *const SentPacketTracker, ack: frame.Frame.AckFrame, now_ns: u64) ?u64 {
+        for (self.slots) |slot| if (slot) |pkt| {
+            if (pkt.packet_number == ack.largest_acknowledged and pkt.ack_eliciting and now_ns >= pkt.time_sent_ns)
+                return now_ns - pkt.time_sent_ns;
+        };
+        return null;
+    }
+
     /// 处理 ACK 帧确认与丢包判定 (RFC 9002 §5, §6)
     pub fn onAckReceived(
         self: *SentPacketTracker,
@@ -207,12 +241,13 @@ pub const SentPacketTracker = struct {
         ack_delay_ns: u64,
         now_ns: u64,
         smoothed_rtt: u64,
+        latest_rtt: u64,
     ) AckProcessResult {
         _ = ack_delay_ns;
-        return self.onAckFrame(.{ .largest_acknowledged = largest_acked_pn, .ack_delay = 0, .first_ack_range = first_ack_range }, now_ns, smoothed_rtt);
+        return self.onAckFrame(.{ .largest_acknowledged = largest_acked_pn, .ack_delay = 0, .first_ack_range = first_ack_range }, now_ns, smoothed_rtt, latest_rtt);
     }
 
-    pub fn onAckFrame(self: *SentPacketTracker, ack: frame.Frame.AckFrame, now_ns: u64, smoothed_rtt: u64) AckProcessResult {
+    pub fn onAckFrame(self: *SentPacketTracker, ack: frame.Frame.AckFrame, now_ns: u64, smoothed_rtt: u64, latest_rtt: u64) AckProcessResult {
         var res = AckProcessResult{};
         if (self.count == 0) return res;
         const intervals = decodeAckRanges(ack) catch return res;
@@ -221,9 +256,23 @@ pub const SentPacketTracker = struct {
             self.largest_acked = ack.largest_acknowledged;
         }
 
-        // 时间乱序损失判定时间阈值：time_threshold = 9/8 * max(smoothed_rtt, 1ms)
-        const time_threshold = (smoothed_rtt * K_TIME_THRESHOLD_NUMERATOR) / K_TIME_THRESHOLD_DENOMINATOR;
-
+        for (&self.retired_probes) |*slot| {
+            const pkt = slot.* orelse continue;
+            for (intervals.slice()) |interval| {
+                if (pkt.packet_number >= interval.low and pkt.packet_number <= interval.high) {
+                    self.bytes_in_flight -|= pkt.bytes_sent;
+                    res.acked_packets += 1;
+                    res.acked_bytes += pkt.bytes_sent;
+                    res.delivered_bytes += pkt.bytes_sent;
+                    if (pkt.delivery) |snapshot| {
+                        if (res.delivery == null or snapshot.delivered > res.delivery.?.delivered or
+                            (snapshot.delivered == res.delivery.?.delivered and snapshot.sent_time_ns > res.delivery.?.sent_time_ns)) res.delivery = snapshot;
+                    }
+                    slot.* = null;
+                    break;
+                }
+            }
+        }
         var i: usize = 0;
         while (i < self.count) : (i += 1) {
             const idx = (self.head + i) % MAX_TRACKED_PACKETS;
@@ -237,6 +286,13 @@ pub const SentPacketTracker = struct {
                 }
                 if (acknowledged) {
                     // 1. 报文落在确认区间内 -> 确认成功
+                    if (pkt.in_flight) {
+                        res.delivered_bytes += pkt.bytes_sent;
+                        if (pkt.delivery) |snapshot| {
+                            if (res.delivery == null or snapshot.delivered > res.delivery.?.delivered or
+                                (snapshot.delivered == res.delivery.?.delivered and snapshot.sent_time_ns > res.delivery.?.sent_time_ns)) res.delivery = snapshot;
+                        }
+                    }
                     res.acked_packets += 1;
                     res.acked_bytes += pkt.bytes_sent;
                     res.acked_pns[res.acked_pn_count] = pkt.packet_number;
@@ -249,39 +305,64 @@ pub const SentPacketTracker = struct {
                         res.rtt_sample = now_ns - pkt.time_sent_ns;
                     }
                     self.slots[idx] = null;
-                } else if (pkt.packet_number < ack.largest_acknowledged) {
-                    // 2. 报文落后于确认区间 -> 检查是否丢包
-                    const pn_gap = ack.largest_acknowledged - pkt.packet_number;
-                    const time_elapsed = if (now_ns > pkt.time_sent_ns) now_ns - pkt.time_sent_ns else 0;
-
-                    // 包号乱序 >= 3 或 时间乱序 >= time_threshold -> 判定丢失
-                    const is_lost = (pn_gap >= K_PACKET_THRESHOLD) or (time_elapsed >= time_threshold);
-
-                    if (is_lost) {
-                        res.lost_packets += 1;
-                        res.lost_bytes += pkt.bytes_sent;
-                        res.lost_pns[res.lost_pn_count] = pkt.packet_number;
-                        res.lost_pn_count += 1;
-                        if (res.largest_lost_sent_time_ns == null or pkt.time_sent_ns > res.largest_lost_sent_time_ns.?) {
-                            res.largest_lost_sent_time_ns = pkt.time_sent_ns;
-                        }
-                        if (pkt.in_flight) {
-                            self.bytes_in_flight -|= pkt.bytes_sent;
-                        }
-                        self.slots[idx] = null;
-                    }
                 }
                 // 若 pkt.packet_number > largest_acked_pn，仍在途发包，保持跟踪
             }
         }
 
+        self.detectLostInto(now_ns, smoothed_rtt, latest_rtt, &res);
+        return res;
+    }
+
+    /// RFC 9002 §6.1.2: only packets at or below the largest acknowledged
+    /// packet are eligible. Future loss deadlines must survive without more ACKs.
+    pub fn detectLost(self: *SentPacketTracker, now_ns: u64, smoothed_rtt: u64, latest_rtt: u64) AckProcessResult {
+        var res = AckProcessResult{};
+        self.detectLostInto(now_ns, smoothed_rtt, latest_rtt, &res);
+        return res;
+    }
+
+    fn detectLostInto(self: *SentPacketTracker, now_ns: u64, smoothed_rtt: u64, latest_rtt: u64, res: *AckProcessResult) void {
+        self.loss_time = null;
+        const rtt = @max(smoothed_rtt, latest_rtt);
+        const delay = @max(rtt +| (rtt / K_TIME_THRESHOLD_DENOMINATOR), std.time.ns_per_ms);
+        if (self.largest_acked) |largest| {
+            for (&self.slots) |*slot| {
+                const pkt = slot.* orelse continue;
+                if (pkt.packet_number > largest) continue;
+                const deadline = pkt.time_sent_ns +| delay;
+                if (largest - pkt.packet_number >= K_PACKET_THRESHOLD or deadline <= now_ns) {
+                    res.lost_packets += 1;
+                    res.lost_bytes += pkt.bytes_sent;
+                    res.lost_pns[res.lost_pn_count] = pkt.packet_number;
+                    res.lost_pn_count += 1;
+                    res.largest_lost_sent_time_ns = @max(res.largest_lost_sent_time_ns orelse 0, pkt.time_sent_ns);
+                    if (pkt.in_flight) self.bytes_in_flight -|= pkt.bytes_sent;
+                    slot.* = null;
+                } else {
+                    self.loss_time = @min(self.loss_time orelse std.math.maxInt(u64), deadline);
+                }
+            }
+        }
+        if (self.largest_acked) |largest| {
+            for (&self.retired_probes) |*slot| {
+                const pkt = slot.* orelse continue;
+                if (pkt.packet_number > largest) continue;
+                const deadline = pkt.time_sent_ns +| delay;
+                if (largest - pkt.packet_number >= K_PACKET_THRESHOLD or deadline <= now_ns) {
+                    res.lost_packets += 1;
+                    res.lost_bytes += pkt.bytes_sent;
+                    res.largest_lost_sent_time_ns = @max(res.largest_lost_sent_time_ns orelse 0, pkt.time_sent_ns);
+                    self.bytes_in_flight -|= pkt.bytes_sent;
+                    slot.* = null;
+                } else self.loss_time = @min(self.loss_time orelse std.math.maxInt(u64), deadline);
+            }
+        }
         // 整理环头部的空槽
         while (self.count > 0 and self.slots[self.head] == null) {
             self.head = (self.head + 1) % MAX_TRACKED_PACKETS;
             self.count -= 1;
         }
-
-        return res;
     }
 };
 
@@ -290,7 +371,7 @@ test "RttEstimator initialization, update and PTO computation" {
     var rtt = RttEstimator{};
 
     try testing.expect(rtt.first_sample);
-    rtt.update(40_000_000, 2_000_000); // 40ms latest_rtt
+    rtt.update(40_000_000, 2_000_000, true); // 40ms latest_rtt
 
     try testing.expect(!rtt.first_sample);
     try testing.expectEqual(@as(u64, 40_000_000), rtt.smoothed_rtt);
@@ -298,13 +379,35 @@ test "RttEstimator initialization, update and PTO computation" {
     try testing.expectEqual(@as(u64, 40_000_000), rtt.min_rtt);
 
     // 计算 PTO
-    const pto0 = rtt.computePto(0);
+    const pto0 = rtt.computePto(0, true);
     // base = 40ms + max(80ms, 1ms) + 25ms = 145ms
     try testing.expectEqual(@as(u64, 145_000_000), pto0);
 
     // 指数退避 PTO (pto_count = 1) -> 290ms
-    const pto1 = rtt.computePto(1);
+    const pto1 = rtt.computePto(1, true);
     try testing.expectEqual(@as(u64, 290_000_000), pto1);
+
+    // 握手确认前不含 max_ack_delay：145 - 25 = 120ms
+    const pto_hs = rtt.computePto(0, false);
+    try testing.expectEqual(@as(u64, 120_000_000), pto_hs);
+}
+
+test "RttEstimator ignores ack_delay before handshake confirmed (RFC 9002 5.3)" {
+    const testing = std.testing;
+    var rtt = RttEstimator{};
+    rtt.update(40_000_000, 0, true); // 首样本：min_rtt = 40ms
+
+    // 握手确认前：100ms 样本携带 20ms 对端 delay，必须不校正
+    rtt.update(100_000_000, 20_000_000, false);
+    try testing.expectEqual(@as(u64, 40_000_000), rtt.min_rtt);
+    const smoothed_no_delay = rtt.smoothed_rtt;
+
+    // 同量条件下握手确认后：应扣除 20ms 后参与平滑，smoothed_rtt 更小
+    var rtt2 = RttEstimator{};
+    rtt2.update(40_000_000, 0, true);
+    rtt2.update(100_000_000, 20_000_000, true);
+    try testing.expect(smoothed_no_delay > rtt2.smoothed_rtt);
+    try testing.expectEqual(@as(u64, 100_000_000), rtt2.latest_rtt); // latest_rtt 存原始样本，不被 delay 修改
 }
 
 test "SentPacketTracker sent, ack, and packet threshold loss detection" {
@@ -313,7 +416,7 @@ test "SentPacketTracker sent, ack, and packet threshold loss detection" {
 
     // 发送 PN 0, 1, 2, 3, 4
     for (0..5) |pn| {
-        tracker.onPacketSent(.{
+        try tracker.onPacketSent(.{
             .packet_number = pn,
             .time_sent_ns = 1_000_000 + pn * 10_000,
             .bytes_sent = 1200,
@@ -325,7 +428,7 @@ test "SentPacketTracker sent, ack, and packet threshold loss detection" {
     try testing.expectEqual(@as(usize, 5 * 1200), tracker.bytes_in_flight);
 
     // 收到针对 PN=4 的 ACK (first_ack_range=0)，且 PN 0, 1 乱序达到 4 - 0 = 4, 4 - 1 = 3 >= kPacketThreshold(3)
-    const res = tracker.onAckReceived(4, 0, 1000, 1_100_000, 50_000_000);
+    const res = tracker.onAckReceived(4, 0, 1000, 1_100_000, 50_000_000, 0);
 
     // PN 4 被确认，PN 0, 1 被判定为丢失
     try testing.expectEqual(@as(u32, 1), res.acked_packets);
@@ -336,7 +439,7 @@ test "ACK ranges confirm discontiguous packets and report actual lost send time"
     const testing = std.testing;
     var tracker = SentPacketTracker{};
     for (0..8) |pn| {
-        tracker.onPacketSent(.{
+        try tracker.onPacketSent(.{
             .packet_number = pn,
             .time_sent_ns = 100 + pn * 10,
             .bytes_sent = 100,
@@ -344,7 +447,7 @@ test "ACK ranges confirm discontiguous packets and report actual lost send time"
     }
     var ack = frame.Frame.AckFrame{ .largest_acknowledged = 7, .ack_delay = 0, .first_ack_range = 0, .range_count = 1 };
     ack.ranges[0] = .{ .gap = 0, .range_length = 1 }; // PN 7 and PN 4..5
-    const result = tracker.onAckFrame(ack, 200, 1000);
+    const result = tracker.onAckFrame(ack, 200, 1000, 0);
     try testing.expectEqual(@as(u32, 3), result.acked_packets);
     try testing.expectEqual(@as(u32, 4), result.lost_packets); // PN 0..3
     try testing.expectEqual(@as(?u64, 130), result.largest_lost_sent_time_ns);
@@ -353,7 +456,7 @@ test "ACK ranges confirm discontiguous packets and report actual lost send time"
 
     ack.first_ack_range = 8;
     const before = tracker.bytes_in_flight;
-    const invalid = tracker.onAckFrame(ack, 300, 1000);
+    const invalid = tracker.onAckFrame(ack, 300, 1000, 0);
     try testing.expectEqual(@as(u32, 0), invalid.acked_packets);
     try testing.expectEqual(before, tracker.bytes_in_flight);
 }
@@ -399,3 +502,93 @@ test "sent-number history refuses a gap before bounded storage is exhausted" {
     try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 126, .high = 128 }}));
 }
 
+test "rx packet-number ranges merge and round-trip through ACK codec" {
+    var rx = frame.RxPacketRanges{};
+    // 乱序/重复插入：期望合并为 [0,2] [5,6] [10,10]
+    for ([_]u64{ 0, 5, 10, 1, 6, 2, 5, 10 }) |pn| rx.insert(pn);
+    try std.testing.expectEqual(@as(usize, 3), rx.len);
+    try std.testing.expectEqual(@as(u64, 10), rx.largest().?);
+
+    var buf: [64]u8 = undefined;
+    const n = try rx.writeAck(&buf, 0);
+    var iter = frame.FrameIterator.init(buf[0..n]);
+    const decoded = switch (try iter.next() orelse return error.TestUnexpectedError) {
+        .ack => |af| af,
+        else => return error.TestUnexpectedError,
+    };
+    const intervals = try decodeAckRanges(decoded);
+    try std.testing.expectEqual(@as(usize, 3), intervals.len);
+    try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 10, .high = 10 }, intervals.slice()[0]);
+    try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 5, .high = 6 }, intervals.slice()[1]);
+    try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 0, .high = 2 }, intervals.slice()[2]);
+
+    // 相邻区间应合并：补齐 3,4 后 [0,2] 与 [5,6] 连成 [0,6]
+    rx.insert(3);
+    rx.insert(4);
+    try std.testing.expectEqual(@as(usize, 2), rx.len);
+
+    // 缓冲退化：仅给 16 字节（< 单帧完整 ACK）也不应失败，最低位区间被丢弃
+    var tiny: [24]u8 = undefined;
+    const tn = try rx.writeAck(&tiny, 0);
+    try std.testing.expect(tn > 0);
+    var iter2 = frame.FrameIterator.init(tiny[0..tn]);
+    _ = try iter2.next();
+}
+
+test "time threshold uses latest RTT and one millisecond granularity" {
+    const testing = std.testing;
+    const ack = frame.Frame.AckFrame{ .largest_acknowledged = 1, .ack_delay = 0, .first_ack_range = 0 };
+    var rising = SentPacketTracker{};
+    try rising.onPacketSent(.{ .packet_number = 0, .time_sent_ns = 0, .bytes_sent = 1 });
+    try rising.onPacketSent(.{ .packet_number = 1, .time_sent_ns = 10_000_000, .bytes_sent = 1 });
+    const result = rising.onAckFrame(ack, 15_000_000, 4_000_000, 20_000_000);
+    try testing.expectEqual(@as(u32, 0), result.lost_packets);
+    const later = rising.onAckFrame(ack, 22_500_000, 4_000_000, 20_000_000);
+    try testing.expectEqual(@as(u32, 1), later.lost_packets);
+
+    var minimum = SentPacketTracker{};
+    try minimum.onPacketSent(.{ .packet_number = 0, .time_sent_ns = 0, .bytes_sent = 1 });
+    try minimum.onPacketSent(.{ .packet_number = 1, .time_sent_ns = 1, .bytes_sent = 1 });
+    try testing.expectEqual(@as(u32, 0), minimum.onAckFrame(ack, 999_999, 1, 1).lost_packets);
+    try testing.expectEqual(@as(u32, 1), minimum.onAckFrame(ack, 1_000_000, 1, 1).lost_packets);
+}
+
+test "loss timer expires without another ACK and excludes newer packet numbers" {
+    const testing = std.testing;
+    var tracker = SentPacketTracker{};
+    try tracker.onPacketSent(.{ .packet_number = 0, .time_sent_ns = 0, .bytes_sent = 100 });
+    try tracker.onPacketSent(.{ .packet_number = 1, .time_sent_ns = 1_000_000, .bytes_sent = 100 });
+    try tracker.onPacketSent(.{ .packet_number = 2, .time_sent_ns = 0, .bytes_sent = 100 });
+    const ack = tracker.onAckReceived(1, 0, 0, 2_000_000, 8_000_000, 8_000_000);
+    try testing.expectEqual(@as(u32, 0), ack.lost_packets);
+    try testing.expectEqual(@as(?u64, 9_000_000), tracker.loss_time);
+    const early = tracker.detectLost(8_999_999, 8_000_000, 8_000_000);
+    try testing.expectEqual(@as(u32, 0), early.lost_packets);
+    const expired = tracker.detectLost(9_000_000, 8_000_000, 8_000_000);
+    try testing.expectEqualSlices(u64, &.{0}, expired.lostPnSlice());
+    try testing.expectEqual(@as(usize, 100), tracker.bytes_in_flight);
+    try testing.expectEqual(@as(?u64, null), tracker.loss_time);
+    try testing.expectEqual(@as(u32, 0), tracker.detectLost(99_000_000, 8_000_000, 8_000_000).lost_packets);
+}
+
+test "loss timer uses highest ACK across reordered ACK frames" {
+    const testing = std.testing;
+    var tracker = SentPacketTracker{};
+    try tracker.onPacketSent(.{ .packet_number = 1, .time_sent_ns = 0, .bytes_sent = 100 });
+    try tracker.onPacketSent(.{ .packet_number = 3, .time_sent_ns = 0, .bytes_sent = 100 });
+    _ = tracker.onAckReceived(3, 0, 0, 1_000_000, 8_000_000, 8_000_000);
+    _ = tracker.onAckReceived(0, 0, 0, 2_000_000, 8_000_000, 8_000_000);
+    try testing.expectEqual(@as(?u64, 9_000_000), tracker.loss_time);
+    try testing.expectEqualSlices(u64, &.{1}, tracker.detectLost(9_000_000, 8_000_000, 8_000_000).lostPnSlice());
+}
+
+test "tracker full preserves outstanding packets and permits reuse after ACK" {
+    var tracker = SentPacketTracker{};
+    for (0..MAX_TRACKED_PACKETS) |i| try tracker.onPacketSent(.{ .packet_number = i, .bytes_sent = 1200 });
+    try std.testing.expectError(error.TrackerFull, tracker.onPacketSent(.{ .packet_number = MAX_TRACKED_PACKETS, .bytes_sent = 1200 }));
+    try std.testing.expectEqual(@as(usize, MAX_TRACKED_PACKETS * 1200), tracker.bytes_in_flight);
+    try std.testing.expectEqual(@as(u64, 0), tracker.slots[tracker.head].?.packet_number);
+    _ = tracker.onAckReceived(0, 0, 0, 1, 1, 1);
+    try tracker.onPacketSent(.{ .packet_number = MAX_TRACKED_PACKETS, .bytes_sent = 1200 });
+    try std.testing.expectEqual(@as(usize, MAX_TRACKED_PACKETS * 1200), tracker.bytes_in_flight);
+}

@@ -48,6 +48,105 @@ pub const AckRange = struct {
 };
 pub const MAX_ACK_RANGES: usize = 32;
 
+/// P0-opt: 接收包号区间跟踪器。旧实现只记 largest_rx_pn，出向 ACK 恒为
+/// `writeAck(largest,0,0)`——一旦乱序/丢包，低于 largest 的已收包无法被确认，
+/// 对端会白白重传。这里维护至多 MAX_ACK_RANGES 个「互不相邻」的闭区间（升序），
+/// 生成带 gap 的完整 ACK。区间满时丢弃最小的区间（等价于暂不确认，对端重传即可，
+/// 不影响正确性）。零堆分配，作为 PnSpace 的定长字段内嵌。
+pub const RxPacketRanges = struct {
+    low: [MAX_ACK_RANGES]u64 = undefined,
+    high: [MAX_ACK_RANGES]u64 = undefined,
+    len: usize = 0,
+
+    pub fn reset(self: *RxPacketRanges) void {
+        self.len = 0;
+    }
+
+    pub fn largest(self: *const RxPacketRanges) ?u64 {
+        if (self.len == 0) return null;
+        return self.high[self.len - 1];
+    }
+
+    /// 插入单个包号，并与相邻/重叠区间合并。包号 < 2^62，故 high+1、low-1 均不溢出。
+    pub fn insert(self: *RxPacketRanges, pn: u64) void {
+        var out_low: [MAX_ACK_RANGES]u64 = undefined;
+        var out_high: [MAX_ACK_RANGES]u64 = undefined;
+        var n: usize = 0;
+        var lo = pn;
+        var hi = pn;
+        var i: usize = 0;
+        // 完全低于 pn（且不相邻）的区间原样保留
+        while (i < self.len and self.high[i] + 1 < pn) : (i += 1) {
+            out_low[n] = self.low[i];
+            out_high[n] = self.high[i];
+            n += 1;
+        }
+        // 吸收与 pn 相邻或重叠的区间（可能连带扩展 hi，从而继续吸收）
+        while (i < self.len and self.low[i] <= hi + 1) : (i += 1) {
+            if (self.low[i] < lo) lo = self.low[i];
+            if (self.high[i] > hi) hi = self.high[i];
+        }
+        // 落入合并后的新区间
+        if (n < MAX_ACK_RANGES) {
+            out_low[n] = lo;
+            out_high[n] = hi;
+            n += 1;
+        } else {
+            // 容量已满且无法向下合并：丢弃一个最低区间为新增腾位（保持升序尾部）
+            std.mem.copyForwards(u64, out_low[0 .. n - 1], out_low[1..n]);
+            std.mem.copyForwards(u64, out_high[0 .. n - 1], out_high[1..n]);
+            out_low[n - 1] = lo;
+            out_high[n - 1] = hi;
+        }
+        // 复制剩余更高区间（正常情况下都放得下）
+        while (i < self.len and n < MAX_ACK_RANGES) : (i += 1) {
+            out_low[n] = self.low[i];
+            out_high[n] = self.high[i];
+            n += 1;
+        }
+        self.low = out_low;
+        self.high = out_high;
+        self.len = n;
+    }
+
+    /// 生成完整 ACK 帧（含 gap 区间）。ack_delay 语义沿用调用方现值（当前为 0）。
+    /// 返回写入字节数；len==0 时不应调用（调用方以 largest()!=null 守卫）。
+    pub fn writeAck(self: *const RxPacketRanges, out: []u8, ack_delay: u64) !usize {
+        std.debug.assert(self.len != 0);
+        var ranges: [MAX_ACK_RANGES]AckRange = undefined;
+        var count: usize = 0;
+        // 自最高区间向下编码：first_range 覆盖最高区间，其余以 (gap, range_length) 表示
+        var prev_low = self.low[self.len - 1];
+        var i = self.len - 1;
+        while (i > 0) {
+            i -= 1;
+            if (prev_low < 2) break; // 低于 pkt 2 无法再编码 gap
+            const cur_high = self.high[i];
+            const cur_low = self.low[i];
+            ranges[count] = .{ .gap = prev_low - cur_high - 2, .range_length = cur_high - cur_low };
+            count += 1;
+            prev_low = cur_low;
+        }
+        const top = self.high[self.len - 1];
+        const first_range = top - self.low[self.len - 1];
+        // 自适应退化：缓冲不够时逐个丢弃最低位的 gap 区间（最高区间始终经
+        // first_range 表达），保证只要有 ~19B 就必定能写下一个合法 ACK，
+        // 从而使各调用点不会因 ACK 长度而失败。未确认的低包对端会重传。
+        var k: usize = count;
+        while (true) {
+            if (FrameWriter.writeAckRanges(out, top, ack_delay, first_range, ranges[0..k])) |n| {
+                return n;
+            } else |err| switch (err) {
+                error.BufferTooShort => {
+                    if (k == 0) return err;
+                    k -= 1;
+                },
+                else => return err,
+            }
+        }
+    }
+};
+
 pub const Frame = union(enum) {
     padding: void,
     ping: void,
@@ -684,4 +783,3 @@ test "MAX_DATA MAX_STREAM_DATA and MAX_STREAMS roundtrip and limits" {
     iter = FrameIterator.init(&malformed);
     try testing.expectError(error.InvalidStreamLimit, iter.next());
 }
-

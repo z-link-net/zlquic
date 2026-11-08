@@ -72,6 +72,9 @@ pub const QuicConfig = struct {
 
     /// 当前 Worker 标识（0..=255），用于在服务端签发的 Connection ID 首字节编码本核编号，
     /// 实现与 1-RTT 短包头 DCID 的 O(1) Worker 亲和性，避免跨核转发与误拆连接。
+    /// 注意：它是 **App 进程内的局部序号**（zlwebserver 按 `for (0..worker_count)` 填入），
+    /// 多 App 部署下跨进程不唯一，因此只可用于首字节亲和位，**不能**当作 CID 的唯一性来源
+    /// ——CID 尾部必须自带全局唯一（native 引擎见 generateServerScid 的随机尾）。
     worker_id: u8 = 0,
 
     /// 数据面收发与 H3 alt-svc/响应模板的端口基准，必须与实际监听端口一致。

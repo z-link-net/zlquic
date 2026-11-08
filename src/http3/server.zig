@@ -773,14 +773,18 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                 } else {
                     for (req.headers.items) |h| {
                         if (h.name.len == 0) return error.InvalidMessage;
-                        for (h.name) |ch| if (ch >= 'A' and ch <= 'Z') { return error.InvalidMessage; };
+                        for (h.name) |ch| if (ch >= 'A' and ch <= 'Z') {
+                            return error.InvalidMessage;
+                        };
                         const pseudo = h.name[0] == ':';
                         if (pseudo and regular_header_seen) return error.InvalidMessage;
                         if (!pseudo) regular_header_seen = true;
                         if (pseudo and !std.mem.eql(u8, h.name, ":method") and !std.mem.eql(u8, h.name, ":scheme") and
                             !std.mem.eql(u8, h.name, ":path") and !std.mem.eql(u8, h.name, ":authority") and
                             !std.mem.eql(u8, h.name, ":protocol")) return error.InvalidMessage;
-                        for (h.value) |ch| if (ch == 0 or ch == '\r' or ch == '\n') { return error.InvalidMessage; };
+                        for (h.value) |ch| if (ch == 0 or ch == '\r' or ch == '\n') {
+                            return error.InvalidMessage;
+                        };
                         if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "proxy-connection") or
                             std.mem.eql(u8, h.name, "keep-alive") or std.mem.eql(u8, h.name, "transfer-encoding") or
                             std.mem.eql(u8, h.name, "upgrade")) return error.InvalidMessage;
@@ -866,7 +870,9 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
 
     for (req.trailers.items) |h| {
         if (h.name.len == 0 or h.name[0] == ':') return error.InvalidMessage;
-        for (h.name) |ch| if (ch >= 'A' and ch <= 'Z') { return error.InvalidMessage; };
+        for (h.name) |ch| if (ch >= 'A' and ch <= 'Z') {
+            return error.InvalidMessage;
+        };
     }
 
     return req;

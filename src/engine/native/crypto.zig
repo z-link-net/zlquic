@@ -561,7 +561,7 @@ test "protectShortPacket and unprotectPacket roundtrip" {
         &app_keys_tx,
         dcid,
         42, // PN = 42
-        2,  // 2-byte PN
+        2, // 2-byte PN
         test_payload,
         &wire_pkt,
     );
@@ -580,5 +580,3 @@ test "protectShortPacket and unprotectPacket roundtrip" {
     try testing.expectEqual(@as(u64, 42), res.packet_number);
     try testing.expectEqualSlices(u8, test_payload, res.payload);
 }
-
-

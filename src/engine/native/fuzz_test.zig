@@ -106,7 +106,8 @@ test "Fuzz-lite: Malformed Frames parsing boundaries" {
         0x0a, // STREAM frame: has_len = true, has_off = false, fin = false
         0x01, // stream_id = 1
         0x64, // len = 100 字节，但实际后面只有 2 字节
-        0xaa, 0xbb,
+        0xaa,
+        0xbb,
     };
     var iter1 = frame.FrameIterator.init(&malformed_stream);
     try testing.expectError(error.BufferTooShort, iter1.next());
@@ -124,7 +125,7 @@ test "Chaos: Packet Drop simulation and recovery trigger" {
 
     // 模拟连续发出 10 个数据报 (PN 0..9)
     for (0..10) |pn| {
-        tracker.onPacketSent(.{
+        try tracker.onPacketSent(.{
             .packet_number = pn,
             .time_sent_ns = 1_000_000 + pn * 10_000,
             .bytes_sent = 1200,
@@ -136,7 +137,7 @@ test "Chaos: Packet Drop simulation and recovery trigger" {
 
     // 模拟网络丢包：对端未收到 PN 0..5，但收到了 PN 6，对端发来 ACK(largest_acked=6, first_ack_range=0)
     // 根据 kPacketThreshold=3，PN 0, 1, 2, 3 的乱序差距达到 6-0=6, 6-1=5, 6-2=4, 6-3=3 >= 3，判定为丢包！
-    const ack_res = tracker.onAckReceived(6, 0, 1000, 1_200_000, 40_000_000);
+    const ack_res = tracker.onAckReceived(6, 0, 1000, 1_200_000, 40_000_000, 0);
 
     try testing.expect(ack_res.lost_packets >= 3);
     try testing.expect(ack_res.lost_bytes >= 3600);

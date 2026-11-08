@@ -12,6 +12,7 @@ pub const Kind = union(enum) {
     max_streams: struct { is_bidi: bool, maximum: u64 },
     reset_stream: struct { id: u64, code: u64, final_size: u64 },
     retire_connection_id: u64,
+    handshake_done: void,
 };
 pub const RangeId = u64;
 
@@ -24,19 +25,79 @@ pub const Range = struct {
     payload: []const u8,
 };
 
-const Entry = struct { range: Range, ready: bool, loss_epoch: u64 = 0 };
-const Copy = struct { id: RangeId, space: Space, packet: u64, token: u64, state: enum { reserved, sent, lost }, loss_epoch: u64 };
+const Entry = struct {
+    range: Range,
+    ready: bool,
+    loss_epoch: u64 = 0,
+    /// P1-opt: 处于 .reserved 状态的 copy 个数。select 据此跳过已预留的 range，
+    /// 取代旧的「每个 entry 再扫一遍全部 copies」的嵌套循环。
+    reserved: u32 = 0,
+    /// P1-opt: 本 range 全部副本组成的链表头索引。
+    copy_index: ?usize = null,
+};
+/// P1-opt: copies 按所属 range 串成链（`next`），使「该 range 是否已被预留」
+/// 与冲突检测只看链上几个节点，不再遍历全部副本。
+const Copy = struct {
+    probe: bool = false,
+    id: RangeId,
+    space: Space,
+    packet: u64,
+    token: u64,
+    state: enum { reserved, sent, lost },
+    loss_epoch: u64,
+    next: ?usize = null,
+};
 pub const Reservation = struct { token: u64 };
 pub const AckRange = struct { low: u64, high: u64 };
 const MAX_VARINT: u64 = (1 << 62) - 1;
+
+/// P1-opt: RangeId 由「槽位索引 << 32 | 该槽代际」复合而成，使 `find(id)` 从
+/// O(entries) 线性扫描降为 O(1) 直接寻址；代际不匹配即视为失效（等价于旧的
+/// id 未命中）。调用方只把 add() 返回的 id 原样回传，不依赖其单调性。
+const SLOT_BITS: u6 = 32;
+const GEN_MASK: u64 = 0xFFFF_FFFF;
+
+inline fn makeId(index: usize, gen: u64) RangeId {
+    return (@as(RangeId, index) << SLOT_BITS) | (gen & GEN_MASK);
+}
+
+inline fn idIndex(id: RangeId) usize {
+    return @intCast(id >> SLOT_BITS);
+}
+
+/// 空闲槽用 singly-linked list 串起来（next 数组以 u32 保存，`@as(u32, maxInt)`
+/// 为链尾哨兵）。分配与释放均为 O(1)，取代旧的双层 for 找空位扫描。
+const FREE_TAIL: u32 = std.math.maxInt(u32);
+
+/// 取可选槽位内部值的指针。必须写成「对槽位取址后捕获」的形势：
+/// `&arr[i].?` 会退化成对解包临时副本取址，写入会静默丢失。
+fn Opt(comptime T: type) fn (*?T) ?*T {
+    return struct {
+        fn get(slot: *?T) ?*T {
+            if (slot.*) |*value| return value;
+            return null;
+        }
+    }.get;
+}
+
+const optEntry = Opt(Entry);
+const optCopy = Opt(Copy);
 
 pub const Ledger = struct {
     allocator: std.mem.Allocator,
     entries: []?Entry,
     copies: []?Copy,
+    /// 空闲槽链（与 entries / copies 等长），见 FREE_TAIL。
+    entry_next: []u32,
+    copy_next: []u32,
+    /// 每个 entry 槽的分配次数，与槽位索引复合成 RangeId 的代际字段。
+    entry_gen: []u64,
+    entry_head: u32,
+    copy_head: u32,
+    free_entries: usize,
+    free_copies: usize,
     max_payload_bytes: usize,
     payload_bytes: usize = 0,
-    next_id: RangeId = 0,
     next_token: u64 = 0,
 
     /// Slot and byte limits bound memory, including retained lost copies.
@@ -44,16 +105,71 @@ pub const Ledger = struct {
         const entries = try allocator.alloc(?Entry, max_ranges);
         errdefer allocator.free(entries);
         const copies = try allocator.alloc(?Copy, max_copies);
+        errdefer allocator.free(copies);
+        const entry_next = try allocator.alloc(u32, max_ranges);
+        errdefer allocator.free(entry_next);
+        const copy_next = try allocator.alloc(u32, max_copies);
+        errdefer allocator.free(copy_next);
+        const entry_gen = try allocator.alloc(u64, max_ranges);
+        errdefer allocator.free(entry_gen);
         @memset(entries, null);
         @memset(copies, null);
-        return .{ .allocator = allocator, .entries = entries, .copies = copies, .max_payload_bytes = max_payload_bytes };
+        @memset(entry_gen, 0);
+        // 正向串链 0→1→…→n-1→哨兵，使低索引槽优先被分配（与旧的「找第一个
+        // 空位」一致）；release 时重新压到链首，局部性更优。
+        for (0..max_ranges) |i| entry_next[i] = if (i + 1 < max_ranges) @intCast(i + 1) else FREE_TAIL;
+        for (0..max_copies) |i| copy_next[i] = if (i + 1 < max_copies) @intCast(i + 1) else FREE_TAIL;
+        return .{
+            .allocator = allocator,
+            .entries = entries,
+            .copies = copies,
+            .entry_next = entry_next,
+            .copy_next = copy_next,
+            .entry_gen = entry_gen,
+            .entry_head = if (max_ranges == 0) FREE_TAIL else 0,
+            .copy_head = if (max_copies == 0) FREE_TAIL else 0,
+            .free_entries = max_ranges,
+            .free_copies = max_copies,
+            .max_payload_bytes = max_payload_bytes,
+        };
     }
 
     pub fn deinit(self: *Ledger) void {
         for (self.entries) |entry| if (entry) |e| self.allocator.free(e.range.payload);
         self.allocator.free(self.entries);
         self.allocator.free(self.copies);
+        self.allocator.free(self.entry_next);
+        self.allocator.free(self.copy_next);
+        self.allocator.free(self.entry_gen);
         self.* = undefined;
+    }
+
+    fn takeEntrySlot(self: *Ledger) ?usize {
+        const head = self.entry_head;
+        if (head == FREE_TAIL) return null;
+        self.entry_head = self.entry_next[head];
+        self.free_entries -= 1;
+        return head;
+    }
+
+    fn releaseEntrySlot(self: *Ledger, index: usize) void {
+        self.entry_next[index] = self.entry_head;
+        self.entry_head = @intCast(index);
+        self.free_entries += 1;
+    }
+
+    fn takeCopySlot(self: *Ledger) ?usize {
+        const head = self.copy_head;
+        if (head == FREE_TAIL) return null;
+        self.copy_head = self.copy_next[head];
+        self.free_copies -= 1;
+        return head;
+    }
+
+    fn releaseCopySlot(self: *Ledger, index: usize) void {
+        self.copy_next[index] = self.copy_head;
+        self.copy_head = @intCast(index);
+        self.free_copies += 1;
     }
 
     /// Copies payload into connection-owned storage. Control frames use offset 0
@@ -86,40 +202,34 @@ pub const Ledger = struct {
                 if (space != .application) return error.InvalidSpace;
                 if (frame.id > MAX_VARINT or frame.code > MAX_VARINT or frame.final_size > MAX_VARINT or offset != 0 or payload.len != 0) return error.InvalidRange;
             },
+            .handshake_done => if (space != .application or offset != 0 or payload.len != 0) return error.InvalidRange,
         }
         if (payload.len == 0) switch (kind) {
             .crypto => return error.EmptyRange,
             .stream => |s| if (!s.fin) return error.EmptyRange,
-            .max_data, .max_stream_data, .max_streams, .reset_stream, .retire_connection_id => {},
+            .max_data, .max_stream_data, .max_streams, .reset_stream, .retire_connection_id, .handshake_done => {},
         };
         const end = std.math.add(u64, offset, std.math.cast(u64, payload.len) orelse return error.InvalidRange) catch return error.InvalidRange;
         if (end > MAX_VARINT) return error.InvalidRange;
         if (payload.len > self.max_payload_bytes - self.payload_bytes) return error.PayloadLimit;
-        const slot = for (self.entries) |*entry| {
-            if (entry.* == null) break entry;
-        } else return error.RangeLimit;
-        if (self.next_id == std.math.maxInt(RangeId)) return error.IdExhausted;
+        const index = self.takeEntrySlot() orelse return error.RangeLimit;
         const owned = try self.allocator.dupe(u8, payload);
-        const id = self.next_id;
-        self.next_id += 1;
-        slot.* = .{ .range = .{ .id = id, .kind = kind, .space = space, .offset = offset, .payload = owned }, .ready = true };
+        // P1-opt: 代际由槽位自身的计数维护（与 loss_epoch 解耦），空闲槽的
+        // entries[index] 必为 null，其 id 无法再被 find() 命中。
+        const gen = self.entry_gen[index];
+        self.entry_gen[index] +%= 1;
+        const id = makeId(index, gen);
+        self.entries[index] = .{ .range = .{ .id = id, .kind = kind, .space = space, .offset = offset, .payload = owned }, .ready = true };
         self.payload_bytes += payload.len;
         return id;
     }
 
     /// Check admission for a batch and its first packet copies. The caller
     /// must still roll back if an allocation fails after this check.
+    /// P1-opt: 空闲计数常驻维护，取代旧的两次全表扫描。
     pub fn canAddAndReserve(self: *const Ledger, ranges: usize, bytes: usize) bool {
         if (bytes > self.max_payload_bytes - self.payload_bytes) return false;
-        var free_entries: usize = 0;
-        for (self.entries) |entry| if (entry == null) {
-            free_entries += 1;
-        };
-        var free_copies: usize = 0;
-        for (self.copies) |copy| if (copy == null) {
-            free_copies += 1;
-        };
-        return ranges <= free_entries and ranges <= free_copies;
+        return ranges <= self.free_entries and ranges <= self.free_copies;
     }
 
     /// Roll back an entry that has not been reserved or sent.
@@ -134,17 +244,13 @@ pub const Ledger = struct {
     /// Select a range in this space, skipping ranges already reserved. Probe
     /// includes in-flight ranges. Returned payload is borrowed only until ACK,
     /// discard or deinit; use copyPayload for a reservation's owned snapshot.
+    /// P1-opt: 预留标记改由 entry 上的计数承担，消除 entries×copies 嵌套扫描。
+    /// 语义与旧实现一致：只要存在 .reserved 副本就跳过，probe 只放宽 ready 判定。
     pub fn select(self: *const Ledger, space: Space, probe: bool) ?Range {
         for (self.entries) |entry| if (entry) |e| {
             if (e.range.space != space or (!probe and !e.ready)) continue;
-            var reserved = false;
-            for (self.copies) |copy| if (copy) |c| {
-                if (c.id == e.range.id and c.state == .reserved) {
-                    reserved = true;
-                    break;
-                }
-            };
-            if (!reserved) return e.range;
+            if (e.reserved != 0) continue;
+            return e.range;
         };
         return null;
     }
@@ -165,24 +271,46 @@ pub const Ledger = struct {
         if (packet > MAX_VARINT) return error.InvalidRange;
         if (entry.range.space != space) return error.InvalidSpace;
         if (!probe and !entry.ready) return error.NotReady;
-        for (self.copies) |copy| if (copy) |c| {
-            if (c.id == id and c.state == .reserved) return error.AlreadyReserved;
-            if (c.id == id and c.space == space and c.packet == packet) return error.DuplicateCopy;
-        };
-        const slot = for (self.copies) |*copy| {
-            if (copy.* == null) break copy;
-        } else return error.CopyLimit;
-        if (self.next_token == std.math.maxInt(u64)) return error.IdExhausted;
+        // P1-opt: 预留冲突检测从扫描全表改为「一次 find + 一个副本链遍历」
+        // （同一 range 的 copy 个数远少于总副本数）。错误优先级与旧实现一致：
+        // 先报冲突，再报副本槽位/令牌耗尽。
+        var probe_index = entry.copy_index;
+        while (probe_index) |ci| {
+            const c = optCopy(&self.copies[ci]).?;
+            if (c.state == .reserved) return error.AlreadyReserved;
+            if (c.space == space and c.packet == packet) return error.DuplicateCopy;
+            probe_index = c.next;
+        }
+        const copy_index = self.takeCopySlot() orelse return error.CopyLimit;
+        if (self.next_token == std.math.maxInt(u64)) {
+            self.releaseCopySlot(copy_index);
+            return error.IdExhausted;
+        }
         const token = self.next_token;
         self.next_token += 1;
-        slot.* = .{ .id = id, .space = space, .packet = packet, .token = token, .state = .reserved, .loss_epoch = entry.loss_epoch };
+        self.copies[copy_index] = .{ .id = id, .space = space, .packet = packet, .token = token, .state = .reserved, .loss_epoch = entry.loss_epoch, .probe = probe };
+        const new_copy = optCopy(&self.copies[copy_index]).?;
+        new_copy.next = entry.copy_index;
+        entry.copy_index = copy_index;
+        entry.reserved += 1;
         return .{ .token = token };
+    }
+
+    /// Release a redundant committed PTO copy without declaring data lost.
+    pub fn retireProbe(self: *Ledger, space: Space, packet: u64) void {
+        for (self.copies, 0..) |copy, i| {
+            const c = copy orelse continue;
+            if (!c.probe or c.state != .sent or c.space != space or c.packet != packet) continue;
+            if (self.find(c.id)) |entry| self.unlinkCopy(entry, i);
+            self.clearCopy(i);
+        }
     }
 
     /// Copy into caller-owned storage; no ledger pointer escapes the call.
     /// If an earlier copy was ACKed, the reservation is still cancellable.
     pub fn copyPayload(self: *Ledger, reservation: Reservation, buffer: []u8) !struct { kind: Kind, offset: u64, len: usize } {
-        const slot = self.findReservation(reservation) orelse return error.UnknownReservation;
+        const copy_index = self.findReservationIndex(reservation) orelse return error.UnknownReservation;
+        const slot = optCopy(&self.copies[copy_index]).?;
         const entry = self.find(slot.id) orelse return error.AlreadyAcknowledged;
         if (buffer.len < entry.range.payload.len) return error.BufferTooSmall;
         @memcpy(buffer[0..entry.range.payload.len], entry.range.payload);
@@ -192,28 +320,55 @@ pub const Ledger = struct {
     /// After sending, commit cannot fail due to capacity. If an older copy was
     /// ACKed, the slot is released and AlreadyAcknowledged is returned.
     pub fn commit(self: *Ledger, reservation_id: Reservation) !void {
-        const slot = self.findReservation(reservation_id) orelse return error.UnknownReservation;
+        const copy_index = self.findReservationIndex(reservation_id) orelse return error.UnknownReservation;
+        const slot = optCopy(&self.copies[copy_index]).?;
         const entry = self.find(slot.id) orelse {
             self.cancel(reservation_id) catch unreachable;
             return error.AlreadyAcknowledged;
         };
         slot.state = .sent;
+        std.debug.assert(entry.reserved != 0);
+        // P1-opt: 提交只递减预留计数，副本仍留在所属 range 的链上，
+        // 以便后续丢包/迟至的 ACK 以及 DuplicateCopy 检测都能看见它。
+        entry.reserved -= 1;
         if (entry.loss_epoch == slot.loss_epoch) entry.ready = false;
     }
 
     pub fn cancel(self: *Ledger, reservation_id: Reservation) !void {
-        for (self.copies) |*copy| if (copy.*) |c| {
-            if (c.token == reservation_id.token and c.state == .reserved) {
-                copy.* = null;
-                return;
-            }
-        };
-        return error.UnknownReservation;
+        const copy_index = self.findReservationIndex(reservation_id) orelse return error.UnknownReservation;
+        const slot = optCopy(&self.copies[copy_index]).?;
+        const id = slot.id;
+        slot.state = .lost; // 先脱离 .reserved，使同一令牌的重入 cancel 能正常失败
+        if (self.find(id)) |entry| {
+            std.debug.assert(entry.reserved != 0);
+            entry.reserved -= 1;
+            self.unlinkCopy(entry, copy_index);
+        }
+        self.clearCopy(copy_index);
     }
 
-    fn findReservation(self: *Ledger, reservation_id: Reservation) ?*Copy {
-        for (self.copies) |*copy| if (copy.*) |*c| {
-            if (c.token == reservation_id.token and c.state == .reserved) return c;
+    /// 把一个副本从所属 entry 的链上摘除（不改动 entry.reserved 计数）。
+    fn unlinkCopy(self: *Ledger, entry: *Entry, removed_index: usize) void {
+        var link = &entry.copy_index;
+        while (link.*) |ci| {
+            if (ci == removed_index) {
+                link.* = optCopy(&self.copies[ci]).?.next;
+                return;
+            }
+            link = &optCopy(&self.copies[ci]).?.next;
+        }
+    }
+
+    fn clearCopy(self: *Ledger, index: usize) void {
+        self.copies[index] = null;
+        self.releaseCopySlot(index);
+    }
+
+    /// P1-opt: 预留令牌直接存在副本上，令牌查询仅扫副本一次（与旧实现同阶）；
+    /// 返回索引以便后续 O(1) 取回副本本体。
+    fn findReservationIndex(self: *Ledger, reservation_id: Reservation) ?usize {
+        for (self.copies, 0..) |copy, i| if (copy) |c| {
+            if (c.token == reservation_id.token and c.state == .reserved) return i;
         };
         return null;
     }
@@ -259,37 +414,47 @@ pub const Ledger = struct {
 
     /// Abandon an encryption level, invalidating all outstanding reservations.
     pub fn discardSpace(self: *Ledger, space: Space) void {
-        for (self.entries) |*entry| if (entry.*) |e| {
+        for (self.entries, 0..) |*entry, index| if (entry.*) |e| {
             if (e.range.space == space) {
                 self.payload_bytes -= e.range.payload.len;
                 self.allocator.free(e.range.payload);
                 entry.* = null;
+                self.releaseEntrySlot(index);
             }
         };
-        for (self.copies) |*copy| if (copy.*) |c| {
-            if (c.space == space) copy.* = null;
+        for (self.copies, 0..) |*copy, index| if (copy.*) |c| {
+            if (c.space == space) {
+                copy.* = null;
+                self.releaseCopySlot(index);
+            }
         };
     }
 
+    /// P1-opt: id 自带槽位索引与代际，查找降为 O(1) 直接寻址。
     fn find(self: *Ledger, id: RangeId) ?*Entry {
-        for (self.entries) |*entry| if (entry.*) |*e| {
-            if (e.range.id == id) return e;
-        };
-        return null;
+        const index = idIndex(id);
+        if (index >= self.entries.len) return null;
+        if (self.entry_gen[index] -% 1 != (id & GEN_MASK)) return null;
+        return optEntry(&self.entries[index]);
     }
 
     fn remove(self: *Ledger, id: RangeId) void {
-        for (self.entries) |*entry| if (entry.*) |e| {
-            if (e.range.id == id) {
-                self.payload_bytes -= e.range.payload.len;
-                self.allocator.free(e.range.payload);
-                entry.* = null;
-                break;
+        const entry = self.find(id) orelse return;
+        self.payload_bytes -= entry.range.payload.len;
+        self.allocator.free(entry.range.payload);
+        // 先清掉指向该 range 的全部副本（预留中的除外），再释放 entry 槽位：
+        // 此时 find(id) 失效，同一 id 的后续 ack 只会得到幂等的空操作。
+        for (self.copies, 0..) |*copy, index| if (copy.*) |c| {
+            if (c.id == id and c.state != .reserved) {
+                copy.* = null;
+                self.releaseCopySlot(index);
             }
         };
-        for (self.copies) |*copy| if (copy.*) |c| {
-            if (c.id == id and c.state != .reserved) copy.* = null;
-        };
+        const index = idIndex(id);
+        // 同一 id 可能对应多个副本（重传 + 探测）；ack/ackRanges 的快照扫描会对
+        // 每个副本再调一次 remove，只有首个能看到非空槽位。
+        if (self.entries[index] != null) self.releaseEntrySlot(index);
+        self.entries[index] = null;
     }
 };
 

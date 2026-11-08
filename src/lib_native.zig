@@ -19,6 +19,7 @@ pub const engine = struct {
     pub const trait = @import("engine/trait.zig");
     pub const native = @import("engine/native/engine.zig");
     pub const connection = @import("engine/native/connection.zig");
+    pub const retransmit = @import("engine/native/retransmit.zig");
     pub const recovery = @import("engine/native/recovery.zig");
     pub const congestion = @import("engine/native/congestion.zig");
     pub const h3_adapter = @import("engine/native/h3_adapter.zig");

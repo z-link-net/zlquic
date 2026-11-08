@@ -677,7 +677,7 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
     for (0..total_packets) |pn| {
         const now = 1_000_000 + pn * 10_000; // 模拟每 10us 发送一包
 
-        conn.app_sent.onPacketSent(.{
+        try conn.app_sent.onPacketSent(.{
             .packet_number = pn,
             .time_sent_ns = now,
             .bytes_sent = 1200,
@@ -700,8 +700,9 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
                 0,
                 now + 2_000_000, // 2ms RTT
                 conn.rtt.smoothed_rtt,
+                conn.rtt.latest_rtt,
             );
-            if (ack_res.rtt_sample) |s| conn.rtt.update(s, 0);
+            if (ack_res.rtt_sample) |s| conn.rtt.update(s, 0, true);
             if (ack_res.acked_bytes > 0) conn.congestion_ctrl.onPacketAcked(ack_res.acked_bytes, now + 2_000_000, conn.rtt.smoothed_rtt);
             // ACK 乱序/时间阈值判定出的丢包必须触发拥塞事件，否则 cwnd 只增不减，
             // 各拥塞控制算法无法体现差异（对齐 connection.onAck 的真实处理路径）。
@@ -720,6 +721,13 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
     const elapsed_ns = getMonotonicNs() - start_time;
     const elapsed_sec = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
     const rate = @as(f64, @floatFromInt(total_packets)) / elapsed_sec;
+
+    // BBR 家族 ssthresh 仅诊断用，初始为 maxInt 哨兵（无拥塞事件时不更新），
+    // 打印时回退到当前 cwnd 避免输出无意义巨大值。
+    const display_ssthresh = if (conn.congestion_ctrl.ssthresh == std.math.maxInt(usize))
+        conn.congestion_ctrl.congestion_window
+    else
+        conn.congestion_ctrl.ssthresh;
 
     std.debug.print(
         \\================================================================================
@@ -747,7 +755,7 @@ fn benchLossRecoveryAndCongestion(allocator: std.mem.Allocator, total_packets: u
         pto_triggers,
         @as(f64, @floatFromInt(conn.rtt.smoothed_rtt)) / 1_000_000.0,
         @tagName(conn.congestion_ctrl.state),
-        conn.congestion_ctrl.ssthresh,
+        display_ssthresh,
         conn.congestion_ctrl.congestion_window,
         conn.congestion_ctrl.congestion_window / 1200,
         rate,

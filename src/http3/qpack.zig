@@ -308,26 +308,42 @@ pub fn decodeHeadersWithDyn(
 ) !void {
     if (data.len < 2) return error.IncompleteHeaderBlock;
 
-    // 解码前缀：Required Insert Count + Delta Base（RFC 9204 §4.5.1）
-    var offset: usize = 0;
-    // 跳过 RIC（RFC 9204 §4.5.1: 8-bit prefix，全 1 即 0xFF 时续接 varint）
-    const ric_b = data[0];
-    // With a zero-capacity dynamic table no insertion can be referenced.
-    if (dyn_table == null and ric_b != 0) return error.InvalidQpackInstruction;
-    offset = 1;
-    if (ric_b == 0xff) {
-        const ric_extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
-        offset += ric_extra.len;
+    var offset: usize = 1;
+    var encoded: u64 = data[0];
+    if (encoded == 255) {
+        const extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
+        encoded = std.math.add(u64, encoded, extra.val) catch return error.InvalidQpackInstruction;
+        offset += extra.len;
     }
-    // 跳过 Delta Base（1 字节，若全 1 则续接 varint）
-    if (offset < data.len) {
-        const db_b = data[offset];
-        offset += 1;
-        if ((db_b & 0x7f) == 0x7f) {
-            const db_extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
-            offset += db_extra.len;
+    const max_entries: u64 = if (dyn_table) |table| table.allowed_capacity / 32 else 0;
+    var required: u64 = 0;
+    if (encoded != 0) {
+        const full_range = max_entries * 2;
+        if (full_range == 0 or encoded > full_range) return error.InvalidQpackInstruction;
+        const total = dyn_table.?.insert_count;
+        const max_value = std.math.add(u64, total, max_entries) catch return error.InvalidQpackInstruction;
+        const wrapped = (max_value / full_range) * full_range;
+        required = std.math.add(u64, wrapped, encoded - 1) catch return error.InvalidQpackInstruction;
+        if (required > max_value) {
+            if (required <= full_range) return error.InvalidQpackInstruction;
+            required -= full_range;
         }
+        if (required == 0) return error.InvalidQpackInstruction;
     }
+    if (offset >= data.len) return error.IncompleteHeaderBlock;
+    const delta_byte = data[offset];
+    offset += 1;
+    var delta: u64 = delta_byte & 0x7f;
+    if (delta == 127) {
+        const extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
+        delta = std.math.add(u64, delta, extra.val) catch return error.InvalidQpackInstruction;
+        offset += extra.len;
+    }
+    const base = if ((delta_byte & 0x80) != 0) blk: {
+        if (required <= delta) return error.InvalidQpackInstruction;
+        break :blk required - delta - 1;
+    } else std.math.add(u64, required, delta) catch return error.InvalidQpackInstruction;
+    if (dyn_table) |table| if (required > table.insert_count) return error.QpackBlocked;
 
     // 性能优化：为高频请求解析预分配初始容量，避免 1->2->4->8->16 逐级重新分配与内存拷贝
     if (out_headers.capacity == 0) {
@@ -366,12 +382,12 @@ pub fn decodeHeadersWithDyn(
                 offset += extra.len;
                 dyn_idx = std.math.add(usize, dyn_idx, extra_val) catch return error.IntegerOverflow;
             }
-            const entry = dyn_table.?.lookup(dyn_idx) orelse return error.InvalidQpackIndex;
+            const entry = lookupRelative(dyn_table.?, base, required, dyn_idx) orelse return error.InvalidQpackIndex;
             try out_headers.append(allocator, .{
                 .name = entry.name,
                 .value = entry.value,
             });
-        } else if ((b & 0xf0) == 0x50) {
+        } else if ((b & 0xd0) == 0x50) {
             // 3. Literal Field Line with Name Reference - Static (0101xxxx)
             offset += 1;
             var idx: usize = b & 0x0f;
@@ -388,7 +404,7 @@ pub fn decodeHeadersWithDyn(
                 .name = STATIC_TABLE[idx].name,
                 .value = str_res.str,
             });
-        } else if ((b & 0xf0) == 0x40) {
+        } else if ((b & 0xd0) == 0x40) {
             // 4. Literal Field Line with Name Reference - Dynamic (0100xxxx)
             // RFC 9204 §4.5.4: 动态表名称引用
             if (dyn_table == null) return error.InvalidQpackInstruction; // fail-closed
@@ -399,7 +415,7 @@ pub fn decodeHeadersWithDyn(
                 dyn_idx = std.math.add(usize, dyn_idx, var_res.val) catch return error.IntegerOverflow;
                 offset += var_res.len;
             }
-            const entry = dyn_table.?.lookup(dyn_idx) orelse return error.InvalidQpackIndex;
+            const entry = lookupRelative(dyn_table.?, base, required, dyn_idx) orelse return error.InvalidQpackIndex;
             const str_res = try decodeString(data[offset..], allocated_strings, allocator);
             offset += str_res.read_len;
 
@@ -418,10 +434,40 @@ pub fn decodeHeadersWithDyn(
                 .name = name_res.str,
                 .value = val_res.str,
             });
+        } else if ((b & 0xf0) == 0x10 or (b & 0xf0) == 0x00) {
+            const table = dyn_table orelse return error.InvalidQpackInstruction;
+            const indexed = (b & 0xf0) == 0x10;
+            const mask: usize = if (indexed) 0x0f else 0x07;
+            var index: usize = b & mask;
+            offset += 1;
+            if (index == mask) {
+                const extra = decodeVarInt(data[offset..]) catch return error.InvalidQpackInstruction;
+                index = std.math.add(usize, index, extra.val) catch return error.IntegerOverflow;
+                offset += extra.len;
+            }
+            const absolute = std.math.add(u64, base, index) catch return error.InvalidQpackIndex;
+            if (absolute >= required or absolute >= table.insert_count) return error.InvalidQpackIndex;
+            const entry = table.lookup(@intCast(table.insert_count - absolute - 1)) orelse return error.InvalidQpackIndex;
+            if (indexed) {
+                try out_headers.append(allocator, .{ .name = entry.name, .value = entry.value });
+            } else {
+                const value = try decodeString(data[offset..], allocated_strings, allocator);
+                offset += value.read_len;
+                try out_headers.append(allocator, .{ .name = entry.name, .value = value.str });
+            }
         } else {
             return error.InvalidQpackInstruction;
         }
     }
+}
+
+fn lookupRelative(table: *DynTable, base: u64, required: u64, relative: usize) ?qpack_dyn.DynEntry {
+    if (relative >= base) return null;
+    const absolute = base - @as(u64, @intCast(relative)) - 1;
+    if (absolute >= required or absolute >= table.insert_count) return null;
+    const distance = table.insert_count - absolute - 1;
+    if (distance > std.math.maxInt(usize)) return null;
+    return table.lookup(@intCast(distance));
 }
 
 fn encodeString(str: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
@@ -789,7 +835,7 @@ test "QPACK decodeHeadersWithDyn rejects dynamic index without dyn_table (fail-c
     defer freeOwnedStrings(allocator, &owned);
     // 0x00 0x00 (前缀) + 0x80 (Indexed Field Line Dynamic, dyn_idx=0)
     // dyn_table 为 null 时应返回 error
-    const dyn_data = [_]u8{ 0x00, 0x00, 0x80 };
+    const dyn_data = [_]u8{ 0x02, 0x00, 0x80 };
     try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&dyn_data, &decoded, &owned, allocator, null));
 }
 
@@ -805,8 +851,8 @@ test "QPACK decodeHeadersWithDyn with dynamic table" {
 
     var owned: std.ArrayListUnmanaged([]const u8) = .{ .items = &.{}, .capacity = 0 };
     defer freeOwnedStrings(allocator, &owned);
-    // 0x00 0x00 (RIC=0, Delta Base=0) + 0x80 (Indexed Field Line Dynamic, dyn_idx=0)
-    const dyn_data = [_]u8{ 0x00, 0x00, 0x80 };
+    // 0x02 0x00 (RIC=1, Delta Base=0) + 0x80 (Indexed Field Line Dynamic, dyn_idx=0)
+    const dyn_data = [_]u8{ 0x02, 0x00, 0x80 };
     try decodeHeadersWithDyn(&dyn_data, &decoded, &owned, allocator, &dyn_table);
     try std.testing.expectEqual(@as(usize, 1), decoded.items.len);
     try std.testing.expectEqualStrings("x-custom", decoded.items[0].name);
@@ -963,4 +1009,28 @@ test "QPACK literal name Huffman standard bytes and truncation" {
     var truncated_owned: std.ArrayListUnmanaged([]const u8) = .empty;
     defer freeOwnedStrings(allocator, &truncated_owned);
     try std.testing.expectError(error.UnexpectedEof, decodeHeaders(wire[0..8], &truncated, &truncated_owned, allocator));
+}
+
+test "QPACK RFC 9204 required count wrapping and base references" {
+    const a = std.testing.allocator;
+    var table = DynTable.initWithLimit(a, 100);
+    defer table.deinit();
+    table.max_capacity = 100;
+    for (0..10) |_| try table.insert("a", "b");
+    var headers: std.ArrayListUnmanaged(Header) = .empty;
+    defer headers.deinit(a);
+    var owned: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer freeOwnedStrings(a, &owned);
+    // RFC 9204 section 4.5.1.1: 10 inserts and encoded count 4 imply RIC 9.
+    // Delta Base 0 makes relative index 0 refer to absolute index 8.
+    try decodeHeadersWithDyn(&.{ 4, 0, 0x80 }, &headers, &owned, a, &table);
+    try std.testing.expectEqualStrings("a", headers.items[0].name);
+    headers.clearRetainingCapacity();
+    // Base 8, post-base index 0 also references absolute index 8.
+    try decodeHeadersWithDyn(&.{ 4, 0x80, 0x10 }, &headers, &owned, a, &table);
+    try std.testing.expectEqual(@as(usize, 1), headers.items.len);
+    try std.testing.expectError(error.InvalidQpackIndex, decodeHeadersWithDyn(&.{ 0, 0, 0x80 }, &headers, &owned, a, &table));
+    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&.{ 7, 0 }, &headers, &owned, a, &table));
+    try std.testing.expectError(error.InvalidQpackInstruction, decodeHeadersWithDyn(&.{ 4, 0x89 }, &headers, &owned, a, &table));
+    try std.testing.expectError(error.QpackBlocked, decodeHeadersWithDyn(&.{ 6, 0 }, &headers, &owned, a, &table));
 }

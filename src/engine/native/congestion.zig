@@ -68,8 +68,52 @@ const BbrConst = struct {
     pub const MIN_PHASE_DURATION_NS: u64 = 1 * std.time.ns_per_ms;
 };
 
+/// Connection-wide delivery snapshots use actual committed sends, across PN spaces.
+pub const DeliverySnapshot = struct {
+    delivered: u64,
+    delivered_time_ns: u64,
+    first_sent_time_ns: u64,
+    sent_time_ns: u64,
+    app_limited: bool,
+};
+
+pub const DeliverySampler = struct {
+    delivered: u64 = 0,
+    delivered_time_ns: u64 = 0,
+    first_sent_time_ns: u64 = 0,
+    initialized: bool = false,
+    app_limited_until: ?u64 = null,
+
+    pub fn sent(self: *DeliverySampler, now: u64, flight: usize, bytes: usize, app_limited: bool) DeliverySnapshot {
+        if (!self.initialized or flight == 0) {
+            self.initialized = true;
+            self.delivered_time_ns = now;
+            self.first_sent_time_ns = now;
+        }
+        if (app_limited) self.app_limited_until = self.delivered +| @as(u64, @intCast(flight)) +| @as(u64, @intCast(bytes));
+        return .{ .delivered = self.delivered, .delivered_time_ns = self.delivered_time_ns, .first_sent_time_ns = self.first_sent_time_ns, .sent_time_ns = now, .app_limited = self.app_limited_until != null };
+    }
+
+    pub const Sample = struct { rate: u64, app_limited: bool };
+    pub fn acked(self: *DeliverySampler, bytes: usize, snapshot: ?DeliverySnapshot, now: u64) ?Sample {
+        self.delivered +|= @as(u64, @intCast(bytes));
+        self.delivered_time_ns = now;
+        if (self.app_limited_until) |limit| {
+            if (self.delivered > limit) self.app_limited_until = null;
+        }
+        const pkt = snapshot orelse return null;
+        if (now < pkt.delivered_time_ns or pkt.sent_time_ns < pkt.first_sent_time_ns or self.delivered < pkt.delivered) return null;
+        const interval = @max(now - pkt.delivered_time_ns, pkt.sent_time_ns - pkt.first_sent_time_ns);
+        if (interval == 0) return null;
+        self.first_sent_time_ns = @max(self.first_sent_time_ns, pkt.sent_time_ns);
+        const rate = @as(u128, self.delivered - pkt.delivered) * std.time.ns_per_s / interval;
+        return .{ .rate = @intCast(@min(rate, std.math.maxInt(u64))), .app_limited = pkt.app_limited };
+    }
+};
+
 /// 统一拥塞控制器（支持 BBRv1 / CUBIC RFC 8312 / NewReno RFC 9002）
 pub const CongestionController = struct {
+    delivery: DeliverySampler = .{},
     algo: QuicConfig.CongestionControl = .cubic,
     max_datagram_size: usize = 1200,
     congestion_window: usize = 12000, // 初始 10 个数据报 (RFC 9002 §7.2)
@@ -100,6 +144,9 @@ pub const CongestionController = struct {
     bbr_min_rtt_ns: u64 = 0,
     bbr_min_rtt_stamp_ns: u64 = 0,
     bbr_round: u64 = 0,
+    bbr_round_end_delivered: u64 = 0,
+    bbr_sample_round: ?bool = null,
+    bbr_sample_app_limited: bool = false,
     bbr_round_acked: usize = 0,
     bbr_startup_last_bw: u64 = 0,
     bbr_startup_slow_rounds: u8 = 0,
@@ -180,6 +227,22 @@ pub const CongestionController = struct {
     /// 发送权限判定：当前飞行字节数是否低于拥塞窗口
     pub inline fn canSend(self: *const CongestionController, bytes_in_flight: usize) bool {
         return bytes_in_flight < self.congestion_window;
+    }
+
+    pub fn onPacketAckedWithDelivery(self: *CongestionController, bytes: usize, now: u64, smoothed_rtt: u64, latest_rtt: u64, snapshot: ?DeliverySnapshot) void {
+        if (snapshot) |pkt| {
+            self.bbr_sample_round = pkt.delivered >= self.bbr_round_end_delivered;
+            if (self.bbr_sample_round.?) self.bbr_round_end_delivered = self.delivery.delivered +| @as(u64, @intCast(bytes));
+            self.bbr_sample_app_limited = pkt.app_limited;
+        }
+        defer {
+            self.bbr_sample_round = null;
+            self.bbr_sample_app_limited = false;
+        }
+        if (self.delivery.acked(bytes, snapshot, now)) |sample| {
+            if (isBbrFamily(self.algo) and (!sample.app_limited or sample.rate >= self.bbrGetBtlBw())) self.bbrUpdateBtlBw(sample.rate);
+        }
+        self.onPacketAcked(bytes, now, if (isBbrFamily(self.algo)) latest_rtt else smoothed_rtt);
     }
 
     /// 收到报文确认推进拥塞窗口
@@ -329,12 +392,6 @@ pub const CongestionController = struct {
                 self.bbr_min_rtt_ns = sample_rtt;
                 self.bbr_min_rtt_stamp_ns = now_ns;
             }
-            // 2. BtlBw 采样：本轮 ACK 的交付速率 bytes/sec
-            if (acked_bytes > 0) {
-                const rate_128: u128 = @as(u128, acked_bytes) * std.time.ns_per_s / @as(u128, sample_rtt);
-                const rate: u64 = @intCast(@min(rate_128, std.math.maxInt(u64)));
-                self.bbrUpdateBtlBw(rate);
-            }
         }
 
         // 3. RTT 轮次统计：累计确认达一个 cwnd 计为一轮
@@ -344,7 +401,7 @@ pub const CongestionController = struct {
         }
         self.bbr_round_acked += acked_bytes;
         var round_ended = false;
-        if (self.congestion_window > 0 and self.bbr_round_acked >= self.congestion_window) {
+        if (self.bbr_sample_round orelse (self.congestion_window > 0 and self.bbr_round_acked >= self.congestion_window)) {
             self.bbr_round += 1;
             self.bbr_round_acked = 0;
             round_ended = true;
@@ -402,7 +459,7 @@ pub const CongestionController = struct {
 
         switch (self.bbr_mode) {
             .startup => if (round_ended) {
-                self.bbrCheckStartupFullPipe();
+                if (!self.bbr_sample_app_limited) self.bbrCheckStartupFullPipe();
             },
             .drain => if (round_ended) {
                 self.bbrEnterProbeBw(now_ns);
@@ -537,6 +594,8 @@ pub const CongestionController = struct {
         // Startup 期命中丢包：管道已满，结束 Startup（不进 Drain，直接 recover）
         if (!self.bbr_filled_pipe) self.bbr_filled_pipe = true;
         self.bbrEnterRecover(bytes_in_flight);
+        // 同步 ssthresh 到有效探测上界（诊断/可观测性用途，对齐 BBRv1 第 295 行）
+        self.ssthresh = @max(self.bbr_inflight_hi, self.min_window);
     }
 
     /// BBRv3 丢包事件（drain-to-target）：把当前在途量收紧为探测上界
@@ -547,6 +606,7 @@ pub const CongestionController = struct {
         if (!self.bbr_filled_pipe) {
             self.bbr_filled_pipe = true;
             self.bbrEnterDrain();
+            self.ssthresh = @max(self.congestion_window, self.min_window);
             return;
         }
 
@@ -563,6 +623,7 @@ pub const CongestionController = struct {
                 self.bbr_probe_phase = 2;
                 self.bbr_pacing_gain = 1.0;
                 self.bbr_cwnd_gain = 1.0;
+                self.ssthresh = @max(self.bbr_inflight_hi, self.min_window);
             },
             .drain => {
                 // 已在排空：仅收紧上界，不打断 Drain 增益
@@ -572,6 +633,7 @@ pub const CongestionController = struct {
                     else
                         @min(self.bbr_inflight_hi, bytes_in_flight);
                 }
+                self.ssthresh = @max(self.bbr_inflight_hi, self.min_window);
             },
             // ProbeRTT/recover（v3 无 recover）等阶段不扰动
             .probe_rtt, .recover, .startup => {},
@@ -756,7 +818,7 @@ test "BBR startup grows cwnd per ACK and ignores loss window halving" {
     // RTT=1ms，每 ACK 确认一个 1200B 报文：Startup 按确认字节增长
     var now: u64 = 1_000_000;
     const cwnd_before = cc.congestion_window;
-    cc.onPacketAcked(1200, now, 1_000_000);
+    testBbrAck(&cc, 1200, now, 1_000_000);
     try testing.expect(cc.congestion_window > cwnd_before);
     try testing.expect(cc.bbrGetBtlBw() > 0); // 1200B/1ms = 1.2 GB/s 量级
 
@@ -769,7 +831,7 @@ test "BBR startup grows cwnd per ACK and ignores loss window halving" {
     var acked: usize = 0;
     while (acked < cc.congestion_window) : (acked += 1200) {
         now += 1_000_000;
-        cc.onPacketAcked(1200, now, 1_000_000);
+        testBbrAck(&cc, 1200, now, 1_000_000);
     }
     try testing.expectEqual(BbrMode.probe_bw, cc.bbr_mode);
 
@@ -792,14 +854,14 @@ test "BBR ProbeRTT entered after 10 seconds caps cwnd at 4 datagrams" {
     now += 1_000_000;
     var acked: usize = 0;
     while (acked < cc.congestion_window) : (acked += 1200) {
-        cc.onPacketAcked(1200, now, 1_000_000);
+        testBbrAck(&cc, 1200, now, 1_000_000);
         now += 1_000_000;
     }
     try testing.expectEqual(BbrMode.probe_bw, cc.bbr_mode);
 
     // 时间推进 10s 以上后下一个 ACK 触发 ProbeRTT
     now += 11 * std.time.ns_per_s;
-    cc.onPacketAcked(1200, now, 1_000_000);
+    testBbrAck(&cc, 1200, now, 1_000_000);
     try testing.expectEqual(BbrMode.probe_rtt, cc.bbr_mode);
     try testing.expectEqual(@as(usize, 4 * 1200), cc.congestion_window);
 
@@ -807,7 +869,7 @@ test "BBR ProbeRTT entered after 10 seconds caps cwnd at 4 datagrams" {
     now += 250 * std.time.ns_per_ms;
     var acked2: usize = 0;
     while (acked2 < cc.congestion_window) : (acked2 += 1200) {
-        cc.onPacketAcked(1200, now, 1_000_000);
+        testBbrAck(&cc, 1200, now, 1_000_000);
         now += 1_000_000;
     }
     try testing.expectEqual(BbrMode.probe_bw, cc.bbr_mode);
@@ -819,7 +881,7 @@ test "BBRv2 startup loss enters recover without halving, then recovers to ProbeB
     var now: u64 = 1_000_000;
 
     // 建立首个 BtlBw/MinRTT 样本
-    cc.onPacketAcked(1200, now, 1_000_000);
+    testBbrAck(&cc, 1200, now, 1_000_000);
     try testing.expectEqual(BbrMode.startup, cc.bbr_mode);
 
     const cwnd_before_loss = cc.congestion_window;
@@ -828,6 +890,8 @@ test "BBRv2 startup loss enters recover without halving, then recovers to ProbeB
     try testing.expectEqual(BbrMode.recover, cc.bbr_mode);
     try testing.expect(cc.bbr_filled_pipe);
     try testing.expectEqual(@as(usize, 10_000), cc.bbr_inflight_hi);
+    // ssthresh 应同步到探测上界（不再是 maxInt 哨兵）
+    try testing.expectEqual(@as(usize, 10_000), cc.ssthresh);
     try testing.expect(cc.congestion_window >= 2 * 1200); // 不塌陷到保底以下
     try testing.expect(cc.congestion_window <= cwnd_before_loss); // 仅夹到上界，无乘法折半
     // pacing 降到 1.0、cwnd 增益 1.73
@@ -844,7 +908,7 @@ test "BBRv2 startup loss enters recover without halving, then recovers to ProbeB
         var acked: usize = 0;
         while (acked < cc.congestion_window) : (acked += 1200) {
             now += 1_000_000;
-            cc.onPacketAcked(1200, now, 1_000_000);
+            testBbrAck(&cc, 1200, now, 1_000_000);
             if (cc.bbr_mode == .probe_bw) break;
         }
     }
@@ -859,14 +923,14 @@ test "BBRv2 per-round loss rate is EWMA smoothed in permille" {
     // 一个轮次内：交付 98 包、丢失 2 包 -> 瞬时 20‰，超过 2% 阈值
     var i: usize = 0;
     while (i < 98) : (i += 1) {
-        cc.onPacketAcked(1200, now, 1_000_000);
+        testBbrAck(&cc, 1200, now, 1_000_000);
         now += 1_000;
     }
     cc.onCongestionEvent(now, now - 1, 120000, 2 * 1200);
     // 再 ACK 到 cwnd 边界触发本轮结算
     var guard: usize = 0;
     while (cc.bbr_round_delivered_pkts + cc.bbr_round_lost_pkts > 0 and guard < 100_000) : (guard += 1) {
-        cc.onPacketAcked(1200, now, 1_000_000);
+        testBbrAck(&cc, 1200, now, 1_000_000);
         now += 1_000;
     }
     try testing.expect(cc.bbr_loss_rate_permille > 0);
@@ -887,7 +951,7 @@ test "BBRv3 loss in ProbeBW stays in ProbeBW with inflight_hi bound and cruise g
     now += 1_000_000;
     var acked: usize = 0;
     while (acked < cc.congestion_window) : (acked += 1200) {
-        cc.onPacketAcked(1200, now, 1_000_000);
+        testBbrAck(&cc, 1200, now, 1_000_000);
         now += 1_000_000;
     }
     try testing.expectEqual(BbrMode.probe_bw, cc.bbr_mode);
@@ -897,11 +961,12 @@ test "BBRv3 loss in ProbeBW stays in ProbeBW with inflight_hi bound and cruise g
     cc.onCongestionEvent(now, now - 1, 9000, 1200);
     try testing.expectEqual(BbrMode.probe_bw, cc.bbr_mode);
     try testing.expectEqual(@as(usize, 9000), cc.bbr_inflight_hi);
+    try testing.expectEqual(@as(usize, 9000), cc.ssthresh); // ssthresh 同步到 inflight_hi
     try testing.expectEqual(@as(usize, 2), cc.bbr_probe_phase);
     try testing.expectApproxEqAbs(@as(f64, 1.0), cc.bbr_pacing_gain, 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 1.0), cc.bbr_cwnd_gain, 1e-9);
     // 下一次目标速率刷新后 cwnd 受 inflight_hi 上夹（不发生折半式塌陷）
-    cc.onPacketAcked(1200, now, 1_000_000);
+    testBbrAck(&cc, 1200, now, 1_000_000);
     try testing.expect(cc.congestion_window <= 9000);
     try testing.expect(cc.congestion_window >= 2 * 1200);
     try testing.expect(cc.congestion_window <= cwnd_before);
@@ -909,27 +974,104 @@ test "BBRv3 loss in ProbeBW stays in ProbeBW with inflight_hi bound and cruise g
     // 再次丢包且在途更低：inflight_hi 单调收紧（丢失包为本轮恢复期之后新发）
     cc.onCongestionEvent(now + 1_000, now + 500, 8000, 1200);
     try testing.expectEqual(@as(usize, 8000), cc.bbr_inflight_hi);
+    try testing.expectEqual(@as(usize, 8000), cc.ssthresh); // 单调收紧后 ssthresh 同步
 }
 
 test "BBRv3 ProbeRTT cwnd is min(4 datagrams, BDP)" {
     const testing = std.testing;
     var cc = CongestionController.init(.bbr3, 1200);
-    var now: u64 = 1_000_000;
+    var now: u64 = 10_000_000;
 
     // RTT=10ms、每 ACK 1200B 的浅 BDP 路径：BDP ≈ 1200B（1 个包）
     cc.onCongestionEvent(now, now - 1, 12000, 1200); // -> Drain
     now += 1_000_000;
     var acked: usize = 0;
     while (acked < cc.congestion_window) : (acked += 1200) {
-        cc.onPacketAcked(1200, now, 10_000_000);
+        testBbrAck(&cc, 1200, now, 10_000_000);
         now += 10_000_000;
     }
     try testing.expectEqual(BbrMode.probe_bw, cc.bbr_mode);
 
     now += 11 * std.time.ns_per_s;
-    cc.onPacketAcked(1200, now, 10_000_000);
+    testBbrAck(&cc, 1200, now, 10_000_000);
     try testing.expectEqual(BbrMode.probe_rtt, cc.bbr_mode);
     // BDP≈1200B < 4800B -> ProbeRTT 窗口取 BDP（夹到至少 1 个数据报）
     try testing.expect(cc.congestion_window >= 1200);
     try testing.expect(cc.congestion_window < 4 * 1200);
+}
+
+fn testBbrAck(cc: *CongestionController, bytes: usize, now: u64, rtt: u64) void {
+    const sent_time = now -| rtt;
+    const snapshot = cc.delivery.sent(sent_time, 0, bytes, false);
+    if (cc.delivery.acked(bytes, snapshot, now)) |sample| cc.bbrUpdateBtlBw(sample.rate);
+    cc.onPacketAcked(bytes, now, rtt);
+}
+
+test "delivery sampler bounds compressed delayed ACK by send interval" {
+    var sampler = DeliverySampler{};
+    _ = sampler.sent(0, 0, 1200, false);
+    const second = sampler.sent(10_000_000, 1200, 1200, false);
+    const sample = sampler.acked(2400, second, 20_000_000).?;
+    try std.testing.expectEqual(@as(u64, 120_000), sample.rate);
+    // Following compressed ACK cannot claim bytes/its tiny inter-ACK interval.
+    const third = sampler.sent(20_000_000, 1200, 1200, false);
+    const fourth = sampler.sent(30_000_000, 2400, 1200, false);
+    _ = sampler.acked(1200, third, 30_000_000);
+    const compressed = sampler.acked(1200, fourth, 30_000_001).?;
+    try std.testing.expect(compressed.rate <= 240_000);
+}
+
+test "delivery sampling ignores lower application limited bandwidth and legacy ACK estimates" {
+    var cc = CongestionController.init(.bbr, 1200);
+    const full = cc.delivery.sent(0, 0, 1200, false);
+    cc.onPacketAckedWithDelivery(1200, 1_000_000, 1_000_000, 1_000_000, full);
+    const bandwidth = cc.bbrGetBtlBw();
+    const limited = cc.delivery.sent(2_000_000, 0, 1200, true);
+    cc.onPacketAckedWithDelivery(1200, 102_000_000, 100_000_000, 100_000_000, limited);
+    try std.testing.expectEqual(bandwidth, cc.bbrGetBtlBw());
+    cc.onPacketAcked(120000, 103_000_000, 1);
+    try std.testing.expectEqual(bandwidth, cc.bbrGetBtlBw());
+}
+
+test "delivery sampler reordered ACKs and invalid clocks are bounded" {
+    var sampler = DeliverySampler{};
+    const old = sampler.sent(10, 0, 1200, false);
+    const newer = sampler.sent(20, 1200, 1200, false);
+    _ = sampler.acked(1200, newer, 100);
+    const reordered = sampler.acked(1200, old, 200).?;
+    try std.testing.expectEqual(@as(u64, 2400 * std.time.ns_per_s / 190), reordered.rate);
+    try std.testing.expect(sampler.acked(1, newer, 5) == null);
+    try std.testing.expect(sampler.acked(1, null, 201) == null);
+}
+
+test "delivery rounds use global delivered snapshots across packet number spaces" {
+    var cc = CongestionController.init(.bbr, 1200);
+    // Initial and Handshake both start at PN zero, but share delivery accounting.
+    const initial = cc.delivery.sent(0, 0, 1200, false);
+    const handshake = cc.delivery.sent(1_000_000, 1200, 1200, false);
+    cc.onPacketAckedWithDelivery(1200, 10_000_000, 10_000_000, 10_000_000, handshake);
+    const round = cc.bbr_round;
+    cc.onPacketAckedWithDelivery(1200, 11_000_000, 11_000_000, 11_000_000, initial);
+    try std.testing.expectEqual(round, cc.bbr_round);
+    const app = cc.delivery.sent(12_000_000, 0, 1200, false);
+    cc.onPacketAckedWithDelivery(1200, 22_000_000, 10_000_000, 10_000_000, app);
+    try std.testing.expectEqual(round + 1, cc.bbr_round);
+    try std.testing.expectEqual(@as(u64, 3600), cc.delivery.delivered);
+}
+
+test "delivery ACK retains CUBIC smoothed RTT and BBR latest RTT semantics" {
+    var legacy = CongestionController.init(.cubic, 1200);
+    legacy.state = .congestion_avoidance;
+    legacy.epoch_start_time_ns = 1;
+    legacy.c = 0;
+    var delivery = legacy;
+    var wrong_latest = legacy;
+    legacy.onPacketAcked(1200, 100_000_001, 100_000_000);
+    delivery.onPacketAckedWithDelivery(1200, 100_000_001, 100_000_000, 1_000_000, null);
+    wrong_latest.onPacketAcked(1200, 100_000_001, 1_000_000);
+    try std.testing.expectEqual(legacy.congestion_window, delivery.congestion_window);
+    try std.testing.expect(wrong_latest.congestion_window != delivery.congestion_window);
+    var bbr = CongestionController.init(.bbr, 1200);
+    bbr.onPacketAckedWithDelivery(1200, 100_000_001, 100_000_000, 1_000_000, null);
+    try std.testing.expectEqual(@as(u64, 1_000_000), bbr.bbr_min_rtt_ns);
 }
