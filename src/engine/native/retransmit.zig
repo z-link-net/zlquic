@@ -99,6 +99,8 @@ pub const Ledger = struct {
     max_payload_bytes: usize,
     payload_bytes: usize = 0,
     next_token: u64 = 0,
+    /// 空间分区条目计数（O(1) 预检快速门控，消除空空间 entries 全表线性扫描）
+    space_entry_counts: [3]u32 = .{ 0, 0, 0 },
 
     /// Slot and byte limits bound memory, including retained lost copies.
     pub fn init(allocator: std.mem.Allocator, max_ranges: usize, max_copies: usize, max_payload_bytes: usize) !Ledger {
@@ -220,6 +222,7 @@ pub const Ledger = struct {
         self.entry_gen[index] +%= 1;
         const id = makeId(index, gen);
         self.entries[index] = .{ .range = .{ .id = id, .kind = kind, .space = space, .offset = offset, .payload = owned }, .ready = true };
+        self.space_entry_counts[@intFromEnum(space)] += 1;
         self.payload_bytes += payload.len;
         return id;
     }
@@ -247,6 +250,7 @@ pub const Ledger = struct {
     /// P1-opt: 预留标记改由 entry 上的计数承担，消除 entries×copies 嵌套扫描。
     /// 语义与旧实现一致：只要存在 .reserved 副本就跳过，probe 只放宽 ready 判定。
     pub fn select(self: *const Ledger, space: Space, probe: bool) ?Range {
+        if (self.space_entry_counts[@intFromEnum(space)] == 0) return null;
         for (self.entries) |entry| if (entry) |e| {
             if (e.range.space != space or (!probe and !e.ready)) continue;
             if (e.reserved != 0) continue;
@@ -428,6 +432,7 @@ pub const Ledger = struct {
                 self.releaseCopySlot(index);
             }
         };
+        self.space_entry_counts[@intFromEnum(space)] = 0;
     }
 
     /// P1-opt: id 自带槽位索引与代际，查找降为 O(1) 直接寻址。
@@ -440,6 +445,7 @@ pub const Ledger = struct {
 
     fn remove(self: *Ledger, id: RangeId) void {
         const entry = self.find(id) orelse return;
+        const entry_space = entry.range.space;
         self.payload_bytes -= entry.range.payload.len;
         self.allocator.free(entry.range.payload);
         // 先清掉指向该 range 的全部副本（预留中的除外），再释放 entry 槽位：
@@ -453,7 +459,10 @@ pub const Ledger = struct {
         const index = idIndex(id);
         // 同一 id 可能对应多个副本（重传 + 探测）；ack/ackRanges 的快照扫描会对
         // 每个副本再调一次 remove，只有首个能看到非空槽位。
-        if (self.entries[index] != null) self.releaseEntrySlot(index);
+        if (self.entries[index] != null) {
+            self.space_entry_counts[@intFromEnum(entry_space)] -= 1;
+            self.releaseEntrySlot(index);
+        }
         self.entries[index] = null;
     }
 };

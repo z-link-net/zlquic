@@ -1208,7 +1208,11 @@ pub const NativeConnection = struct {
     }
 
     fn flushRetransmissions(self: *NativeConnection) void {
-        self.flushCrypto();
+        if (self.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.initial)] != 0 or
+            self.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.handshake)] != 0)
+        {
+            self.flushCrypto();
+        }
         if (self.state != .established) return;
         if (self.handshake_done_pending and self.retransmit_ledger.canAddAndReserve(1, 0)) {
             _ = self.retransmit_ledger.add(.{ .handshake_done = {} }, .application, 0, &.{}) catch {
@@ -1468,6 +1472,7 @@ pub const NativeConnection = struct {
     }
 
     fn queueStream(self: *NativeConnection, probe: bool) !bool {
+        if (self.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.application)] == 0) return false;
         if (self.state != .established or !self.appKeysReady() or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(.app, 1, probe) or (!probe and (self.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
         if (probe and self.retransmit_ledger.free_copies == 0) return false;
         const range = self.retransmit_ledger.select(.application, probe) orelse return false;
