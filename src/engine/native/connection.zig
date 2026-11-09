@@ -147,7 +147,7 @@ const CryptoMessage = struct {
 // per-connection stream state. Exhaustion closes inbound traffic explicitly.
 const MAX_RETAINED_STREAMS: usize = @intCast(transport_params.native_max_retained_streams);
 const MAX_PENDING_RESPONSE_BYTES: usize = 1024 * 1024;
-const PendingResponse = struct { bytes: []u8, cursor: usize = 0 };
+const PendingResponse = struct { bytes: []const u8, cursor: usize = 0, owned: bool = false };
 const PeerConnectionId = struct { sequence: u64, cid: ConnectionId, reset_token: [16]u8 };
 
 pub const NativeConnection = struct {
@@ -245,6 +245,7 @@ pub const NativeConnection = struct {
 
     // HTTP/3 派发器与对端设置
     http3_dispatcher: ?Http3Dispatcher = null,
+    h3_tpl: ?*const http3_server.PortTemplates = null,
     peer_settings: http3_server.PeerSettings = .{},
     peer_control_stream_id: ?i64 = null,
     peer_qpack_encoder_id: ?i64 = null,
@@ -335,7 +336,9 @@ pub const NativeConnection = struct {
         self.pending_stream_reclaim.deinit(self.allocator);
         self.reclaimed_streams.deinit(self.allocator);
         var responses = self.pending_responses.valueIterator();
-        while (responses.next()) |pending| self.allocator.free(pending.bytes);
+        while (responses.next()) |pending| {
+            if (pending.owned) self.allocator.free(pending.bytes);
+        }
         self.pending_responses.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -855,7 +858,9 @@ pub const NativeConnection = struct {
         self.tx_tail = 0;
         self.tx_count = 0;
         var responses = self.pending_responses.valueIterator();
-        while (responses.next()) |pending| self.allocator.free(pending.bytes);
+        while (responses.next()) |pending| {
+            if (pending.owned) self.allocator.free(pending.bytes);
+        }
         self.pending_responses.clearRetainingCapacity();
         self.pending_response_bytes = 0;
     }
@@ -865,7 +870,7 @@ pub const NativeConnection = struct {
         if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
         const owned = try self.allocator.dupe(u8, bytes);
         errdefer self.allocator.free(owned);
-        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = owned });
+        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = owned, .cursor = 0, .owned = true });
         self.pending_response_bytes += owned.len;
         // 不在此处同步 flush：调用点（handleShortPacket 帧处理）仍持有 Stream 指针，
         // 提前发完会标记回收并在包末 sweep 后造成悬挂引用；由 ingestDatagram 包末统一 flush。
@@ -884,8 +889,16 @@ pub const NativeConnection = struct {
             return error.ResponseTooLarge;
         }
         errdefer self.allocator.free(owned);
-        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = owned });
+        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = owned, .cursor = 0, .owned = true });
         self.pending_response_bytes += owned.len;
+    }
+
+    /// P0-opt: 静态预编码模板零拷贝入队（直接借用静态切片，零分配、零拷贝）
+    fn queueResponseStatic(self: *NativeConnection, stream_id: i64, bytes: []const u8) !void {
+        if (self.pending_responses.contains(stream_id)) return error.ResponseAlreadyQueued;
+        if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
+        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = bytes, .cursor = 0, .owned = false });
+        self.pending_response_bytes += bytes.len;
     }
 
     fn flushResponses(self: *NativeConnection) void {
@@ -905,7 +918,9 @@ pub const NativeConnection = struct {
             if (pending.cursor == pending.bytes.len) {
                 const done = self.pending_responses.fetchRemove(stream_id).?;
                 self.pending_response_bytes -= done.value.bytes.len;
-                self.allocator.free(done.value.bytes);
+                if (done.value.owned) {
+                    self.allocator.free(done.value.bytes);
+                }
                 // A fully-sent response means the peer-initiated bidi request
                 // stream is finished; reclaim it into the MAX_STREAMS window.
                 if ((stream_id & 3) == 0) self.peer_bidi_streams_closed +|= 1;
@@ -1820,19 +1835,31 @@ pub const NativeConnection = struct {
                                         }
                                     }
 
-                                    var resp_arr = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-                                    defer resp_arr.deinit(self.allocator);
-                                    const h3_res = http3_server.Response{
-                                        .status = resp_status,
-                                        .headers = resp_headers,
-                                        .body = resp_body,
-                                    };
-                                    try http3_server.encodeResponse(h3_res, &resp_arr, self.allocator);
-                                    // P1-opt: 直接把编码缓冲的所有权移交入队，省去一次 dupe。
-                                    const owned = try resp_arr.toOwnedSlice(self.allocator);
-                                    try self.queueResponseOwned(sf.stream_id, owned);
-                                    st.?.response_sent = true;
-                                    dispatched = true;
+                                    // P0-opt: 端口感知预编码响应模板快路径（零分配、零压缩、零拷贝）
+                                    const matched_template: ?[]const u8 = if (self.h3_tpl) |tpl|
+                                        tpl.get(resp_status, resp_headers, resp_body)
+                                    else
+                                        http3_server.getResponseTemplate(resp_status, resp_headers, resp_body);
+
+                                    if (matched_template) |tmpl| {
+                                        try self.queueResponseStatic(sf.stream_id, tmpl);
+                                        st.?.response_sent = true;
+                                        dispatched = true;
+                                    } else {
+                                        var resp_arr = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                                        defer resp_arr.deinit(self.allocator);
+                                        const h3_res = http3_server.Response{
+                                            .status = resp_status,
+                                            .headers = resp_headers,
+                                            .body = resp_body,
+                                        };
+                                        try http3_server.encodeResponse(h3_res, &resp_arr, self.allocator);
+                                        // P1-opt: 直接把编码缓冲的所有权移交入队，省去一次 dupe。
+                                        const owned = try resp_arr.toOwnedSlice(self.allocator);
+                                        try self.queueResponseOwned(sf.stream_id, owned);
+                                        st.?.response_sent = true;
+                                        dispatched = true;
+                                    }
                                 }
                             } else |err| {
                                 switch (err) {

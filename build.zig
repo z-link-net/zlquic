@@ -76,6 +76,10 @@ pub fn build(b: *std.Build) void {
         run_main_tests.addArgs(args);
     }
     const test_step = b.step("test", "Run library tests");
+
+    const style_check = b.addSystemCommand(&.{ "python3", "scripts/check_style.py", "--project", "zlquic" });
+    style_check.setCwd(b.path(".."));
+    test_step.dependOn(&style_check.step);
     test_step.dependOn(&run_main_tests.step);
 
     // 原生 QUIC 性能压测与基准测试工具

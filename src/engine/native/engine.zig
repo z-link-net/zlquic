@@ -35,6 +35,7 @@ pub const NativeQuicEngine = struct {
     crypto_prov: cp.CryptoProvider,
     tls_prov: ?tp.TlsHandshakeProvider = null,
     http3_dispatcher: ?Http3Dispatcher = null,
+    h3_tpl: http3_server.PortTemplates,
 
     // 连接表（支持 ConnectionIdWyhash）
     connections: std.HashMap(trait.ConnectionId, *NativeConnection, trait.ConnectionIdContext, std.hash_map.default_max_load_percentage),
@@ -92,6 +93,7 @@ pub const NativeQuicEngine = struct {
             .tls_prov = tls_prov,
             .crypto_prov = undefined,
             .scid_rng = std.Random.ChaCha.init(seed),
+            .h3_tpl = http3_server.PortTemplates.init(cfg.local_port),
         };
 
         if (custom_crypto) |c| {
@@ -212,6 +214,7 @@ pub const NativeQuicEngine = struct {
                         self.config.congestion_control,
                     );
                     new_conn.config = self.config;
+                    new_conn.h3_tpl = &self.h3_tpl;
                     // Seed RFC 9000 §4.6 runtime stream credit from the advertised
                     // transport params so completed streams can re-open the window.
                     const h3_limits = transport_params.nativeStreamLimits(self.config);
@@ -579,21 +582,49 @@ pub const NativeQuicEngine = struct {
     pub fn driveAllTx(self: *NativeQuicEngine, transport: anytype) !usize {
         if (self.tx_offered_count != 0) return error.WouldBlock;
         var sent: usize = 0;
-        var buf: [1500]u8 = undefined;
-        var slots = [_]trait.TransmitDatagram{.{ .data = &buf, .dst_addr = .{} }};
-        // Bounded work per call; poll/commit owns pacing, cwnd and amplification.
+        const TX_BATCH = 32;
+        var bufs: [TX_BATCH][1500]u8 = undefined;
+        var slots: [TX_BATCH]trait.TransmitDatagram = undefined;
+        for (&slots, 0..) |*s, i| {
+            s.* = .{ .data = &bufs[i], .dst_addr = .{} };
+        }
+        const TransportT = @TypeOf(transport);
+        const TransportStruct = if (@typeInfo(TransportT) == .pointer) @typeInfo(TransportT).pointer.child else TransportT;
+        const has_batch = comptime @hasDecl(TransportStruct, "sendmmsgBatch");
+
         while (sent < 256) {
-            if (v2PollTransmit(self, &slots, self.cached_ts) == 0) break;
-            const written = transport.sendToAddr(slots[0].dst_addr, slots[0].data[0..slots[0].len]) catch |err| {
-                v2OnTxCommitted(self, 0);
-                return err;
-            };
-            if (written != slots[0].len) {
-                v2OnTxCommitted(self, 0);
-                return error.PartialDatagram;
+            const batch_limit = @min(TX_BATCH, 256 - sent);
+            const polled = v2PollTransmit(self, slots[0..batch_limit], self.cached_ts);
+            if (polled == 0) break;
+
+            if (has_batch) {
+                var msgs: [TX_BATCH]trans_p.BatchMsg = undefined;
+                for (slots[0..polled], 0..) |s, i| {
+                    msgs[i] = .{ .data = s.data[0..s.len], .dst = s.dst_addr };
+                }
+                const committed = transport.sendmmsgBatch(msgs[0..polled]);
+                v2OnTxCommitted(self, @intCast(committed));
+                sent += committed;
+                if (committed < polled) break;
+            } else {
+                var committed: u32 = 0;
+                for (slots[0..polled]) |s| {
+                    const written = transport.sendToAddr(s.dst_addr, s.data[0..s.len]) catch |err| {
+                        v2OnTxCommitted(self, committed);
+                        if (committed > 0) return sent + committed;
+                        return err;
+                    };
+                    if (written != s.len) {
+                        v2OnTxCommitted(self, committed);
+                        if (committed > 0) return sent + committed;
+                        return error.PartialDatagram;
+                    }
+                    committed += 1;
+                }
+                v2OnTxCommitted(self, committed);
+                sent += committed;
+                if (committed < polled) break;
             }
-            v2OnTxCommitted(self, 1);
-            sent += 1;
         }
         return sent;
     }
