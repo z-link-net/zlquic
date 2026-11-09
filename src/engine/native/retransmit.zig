@@ -380,6 +380,7 @@ pub const Ledger = struct {
     /// Idempotent for duplicate loss notifications. An old loss must not make
     /// a later retransmission ready again after that loss was already handled.
     pub fn lost(self: *Ledger, space: Space, packet: u64) void {
+        if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
         for (self.copies) |*copy| if (copy.*) |*c| {
             if (c.space == space and c.packet == packet and c.state == .sent) {
                 c.state = .lost;
@@ -393,6 +394,7 @@ pub const Ledger = struct {
 
     /// ACKing any retained copy confirms the whole range, including after loss.
     pub fn ack(self: *Ledger, space: Space, packet: u64) void {
+        if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
         for (self.copies) |copy| if (copy) |c| {
             if (c.space == space and c.packet == packet and c.state != .reserved) self.remove(c.id);
         };
@@ -405,6 +407,8 @@ pub const Ledger = struct {
         for (ranges) |range| {
             if (range.low > range.high or range.high > MAX_VARINT) return error.InvalidAckRange;
         }
+        // O(1) 快速门控：当前空间无活动条目时直接返回，消除对 128 槽位的无效扫描
+        if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
         for (self.copies) |copy| if (copy) |c| {
             if (c.space != space or c.state == .reserved) continue;
             for (ranges) |range| {
@@ -450,12 +454,16 @@ pub const Ledger = struct {
         self.allocator.free(entry.range.payload);
         // 先清掉指向该 range 的全部副本（预留中的除外），再释放 entry 槽位：
         // 此时 find(id) 失效，同一 id 的后续 ack 只会得到幂等的空操作。
-        for (self.copies, 0..) |*copy, index| if (copy.*) |c| {
-            if (c.id == id and c.state != .reserved) {
-                copy.* = null;
-                self.releaseCopySlot(index);
+        // P1-opt: 沿 entry.copy_index 链表 O(1) 逐个清理，消灭对 128 槽位的全量循环
+        var cur = entry.copy_index;
+        while (cur) |ci| {
+            const next = optCopy(&self.copies[ci]).?.next;
+            const c = optCopy(&self.copies[ci]).?;
+            if (c.state != .reserved) {
+                self.clearCopy(ci);
             }
-        };
+            cur = next;
+        }
         const index = idIndex(id);
         // 同一 id 可能对应多个副本（重传 + 探测）；ack/ackRanges 的快照扫描会对
         // 每个副本再调一次 remove，只有首个能看到非空槽位。

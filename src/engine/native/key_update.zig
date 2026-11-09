@@ -98,21 +98,12 @@ pub const KeyUpdate = struct {
 
     /// Header inspection is speculative; no phase or key change occurs before AEAD authentication.
     /// The input's protected first byte and PN bytes are restored on every error.
-    pub fn unprotect(self: *KeyUpdate, wire: []u8, largest_rx_pn: u64, dcid_len: u8, plaintext: []u8) !crypto.UnprotectedPacket {
+    pub fn unprotect(self: *KeyUpdate, wire: []const u8, largest_rx_pn: u64, dcid_len: u8, plaintext: []u8) !crypto.UnprotectedPacket {
         const pn_offset = 1 + @as(usize, dcid_len);
         if (wire.len < pn_offset + 4 + 16) return error.BufferTooShort;
-        const first = wire[0];
-        var protected_pn: [4]u8 = undefined;
-        @memcpy(&protected_pn, wire[pn_offset..][0..4]);
-        errdefer {
-            wire[0] = first;
-            @memcpy(wire[pn_offset..][0..4], &protected_pn);
-        }
         const hp = try crypto.removeHeaderProtection(self.prov, self.rx_hp orelse return error.KeyNotAvailable, false, wire, pn_offset);
-        const phase = (wire[0] & 0x04) != 0;
+        const phase = (hp.unprotected_first & 0x04) != 0;
         const pn = packet.PacketNumber.decode(largest_rx_pn, hp.truncated_pn, hp.pn_len * 8);
-        wire[0] = first;
-        @memcpy(wire[pn_offset..][0..4], &protected_pn);
 
         const candidate: *const Key = if (phase == self.rx_phase) &self.rx else blk: {
             if (self.old_rx) |*old| {
@@ -131,7 +122,7 @@ pub const KeyUpdate = struct {
             .short_header => |h| h.key_phase,
             else => return error.InvalidPacketType,
         };
-        if (decoded_phase != phase or result.packet_number != pn or (wire[0] & 0x18) != 0) return error.InvalidPacketHeader;
+        if (decoded_phase != phase or result.packet_number != pn or (hp.unprotected_first & 0x18) != 0) return error.InvalidPacketHeader;
 
         if (candidate == &self.next_rx) {
             // Prepare all fallible work before changing phases or destroying keys.

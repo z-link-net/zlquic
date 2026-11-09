@@ -237,16 +237,14 @@ pub const NativeQuicEngine = struct {
 
                 if (conn_opt) |conn| {
                     if (!conn.remote_addr.eql(dgram.toRemoteAddr())) continue;
-                    const len = @min(dgram.data.len, conn.rx_scratch.len);
-                    @memcpy(conn.rx_scratch[0..len], dgram.data[0..len]);
-
-                    conn.ingestDatagram(conn.rx_scratch[0..len], now_ts) catch |err| {
+                    conn.ingestDatagram(dgram.data, now_ts) catch |err| {
                         std.log.warn("ingestDatagram failed: {}", .{err});
                         closeForIngestError(conn, err);
                     };
-                    self.earliest_expiry = @min(self.earliest_expiry, self.connectionDeadline(conn));
                     if (conn.recoveryDeadline()) |dl| {
                         self.earliest_expiry = @min(self.earliest_expiry, dl);
+                    } else if (self.earliest_expiry > now_ts + 5 * std.time.ns_per_s) {
+                        self.earliest_expiry = @min(self.earliest_expiry, self.connectionDeadline(conn));
                     }
                     if (conn.draining_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
                     if (conn.old_key_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
@@ -266,16 +264,14 @@ pub const NativeQuicEngine = struct {
 
                 if (self.connections.get(dcid)) |conn| {
                     if (!conn.remote_addr.eql(dgram.toRemoteAddr())) continue;
-                    const len = @min(dgram.data.len, conn.rx_scratch.len);
-                    @memcpy(conn.rx_scratch[0..len], dgram.data[0..len]);
-
-                    conn.ingestDatagram(conn.rx_scratch[0..len], now_ts) catch |err| {
+                    conn.ingestDatagram(dgram.data, now_ts) catch |err| {
                         std.log.warn("ingestDatagram short packet failed: {}", .{err});
                         closeForIngestError(conn, err);
                     };
-                    self.earliest_expiry = @min(self.earliest_expiry, self.connectionDeadline(conn));
                     if (conn.recoveryDeadline()) |dl| {
                         self.earliest_expiry = @min(self.earliest_expiry, dl);
+                    } else if (self.earliest_expiry > now_ts + 5 * std.time.ns_per_s) {
+                        self.earliest_expiry = @min(self.earliest_expiry, self.connectionDeadline(conn));
                     }
                     if (conn.draining_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
                     if (conn.old_key_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);

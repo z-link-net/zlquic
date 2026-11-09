@@ -43,9 +43,9 @@ pub fn removeHeaderProtection(
     crypto_prov: cp.CryptoProvider,
     hp_ctx: cp.HpCtx,
     is_long: bool,
-    packet_buf: []u8,
+    packet_buf: []const u8,
     pn_offset: usize,
-) !struct { pn_len: u8, truncated_pn: u64 } {
+) !struct { unprotected_first: u8, pn_len: u8, truncated_pn: u64 } {
     if (packet_buf.len < pn_offset + 4 + 16) return error.BufferTooShort;
     // 采样从 pn_offset + 4 处提取 16 字节样本
     const sample = packet_buf[pn_offset + 4 .. pn_offset + 4 + 16];
@@ -56,16 +56,15 @@ pub fn removeHeaderProtection(
     const first_byte = packet_buf[0];
     const mask_first = if (is_long) mask[0] & 0x0f else mask[0] & 0x1f;
     const unprotected_first = first_byte ^ mask_first;
-    packet_buf[0] = unprotected_first;
 
     const pn_len: u8 = (unprotected_first & 0x03) + 1;
     var truncated_pn: u64 = 0;
     for (0..pn_len) |i| {
-        packet_buf[pn_offset + i] ^= mask[1 + i];
-        truncated_pn = (truncated_pn << 8) | packet_buf[pn_offset + i];
+        const pn_byte = packet_buf[pn_offset + i] ^ mask[1 + i];
+        truncated_pn = (truncated_pn << 8) | pn_byte;
     }
 
-    return .{ .pn_len = pn_len, .truncated_pn = truncated_pn };
+    return .{ .unprotected_first = unprotected_first, .pn_len = pn_len, .truncated_pn = truncated_pn };
 }
 
 /// 施加报头保护 (Header Protection Encrypt)
@@ -150,7 +149,7 @@ pub const UnprotectedPacket = struct {
 pub fn unprotectPacket(
     crypto_prov: cp.CryptoProvider,
     keys: *const LevelCrypto,
-    packet_buf: []u8,
+    packet_buf: []const u8,
     largest_acked_pn: u64,
     short_dcid_len: u8,
     out_plaintext: []u8,
@@ -178,8 +177,16 @@ pub fn unprotectPacket(
 
     if (packet_buf.len < total_packet_len) return error.BufferTooShort;
 
-    const aad = packet_buf[0 .. pn_offset + pn_len];
-    const ciphertext = packet_buf[pn_offset + pn_len .. total_packet_len];
+    var aad_buf: [64]u8 = undefined;
+    const aad_len = pn_offset + pn_len;
+    if (aad_len > aad_buf.len) return error.BufferTooShort;
+    @memcpy(aad_buf[0..aad_len], packet_buf[0..aad_len]);
+    aad_buf[0] = hp_res.unprotected_first;
+    for (0..pn_len) |i| {
+        aad_buf[pn_offset + i] = @intCast((truncated_pn >> @intCast((pn_len - 1 - i) * 8)) & 0xff);
+    }
+    const aad = aad_buf[0..aad_len];
+    const ciphertext = packet_buf[aad_len..total_packet_len];
 
     var nonce: [12]u8 = undefined;
     makeNonce(&keys.rx_iv, full_pn, &nonce);
@@ -193,9 +200,9 @@ pub fn unprotectPacket(
             lh.pn_len = pn_len;
         },
         .short_header => |*sh| {
-            sh.first_byte = packet_buf[0];
-            sh.spin_bit = (packet_buf[0] & 0x20) != 0;
-            sh.key_phase = (packet_buf[0] & 0x04) != 0;
+            sh.first_byte = hp_res.unprotected_first;
+            sh.spin_bit = (hp_res.unprotected_first & 0x20) != 0;
+            sh.key_phase = (hp_res.unprotected_first & 0x04) != 0;
             sh.packet_number = full_pn;
             sh.pn_len = pn_len;
         },

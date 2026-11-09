@@ -866,11 +866,14 @@ pub const NativeConnection = struct {
     }
 
     fn queueResponse(self: *NativeConnection, stream_id: i64, bytes: []const u8) !void {
-        if (self.pending_responses.contains(stream_id)) return error.ResponseAlreadyQueued;
         if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
-        const owned = try self.allocator.dupe(u8, bytes);
-        errdefer self.allocator.free(owned);
-        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = owned, .cursor = 0, .owned = true });
+        const gop = try self.pending_responses.getOrPut(self.allocator, stream_id);
+        if (gop.found_existing) return error.ResponseAlreadyQueued;
+        const owned = self.allocator.dupe(u8, bytes) catch |err| {
+            _ = self.pending_responses.remove(stream_id);
+            return err;
+        };
+        gop.value_ptr.* = .{ .bytes = owned, .cursor = 0, .owned = true };
         self.pending_response_bytes += owned.len;
         // 不在此处同步 flush：调用点（handleShortPacket 帧处理）仍持有 Stream 指针，
         // 提前发完会标记回收并在包末 sweep 后造成悬挂引用；由 ingestDatagram 包末统一 flush。
@@ -880,29 +883,30 @@ pub const NativeConnection = struct {
     /// 恰好 len 尺寸、由 self.allocator 分配），省去对整段响应的一次 dupe 拷贝。
     /// 无论成功或失败都接管 `owned`：失败路径就地释放，成功路径交由 pending_responses 回收。
     fn queueResponseOwned(self: *NativeConnection, stream_id: i64, owned: []u8) !void {
-        if (self.pending_responses.contains(stream_id)) {
-            self.allocator.free(owned);
-            return error.ResponseAlreadyQueued;
-        }
         if (owned.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) {
             self.allocator.free(owned);
             return error.ResponseTooLarge;
         }
-        errdefer self.allocator.free(owned);
-        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = owned, .cursor = 0, .owned = true });
+        const gop = try self.pending_responses.getOrPut(self.allocator, stream_id);
+        if (gop.found_existing) {
+            self.allocator.free(owned);
+            return error.ResponseAlreadyQueued;
+        }
+        gop.value_ptr.* = .{ .bytes = owned, .cursor = 0, .owned = true };
         self.pending_response_bytes += owned.len;
     }
 
     /// P0-opt: 静态预编码模板零拷贝入队（直接借用静态切片，零分配、零拷贝）
     fn queueResponseStatic(self: *NativeConnection, stream_id: i64, bytes: []const u8) !void {
-        if (self.pending_responses.contains(stream_id)) return error.ResponseAlreadyQueued;
         if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
-        try self.pending_responses.put(self.allocator, stream_id, .{ .bytes = bytes, .cursor = 0, .owned = false });
+        const gop = try self.pending_responses.getOrPut(self.allocator, stream_id);
+        if (gop.found_existing) return error.ResponseAlreadyQueued;
+        gop.value_ptr.* = .{ .bytes = bytes, .cursor = 0, .owned = false };
         self.pending_response_bytes += bytes.len;
     }
 
     fn flushResponses(self: *NativeConnection) void {
-        if (self.state != .established) return;
+        if (self.state != .established or self.pending_responses.count() == 0) return;
         while (self.tx_count + 1 < MAX_PENDING_TX) {
             var iter = self.pending_responses.iterator();
             const entry = iter.next() orelse return;
@@ -1019,8 +1023,8 @@ pub const NativeConnection = struct {
         }
     }
 
-    /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包）
-    pub fn ingestDatagram(self: *NativeConnection, raw_pkt: []u8, now_ts: u64) !void {
+    /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包，零拷贝入站）
+    pub fn ingestDatagram(self: *NativeConnection, raw_pkt: []const u8, now_ts: u64) !void {
         self.rx_datagram_ts = now_ts;
         self.bytes_received +|= raw_pkt.len;
         if (raw_pkt.len == 0 or self.state == .closed or self.state == .draining) return;
@@ -1068,7 +1072,7 @@ pub const NativeConnection = struct {
         if (self.state == .established) try self.queueAppAck();
     }
 
-    fn handleInitialPacket(self: *NativeConnection, raw_pkt: []u8, lh: Header.LongHeader) !usize {
+    fn handleInitialPacket(self: *NativeConnection, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
         // 解除 Initial 保护
         const unprotect_res = try crypto.unprotectPacket(
             self.crypto_prov,
@@ -1586,7 +1590,7 @@ pub const NativeConnection = struct {
         return true;
     }
 
-    fn handleHandshakePacket(self: *NativeConnection, raw_pkt: []u8, lh: Header.LongHeader) !usize {
+    fn handleHandshakePacket(self: *NativeConnection, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
         _ = lh;
         if (self.handshake_space.crypto_keys.rx_aead == null) return error.KeyNotAvailable;
 
@@ -1738,7 +1742,7 @@ pub const NativeConnection = struct {
         self.data_sent += data.len;
     }
 
-    fn handleShortPacket(self: *NativeConnection, raw_pkt: []u8) !usize {
+    fn handleShortPacket(self: *NativeConnection, raw_pkt: []const u8) !usize {
         if (self.app_key_update == null and self.app_space.crypto_keys.rx_aead == null) return error.KeyNotAvailable;
         const old_phase = if (self.app_key_update) |*ku| ku.rx_phase else false;
 
