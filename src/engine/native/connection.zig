@@ -352,9 +352,9 @@ pub const NativeConnection = struct {
     /// Preflight the complete prefix because several packets may be offered in
     /// one batch before any are committed to the transport.
     pub fn canOfferPending(self: *const NativeConnection, index: usize) bool {
-        var initial = self.initial_space.sent_numbers;
-        var handshake = self.handshake_space.sent_numbers;
-        var app = self.app_space.sent_numbers;
+        var initial = recovery.SentNumberHistory.Preflight.init(&self.initial_space.sent_numbers);
+        var handshake = recovery.SentNumberHistory.Preflight.init(&self.handshake_space.sent_numbers);
+        var app = recovery.SentNumberHistory.Preflight.init(&self.app_space.sent_numbers);
         for (0..index + 1) |i| {
             const pkt = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
             const history = switch (pkt.space) {
@@ -903,7 +903,7 @@ pub const NativeConnection = struct {
 
     fn flushResponses(self: *NativeConnection) void {
         if (self.state != .established) return;
-        while (self.tx_count < MAX_PENDING_TX) {
+        while (self.tx_count + 1 < MAX_PENDING_TX) {
             var iter = self.pending_responses.iterator();
             const entry = iter.next() orelse return;
             const stream_id = entry.key_ptr.*;
@@ -911,7 +911,9 @@ pub const NativeConnection = struct {
             const remaining = pending.bytes.len - pending.cursor;
             const chunk_len = @min(remaining, 1200);
             self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len) catch |err| {
-                std.log.warn("[NATIVE_CONN_TX] sendStreamData failed: {}", .{err});
+                if (err != error.WouldBlock) {
+                    std.log.warn("[NATIVE_CONN_TX] sendStreamData failed: {}", .{err});
+                }
                 return;
             };
             pending.cursor += chunk_len;

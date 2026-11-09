@@ -371,8 +371,8 @@ pub const CongestionController = struct {
     ///   - CUBIC/Reno：smoothed_rtt * datagram_size / cwnd
     pub fn computePacingInterval(self: *const CongestionController, smoothed_rtt_ns: u64) u64 {
         if (isBbrFamily(self.algo) and self.bbr_pacing_rate_bps > 0) {
-            const num: u128 = @as(u128, @intCast(self.max_datagram_size)) * std.time.ns_per_s;
-            return @intCast(num / @as(u128, @intCast(self.bbr_pacing_rate_bps)));
+            const num: u64 = @as(u64, @intCast(self.max_datagram_size)) * std.time.ns_per_s;
+            return num / @as(u64, @intCast(self.bbr_pacing_rate_bps));
         }
         if (self.congestion_window == 0) return 0;
         return (smoothed_rtt_ns * @as(u64, @intCast(self.max_datagram_size))) / @as(u64, @intCast(self.congestion_window));

@@ -329,10 +329,40 @@ pub const NativeQuicEngine = struct {
         if (self.tx_pending_conns.items.len == 0 or out_dgrams.len == 0 or self.tx_offered_count != 0) return 0;
 
         var out_count: u32 = 0;
-        for (self.tx_pending_conns.items) |conn| {
+        var write_idx: usize = 0;
+        var read_idx: usize = 0;
+        const total_conns = self.tx_pending_conns.items.len;
+
+        while (read_idx < total_conns) : (read_idx += 1) {
+            const conn = self.tx_pending_conns.items[read_idx];
+            if (conn.tx_count == 0) {
+                conn.in_tx_pending = false;
+                continue;
+            }
+
+            // 保留具有待发报文的连接到紧凑队列
+            self.tx_pending_conns.items[write_idx] = conn;
+            write_idx += 1;
+
+            if (out_count == out_dgrams.len or out_count == self.tx_offered.len) continue;
+
+            var offered_inflight = conn.app_sent.bytes_in_flight;
+            const head_pkt = &conn.pending_tx[conn.tx_head];
+
+            // 快速门控 1：未完成地址验证且首包超出放大倍数直接跳过该连接
+            if (!conn.address_validated and conn.bytes_sent +| head_pkt.len > conn.bytes_received *| 3) continue;
+
+            // 快速门控 2：若首包为已建立应用数据，预判 cwnd 与起搏；受限则登记超时后直接跳过连接，消除空转计算
+            if (head_pkt.space == .app and head_pkt.tracked and conn.state == .established) {
+                if (offered_inflight +| head_pkt.len > conn.congestion_ctrl.congestion_window) continue;
+                if (offered_inflight > 0 and now_ts < conn.next_pacing_ts) {
+                    if (conn.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.next_pacing_ts);
+                    continue;
+                }
+            }
+
             // 本轮已预派发（尚未 commit）的在途字节，批量派发需按 RFC 9002 §7
             // 拥塞窗口做整批预算，避免单批突破 cwnd。
-            var offered_inflight = conn.app_sent.bytes_in_flight;
             var offered_bytes: u64 = 0;
             // 起搏自时钟（RFC 9002 §7.3）：仅约束 established 连接 app 空间的已跟踪
             // 数据包。握手报文、非 in-flight 控制报文（tracked=false），以及从空闲
@@ -342,12 +372,11 @@ pub const NativeQuicEngine = struct {
             const pacing_interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
             const pacing_active = conn.state == .established and offered_inflight > 0 and pacing_interval > 0;
             var offered_pacing_ts = @max(conn.next_pacing_ts, now_ts);
+            var initial_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.initial_space.sent_numbers);
+            var handshake_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.handshake_space.sent_numbers);
+            var app_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.app_space.sent_numbers);
             var packet_idx: usize = 0;
             while (packet_idx < conn.tx_count and out_count < out_dgrams.len and out_count < self.tx_offered.len) : (packet_idx += 1) {
-                if (!conn.canOfferPending(packet_idx)) {
-                    conn.close(0x01, "packet number history exhausted");
-                    break;
-                }
                 const pkt = &conn.pending_tx[(conn.tx_head + packet_idx) % connection.MAX_PENDING_TX];
                 if (!conn.address_validated and conn.bytes_sent +| offered_bytes +| pkt.len > conn.bytes_received *| 3) break;
                 // 拥塞控制门控：仅 1-RTT in-flight 应用数据受 cwnd 限制；
@@ -367,6 +396,15 @@ pub const NativeQuicEngine = struct {
                     if (pacing_active) offered_pacing_ts +|= pacing_interval;
                     offered_inflight += pkt.len;
                 }
+                const pf = switch (pkt.space) {
+                    .initial => &initial_pf,
+                    .handshake => &handshake_pf,
+                    .app => &app_pf,
+                };
+                if (pf.record(pkt.pn)) |_| {} else |_| {
+                    conn.close(0x01, "packet number history exhausted");
+                    break;
+                }
                 const slot = &out_dgrams[out_count];
                 // UDP datagrams must never be silently truncated.
                 if (pkt.len == 0 or pkt.len > slot.data.len) break;
@@ -377,8 +415,8 @@ pub const NativeQuicEngine = struct {
                 self.tx_offered[out_count] = conn;
                 out_count += 1;
             }
-            if (out_count == out_dgrams.len or out_count == self.tx_offered.len) break;
         }
+        self.tx_pending_conns.items.len = write_idx;
         self.tx_offered_count = out_count;
         return out_count;
     }

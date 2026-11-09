@@ -81,6 +81,32 @@ pub const SentNumberHistory = struct {
             }
         }
     }
+
+    /// 轻量待发包号预检器：仅跟踪 largest 与 gap_count，彻底免除复制整张 gaps 数组（1024 字节）
+    pub const Preflight = struct {
+        largest: ?u64,
+        gap_count: usize,
+
+        pub fn init(history: *const SentNumberHistory) Preflight {
+            return .{
+                .largest = history.largest,
+                .gap_count = history.gap_count,
+            };
+        }
+
+        pub fn record(self: *Preflight, pn: u64) !void {
+            const next = if (self.largest) |largest| blk: {
+                if (pn <= largest) return error.NonMonotonicPacketNumber;
+                break :blk largest + 1;
+            } else 0;
+            if (pn > (1 << 62) - 1) return error.InvalidPacketNumber;
+            if (pn > next) {
+                if (self.gap_count >= max_gaps) return error.SentNumberHistoryFull;
+                self.gap_count += 1;
+            }
+            self.largest = pn;
+        }
+    };
 };
 
 pub const K_PACKET_THRESHOLD: u64 = 3;
@@ -492,6 +518,21 @@ test "recovery: sent-number history rejects ACK of uncommitted and skipped packe
     history = trial;
     try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 3, .high = 5 }}));
     try history.validateAck(&.{ .{ .low = 3, .high = 3 }, .{ .low = 5, .high = 5 } });
+}
+
+test "recovery: sent-number history preflight matches record semantics without copying gaps" {
+    var history = SentNumberHistory{};
+    try history.record(0);
+    try history.record(2);
+
+    var pf = SentNumberHistory.Preflight.init(&history);
+    try pf.record(3);
+    try pf.record(5);
+    try std.testing.expectError(error.NonMonotonicPacketNumber, pf.record(4));
+
+    // 预检不污染原始 history 账本
+    try history.validateAck(&.{ .{ .low = 2, .high = 2 }, .{ .low = 0, .high = 0 } });
+    try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 3, .high = 3 }}));
 }
 
 test "recovery: sent-number history refuses a gap before bounded storage is exhausted" {
