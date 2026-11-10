@@ -330,6 +330,14 @@ pub const NativeQuicEngine = struct {
         const total_conns = self.tx_pending_conns.items.len;
 
         while (read_idx < total_conns) : (read_idx += 1) {
+            // 快速终止：若出向批量已满，无需继续解引用后续连接，将剩余待发连接整块前移后跳出循环
+            if (out_count == out_dgrams.len or out_count == self.tx_offered.len) {
+                const remaining = total_conns - read_idx;
+                std.mem.copyForwards(*NativeConnection, self.tx_pending_conns.items[write_idx .. write_idx + remaining], self.tx_pending_conns.items[read_idx..total_conns]);
+                write_idx += remaining;
+                break;
+            }
+
             const conn = self.tx_pending_conns.items[read_idx];
             if (conn.tx_count == 0) {
                 conn.in_tx_pending = false;
@@ -339,8 +347,6 @@ pub const NativeQuicEngine = struct {
             // 保留具有待发报文的连接到紧凑队列
             self.tx_pending_conns.items[write_idx] = conn;
             write_idx += 1;
-
-            if (out_count == out_dgrams.len or out_count == self.tx_offered.len) continue;
 
             var offered_inflight = conn.app_sent.bytes_in_flight;
             const head_pkt = &conn.pending_tx[conn.tx_head];

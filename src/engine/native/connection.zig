@@ -76,13 +76,13 @@ pub const TxSpace = enum { initial, handshake, app };
 
 pub const PendingTxPacket = struct {
     len: usize = 0,
-    data: [1500]u8 = undefined,
     pn: u64 = 0,
+    retransmit_reservation: ?retransmit.Reservation = null,
+    space: TxSpace = .app,
     tracked: bool = false,
     pto_probe: bool = false,
-    space: TxSpace = .app,
     ack_eliciting: bool = true,
-    retransmit_reservation: ?retransmit.Reservation = null,
+    data: [1500]u8 = undefined,
 
     pub fn slice(self: *const PendingTxPacket) []const u8 {
         return self.data[0..self.len];
