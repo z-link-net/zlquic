@@ -23,14 +23,12 @@ pub const AckIntervals = struct {
 /// Decode and validate every interval before mutating recovery state. This does
 /// not prove that the packet numbers were sent; callers must check that too.
 pub fn decodeAckRanges(ack: frame.Frame.AckFrame) !AckIntervals {
-    if (ack.first_ack_range > ack.largest_acknowledged or ack.range_count > frame.MAX_ACK_RANGES) return error.InvalidAckRange;
+    if (ack.first_ack_range > ack.largest_acknowledged or ack.ranges.len > frame.MAX_ACK_RANGES) return error.InvalidAckRange;
     var result = AckIntervals{};
     var low = ack.largest_acknowledged - ack.first_ack_range;
     result.ranges[0] = .{ .low = low, .high = ack.largest_acknowledged };
     result.len = 1;
-    var i: usize = 0;
-    while (i < ack.range_count) : (i += 1) {
-        const range = ack.ranges[i];
+    for (ack.ranges) |range| {
         if (low < 2 or range.gap > low - 2) return error.InvalidAckRange;
         const high = low - range.gap - 2;
         if (range.range_length > high) return error.InvalidAckRange;
@@ -274,9 +272,21 @@ pub const SentPacketTracker = struct {
     }
 
     pub fn onAckFrame(self: *SentPacketTracker, ack: frame.Frame.AckFrame, now_ns: u64, smoothed_rtt: u64, latest_rtt: u64) AckProcessResult {
+        if (self.count == 0) return .{};
+        const intervals = decodeAckRanges(ack) catch return .{};
+        return self.onAckFrameWithIntervals(ack, intervals.slice(), now_ns, smoothed_rtt, latest_rtt);
+    }
+
+    pub fn onAckFrameWithIntervals(
+        self: *SentPacketTracker,
+        ack: frame.Frame.AckFrame,
+        intervals: []const retransmit.AckRange,
+        now_ns: u64,
+        smoothed_rtt: u64,
+        latest_rtt: u64,
+    ) AckProcessResult {
         var res = AckProcessResult{};
         if (self.count == 0) return res;
-        const intervals = decodeAckRanges(ack) catch return res;
 
         if (self.largest_acked == null or ack.largest_acknowledged > self.largest_acked.?) {
             self.largest_acked = ack.largest_acknowledged;
@@ -284,7 +294,7 @@ pub const SentPacketTracker = struct {
 
         for (&self.retired_probes) |*slot| {
             const pkt = slot.* orelse continue;
-            for (intervals.slice()) |interval| {
+            for (intervals) |interval| {
                 if (pkt.packet_number >= interval.low and pkt.packet_number <= interval.high) {
                     self.bytes_in_flight -|= pkt.bytes_sent;
                     res.acked_packets += 1;
@@ -304,7 +314,7 @@ pub const SentPacketTracker = struct {
             const idx = (self.head + i) % MAX_TRACKED_PACKETS;
             if (self.slots[idx]) |pkt| {
                 var acknowledged = false;
-                for (intervals.slice()) |interval| {
+                for (intervals) |interval| {
                     if (pkt.packet_number >= interval.low and pkt.packet_number <= interval.high) {
                         acknowledged = true;
                         break;
@@ -471,8 +481,8 @@ test "recovery: ACK ranges confirm discontiguous packets and report actual lost 
             .bytes_sent = 100,
         });
     }
-    var ack = frame.Frame.AckFrame{ .largest_acknowledged = 7, .ack_delay = 0, .first_ack_range = 0, .range_count = 1 };
-    ack.ranges[0] = .{ .gap = 0, .range_length = 1 }; // PN 7 and PN 4..5
+    var ack_ranges1 = [_]frame.AckRange{.{ .gap = 0, .range_length = 1 }};
+    var ack = frame.Frame.AckFrame{ .largest_acknowledged = 7, .ack_delay = 0, .first_ack_range = 0, .ranges = &ack_ranges1 };
     const result = tracker.onAckFrame(ack, 200, 1000, 0);
     try testing.expectEqual(@as(u32, 3), result.acked_packets);
     try testing.expectEqual(@as(u32, 4), result.lost_packets); // PN 0..3
@@ -488,15 +498,17 @@ test "recovery: ACK ranges confirm discontiguous packets and report actual lost 
 }
 
 test "recovery: ACK interval decoding validates all ranges before returning" {
-    var ack = frame.Frame.AckFrame{ .largest_acknowledged = 10, .ack_delay = 0, .first_ack_range = 1, .range_count = 2 };
-    ack.ranges[0] = .{ .gap = 1, .range_length = 2 };
-    ack.ranges[1] = .{ .gap = 0, .range_length = 1 };
+    var ack_ranges = [_]frame.AckRange{
+        .{ .gap = 1, .range_length = 2 },
+        .{ .gap = 0, .range_length = 1 },
+    };
+    const ack = frame.Frame.AckFrame{ .largest_acknowledged = 10, .ack_delay = 0, .first_ack_range = 1, .ranges = &ack_ranges };
     const intervals = try decodeAckRanges(ack);
     try std.testing.expectEqual(@as(usize, 3), intervals.len);
     try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 9, .high = 10 }, intervals.slice()[0]);
     try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 4, .high = 6 }, intervals.slice()[1]);
     try std.testing.expectEqualDeep(retransmit.AckRange{ .low = 1, .high = 2 }, intervals.slice()[2]);
-    ack.ranges[1].gap = 4;
+    ack_ranges[1].gap = 4;
     try std.testing.expectError(error.InvalidAckRange, decodeAckRanges(ack));
 }
 

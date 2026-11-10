@@ -883,7 +883,7 @@ pub const NativeConnection = struct {
             space.largest_acked_pn = ack.largest_acknowledged;
         }
         if (tracker.ackRttSample(ack, self.last_activity_ts)) |sample| self.rtt.update(sample, self.peerAckDelayNs(ack.ack_delay), self.state == .established);
-        const result = tracker.onAckFrame(ack, self.last_activity_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt);
+        const result = tracker.onAckFrameWithIntervals(ack, intervals.slice(), self.last_activity_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt);
         if (result.acked_bytes > 0) {
             self.congestion_ctrl.onPacketAckedWithDelivery(result.delivered_bytes, self.last_activity_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt, result.delivery);
             self.pto_count = 0;
@@ -1466,26 +1466,32 @@ pub const NativeConnection = struct {
             };
             if (self.stream_tx_offsets.contains(3)) self.h3_control_pending = false;
         }
-        self.queueMessageResets() catch {
-            self.close(0x01, "request reset failure");
-            return;
-        };
+        if (self.pending_message_resets.count() > 0) {
+            self.queueMessageResets() catch {
+                self.close(0x01, "request reset failure");
+                return;
+            };
+        }
         self.queueConnectionCredit() catch {
             self.close(0x01, "flow control update failure");
             return;
         };
-        self.queueStreamCredits() catch {
-            self.close(0x01, "flow control update failure");
-            return;
-        };
+        if (self.pending_stream_credit.count() > 0) {
+            self.queueStreamCredits() catch {
+                self.close(0x01, "flow control update failure");
+                return;
+            };
+        }
         self.queueStreamLimits() catch {
             self.close(0x01, "stream limit update failure");
             return;
         };
-        while (self.queueStream(false) catch {
-            self.close(0x01, "STREAM retransmission failure");
-            return;
-        }) {}
+        if (self.retransmit_ledger.ready_entry_counts[@intFromEnum(retransmit.Space.application)] != 0) {
+            while (self.queueStream(false) catch {
+                self.close(0x01, "STREAM retransmission failure");
+                return;
+            }) {}
+        }
     }
 
     fn queueMessageResets(self: *NativeConnection) !void {
@@ -1701,6 +1707,7 @@ pub const NativeConnection = struct {
     }
 
     fn queueStream(self: *NativeConnection, probe: bool) !bool {
+        if (!probe and self.retransmit_ledger.ready_entry_counts[@intFromEnum(retransmit.Space.application)] == 0) return false;
         if (self.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.application)] == 0) return false;
         if (self.state != .established or !self.appKeysReady() or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(.app, 1, probe) or (!probe and (self.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
         if (probe and self.retransmit_ledger.free_copies == 0) return false;

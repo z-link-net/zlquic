@@ -173,8 +173,7 @@ pub const Frame = union(enum) {
         largest_acknowledged: u64,
         ack_delay: u64,
         first_ack_range: u64,
-        range_count: u64 = 0,
-        ranges: [MAX_ACK_RANGES]AckRange = undefined,
+        ranges: []const AckRange = &.{},
         ecn: ?struct { ect0: u64, ect1: u64, ecn_ce: u64 } = null,
     };
 
@@ -364,6 +363,7 @@ pub const FrameWriter = struct {
 pub const FrameIterator = struct {
     payload: []const u8,
     pos: usize = 0,
+    ack_ranges_scratch: [MAX_ACK_RANGES]AckRange = undefined,
 
     pub fn init(payload: []const u8) FrameIterator {
         return .{ .payload = payload, .pos = 0 };
@@ -457,19 +457,22 @@ pub const FrameIterator = struct {
                 self.pos += first_res.len;
 
                 if (first_res.val > largest_res.val or count_res.val > MAX_ACK_RANGES) return error.InvalidAckRange;
-                var ranges: [MAX_ACK_RANGES]AckRange = undefined;
-                var lower = largest_res.val - first_res.val;
-                var i: u64 = 0;
-                while (i < count_res.val) : (i += 1) {
-                    const gap_res = try VarInt.decode(self.payload[self.pos..]);
-                    self.pos += gap_res.len;
-                    const rlen_res = try VarInt.decode(self.payload[self.pos..]);
-                    self.pos += rlen_res.len;
-                    if (lower < 2 or gap_res.val > lower - 2) return error.InvalidAckRange;
-                    const upper = lower - gap_res.val - 2;
-                    if (rlen_res.val > upper) return error.InvalidAckRange;
-                    lower = upper - rlen_res.val;
-                    ranges[@intCast(i)] = .{ .gap = gap_res.val, .range_length = rlen_res.val };
+                var extra_ranges: []const AckRange = &.{};
+                if (count_res.val > 0) {
+                    var lower = largest_res.val - first_res.val;
+                    var i: u64 = 0;
+                    while (i < count_res.val) : (i += 1) {
+                        const gap_res = try VarInt.decode(self.payload[self.pos..]);
+                        self.pos += gap_res.len;
+                        const rlen_res = try VarInt.decode(self.payload[self.pos..]);
+                        self.pos += rlen_res.len;
+                        if (lower < 2 or gap_res.val > lower - 2) return error.InvalidAckRange;
+                        const upper = lower - gap_res.val - 2;
+                        if (rlen_res.val > upper) return error.InvalidAckRange;
+                        lower = upper - rlen_res.val;
+                        self.ack_ranges_scratch[@intCast(i)] = .{ .gap = gap_res.val, .range_length = rlen_res.val };
+                    }
+                    extra_ranges = self.ack_ranges_scratch[0..@intCast(count_res.val)];
                 }
 
                 var ecn: @FieldType(Frame.AckFrame, "ecn") = null;
@@ -488,8 +491,7 @@ pub const FrameIterator = struct {
                         .largest_acknowledged = largest_res.val,
                         .ack_delay = delay_res.val,
                         .first_ack_range = first_res.val,
-                        .range_count = count_res.val,
-                        .ranges = ranges,
+                        .ranges = extra_ranges,
                         .ecn = ecn,
                     },
                 };
@@ -628,7 +630,7 @@ test "frame: ACK multiple ranges and ECN are retained, invalid ranges are reject
     const len = try FrameWriter.writeAckRanges(&buf, 20, 3, 1, &ranges);
     var iter = FrameIterator.init(buf[0..len]);
     const ack = (try iter.next()).?.ack;
-    try testing.expectEqual(@as(u64, 2), ack.range_count);
+    try testing.expectEqual(@as(usize, 2), ack.ranges.len);
     try testing.expectEqualDeep(ranges[0], ack.ranges[0]);
     try testing.expectEqualDeep(ranges[1], ack.ranges[1]);
     try testing.expectEqual(@as(?Frame, null), try iter.next());
