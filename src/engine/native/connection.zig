@@ -150,8 +150,166 @@ const MAX_PENDING_RESPONSE_BYTES: usize = 1024 * 1024;
 const PendingResponse = struct { bytes: []const u8, cursor: usize = 0, owned: bool = false };
 const PeerConnectionId = struct { sequence: u64, cid: ConnectionId, reset_token: [16]u8 };
 
+pub fn InlineStreamSet(comptime CAPACITY: usize) type {
+    return struct {
+        items: [CAPACITY]i64 = undefined,
+        len: usize = 0,
+
+        pub inline fn count(self: *const @This()) usize {
+            return self.len;
+        }
+
+        pub fn contains(self: *const @This(), id: i64) bool {
+            for (self.items[0..self.len]) |sid| {
+                if (sid == id) return true;
+            }
+            return false;
+        }
+
+        pub fn put(self: *@This(), allocator: std.mem.Allocator, id: i64, _: void) !void {
+            _ = allocator;
+            if (self.contains(id)) return;
+            if (self.len >= CAPACITY) return error.StreamStateCapacity;
+            self.items[self.len] = id;
+            self.len += 1;
+        }
+
+        pub fn remove(self: *@This(), id: i64) bool {
+            for (self.items[0..self.len], 0..) |sid, i| {
+                if (sid == id) {
+                    self.items[i] = self.items[self.len - 1];
+                    self.len -= 1;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        pub const Iterator = struct {
+            items: []const i64,
+            index: usize = 0,
+
+            pub fn next(it: *Iterator) ?*const i64 {
+                if (it.index >= it.items.len) return null;
+                const ptr = &it.items[it.index];
+                it.index += 1;
+                return ptr;
+            }
+        };
+
+        pub fn keyIterator(self: *const @This()) Iterator {
+            return .{ .items = self.items[0..self.len] };
+        }
+
+        pub fn clearRetainingCapacity(self: *@This()) void {
+            self.len = 0;
+        }
+
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            _ = self;
+            _ = allocator;
+        }
+    };
+}
+
+const PendingResponses = struct {
+    pub const CAPACITY: usize = 64;
+    pub const Entry = struct {
+        key: i64,
+        value: PendingResponse,
+    };
+
+    items: [CAPACITY]Entry = undefined,
+    len: usize = 0,
+
+    pub inline fn count(self: *const PendingResponses) usize {
+        return self.len;
+    }
+
+    pub fn getOrPut(self: *PendingResponses, allocator: std.mem.Allocator, stream_id: i64) !struct { found_existing: bool, value_ptr: *PendingResponse } {
+        _ = allocator;
+        for (self.items[0..self.len]) |*entry| {
+            if (entry.key == stream_id) {
+                return .{ .found_existing = true, .value_ptr = &entry.value };
+            }
+        }
+        if (self.len >= CAPACITY) return error.StreamStateCapacity;
+        const idx = self.len;
+        self.items[idx] = .{
+            .key = stream_id,
+            .value = undefined,
+        };
+        self.len += 1;
+        return .{ .found_existing = false, .value_ptr = &self.items[idx].value };
+    }
+
+    pub fn remove(self: *PendingResponses, stream_id: i64) bool {
+        for (self.items[0..self.len], 0..) |*entry, i| {
+            if (entry.key == stream_id) {
+                self.items[i] = self.items[self.len - 1];
+                self.len -= 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn fetchRemove(self: *PendingResponses, stream_id: i64) ?Entry {
+        for (self.items[0..self.len], 0..) |*entry, i| {
+            if (entry.key == stream_id) {
+                const ret = entry.*;
+                self.items[i] = self.items[self.len - 1];
+                self.len -= 1;
+                return ret;
+            }
+        }
+        return null;
+    }
+
+    pub const Iterator = struct {
+        items: []Entry,
+        index: usize = 0,
+
+        pub fn next(it: *Iterator) ?struct { key_ptr: *const i64, value_ptr: *PendingResponse } {
+            if (it.index >= it.items.len) return null;
+            const item = &it.items[it.index];
+            it.index += 1;
+            return .{ .key_ptr = &item.key, .value_ptr = &item.value };
+        }
+    };
+
+    pub fn iterator(self: *PendingResponses) Iterator {
+        return .{ .items = self.items[0..self.len] };
+    }
+
+    pub const ValueIterator = struct {
+        items: []Entry,
+        index: usize = 0,
+
+        pub fn next(it: *ValueIterator) ?*PendingResponse {
+            if (it.index >= it.items.len) return null;
+            const item = &it.items[it.index];
+            it.index += 1;
+            return &item.value;
+        }
+    };
+
+    pub fn valueIterator(self: *PendingResponses) ValueIterator {
+        return .{ .items = self.items[0..self.len] };
+    }
+
+    pub fn clearRetainingCapacity(self: *PendingResponses) void {
+        self.len = 0;
+    }
+
+    pub fn deinit(self: *PendingResponses, allocator: std.mem.Allocator) void {
+        _ = self;
+        _ = allocator;
+    }
+};
+
 const StreamPool = struct {
-    items: [64]*Stream = undefined,
+    items: [128]*Stream = undefined,
     len: usize = 0,
 
     pub fn popOrNull(self: *StreamPool) ?*Stream {
@@ -230,17 +388,17 @@ pub const NativeConnection = struct {
     reclaimed_streams: std.AutoHashMapUnmanaged(i64, u64) = .{},
     data_received: u64 = 0,
     data_consumed: u64 = 0,
-    pending_stream_credit: std.AutoHashMapUnmanaged(i64, void) = .{},
-    pending_message_resets: std.AutoHashMapUnmanaged(i64, void) = .{},
+    pending_stream_credit: InlineStreamSet(64) = .{},
+    pending_message_resets: InlineStreamSet(32) = .{},
     data_sent: u64 = 0,
     stream_tx_offsets: std.AutoHashMapUnmanaged(i64, u64) = .{},
     stream_tx_finished: std.AutoHashMapUnmanaged(i64, void) = .{},
     stream_tx_limits: std.AutoHashMapUnmanaged(i64, u64) = .{},
-    pending_responses: std.AutoHashMapUnmanaged(i64, PendingResponse) = .{},
+    pending_responses: PendingResponses = .{},
     pending_response_bytes: usize = 0,
     // 响应发完但尚未安全释放的流标记集合；在 ingestDatagram 入口统一 sweep，
     // 避免在 handleShortPacket 持有 st 指针途中释放造成 use-after-free。
-    pending_stream_reclaim: std.AutoHashMapUnmanaged(i64, void) = .{},
+    pending_stream_reclaim: InlineStreamSet(64) = .{},
 
     // 流管理（集成已有的 StreamMap 与对象池）
     streams: StreamMap = .{},
@@ -1060,7 +1218,7 @@ pub const NativeConnection = struct {
     /// 在未处理入站包帧时调用，此时不存在指向 Stream 的悬挂局部指针。
     fn sweepReclaimableStreams(self: *NativeConnection) void {
         if (self.pending_stream_reclaim.count() == 0) return;
-        var swept: [32]i64 = undefined;
+        var swept: [64]i64 = undefined;
         var swept_count: usize = 0;
         var iter = self.pending_stream_reclaim.keyIterator();
         while (iter.next()) |key_ptr| {
