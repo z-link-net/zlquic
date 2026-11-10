@@ -513,8 +513,11 @@ pub const NativeQuicEngine = struct {
         const negotiated_idle = if (local_idle == 0) peer_idle else if (peer_idle == 0) local_idle else @min(local_idle, peer_idle);
         if (negotiated_idle != 0) {
             const idle_ns = negotiated_idle *| std.time.ns_per_ms;
-            const min_idle = 3 *| conn.rtt.computePto(0, true);
-            deadline = @min(deadline, conn.last_activity_ts +| @max(idle_ns, min_idle));
+            const eff_idle = if (idle_ns < 3 * std.time.ns_per_s)
+                @max(idle_ns, 3 *| conn.rtt.computePto(0, true))
+            else
+                idle_ns;
+            deadline = @min(deadline, conn.last_activity_ts +| eff_idle);
         }
         return deadline;
     }

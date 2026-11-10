@@ -150,6 +150,28 @@ const MAX_PENDING_RESPONSE_BYTES: usize = 1024 * 1024;
 const PendingResponse = struct { bytes: []const u8, cursor: usize = 0, owned: bool = false };
 const PeerConnectionId = struct { sequence: u64, cid: ConnectionId, reset_token: [16]u8 };
 
+const StreamPool = struct {
+    items: [64]*Stream = undefined,
+    len: usize = 0,
+
+    pub fn popOrNull(self: *StreamPool) ?*Stream {
+        if (self.len == 0) return null;
+        self.len -= 1;
+        return self.items[self.len];
+    }
+
+    pub fn append(self: *StreamPool, item: *Stream) bool {
+        if (self.len >= self.items.len) return false;
+        self.items[self.len] = item;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn slice(self: *const StreamPool) []*Stream {
+        return @constCast(self.items[0..self.len]);
+    }
+};
+
 pub const NativeConnection = struct {
     allocator: std.mem.Allocator,
     crypto_prov: cp.CryptoProvider,
@@ -220,8 +242,9 @@ pub const NativeConnection = struct {
     // 避免在 handleShortPacket 持有 st 指针途中释放造成 use-after-free。
     pending_stream_reclaim: std.AutoHashMapUnmanaged(i64, void) = .{},
 
-    // 流管理（集成已有的 StreamMap）
+    // 流管理（集成已有的 StreamMap 与对象池）
     streams: StreamMap = .{},
+    stream_pool: StreamPool = .{},
 
     // 统计与时间
     created_at_ts: u64,
@@ -340,7 +363,26 @@ pub const NativeConnection = struct {
             if (pending.owned) self.allocator.free(pending.bytes);
         }
         self.pending_responses.deinit(self.allocator);
+        for (self.stream_pool.slice()) |st| {
+            st.deinit();
+        }
         self.allocator.destroy(self);
+    }
+
+    fn acquireStream(self: *NativeConnection, stream_id: i64) !*Stream {
+        if (self.stream_pool.popOrNull()) |pooled| {
+            pooled.resetForReuse(stream_id);
+            return pooled;
+        }
+        return try Stream.init(self.allocator, stream_id);
+    }
+
+    fn releaseStream(self: *NativeConnection, stream: *Stream) void {
+        if (self.stream_pool.append(stream)) {
+            stream.resetForReuse(0);
+        } else {
+            stream.deinit();
+        }
     }
 
     /// 查看队首待发送数据报（零拷贝只读借用指针）
@@ -825,8 +867,8 @@ pub const NativeConnection = struct {
         if (stream == null) {
             if (try self.validateReclaimedStream(reset.stream_id, reset.final_size, 0, true)) return;
             if (self.streams.count() + self.reclaimed_streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
-            const fresh = try Stream.init(self.allocator, reset.stream_id);
-            errdefer fresh.deinit();
+            const fresh = try self.acquireStream(reset.stream_id);
+            errdefer self.releaseStream(fresh);
             try fresh.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
             const delta = try fresh.previewRxFlowControlDelta(reset.final_size, 0, true);
             if (delta > self.max_data_local -| self.data_received) return error.FlowControlViolation;
@@ -1035,8 +1077,8 @@ pub const NativeConnection = struct {
             // If allocation fails, retain the original stream and retry later.
             self.reclaimed_streams.put(self.allocator, stream_id, final_size) catch continue;
             _ = self.streams.fetchRemove(stream_id);
-            // Stream.deinit 内部已自行 allocator.destroy(self)，不可重复 destroy。
-            st.deinit();
+            // Stream.deinit 内部已自行 allocator.destroy(self)，通过 releaseStream 归还对象池或释放。
+            self.releaseStream(st);
             _ = self.stream_tx_offsets.remove(stream_id);
             _ = self.stream_tx_finished.remove(stream_id);
             _ = self.stream_tx_limits.remove(stream_id);
@@ -1759,8 +1801,8 @@ pub const NativeConnection = struct {
             else => return err,
         };
         if (self.streams.get(stream_id) == null) {
-            const new_stream = try Stream.init(self.allocator, stream_id);
-            errdefer new_stream.deinit();
+            const new_stream = try self.acquireStream(stream_id);
+            errdefer self.releaseStream(new_stream);
             try self.streams.put(self.allocator, stream_id, new_stream);
         }
         offset_entry.value_ptr.* = stream_offset + data.len;
@@ -1822,8 +1864,8 @@ pub const NativeConnection = struct {
                     if (st == null) {
                         if (try self.validateReclaimedStream(sf.stream_id, sf.offset, sf.data.len, sf.fin)) continue;
                         if (self.streams.count() + self.reclaimed_streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
-                        const new_stream = try Stream.init(self.allocator, sf.stream_id);
-                        errdefer new_stream.deinit();
+                        const new_stream = try self.acquireStream(sf.stream_id);
+                        errdefer self.releaseStream(new_stream);
                         try new_stream.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
                         try self.streams.put(self.allocator, sf.stream_id, new_stream);
                         st = new_stream;
