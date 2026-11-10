@@ -907,41 +907,58 @@ pub const NativeConnection = struct {
 
     fn flushResponses(self: *NativeConnection) void {
         if (self.state != .established or self.pending_responses.count() == 0) return;
-        while (self.tx_count + 1 < MAX_PENDING_TX) {
-            var iter = self.pending_responses.iterator();
-            const entry = iter.next() orelse return;
-            const stream_id = entry.key_ptr.*;
-            const pending = entry.value_ptr;
-            const remaining = pending.bytes.len - pending.cursor;
-            const chunk_len = @min(remaining, 1200);
-            self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len) catch |err| {
-                if (err != error.WouldBlock) {
-                    std.log.warn("[NATIVE_CONN_TX] sendStreamData failed: {}", .{err});
-                }
-                return;
-            };
-            pending.cursor += chunk_len;
-            if (pending.cursor == pending.bytes.len) {
-                const done = self.pending_responses.fetchRemove(stream_id).?;
-                self.pending_response_bytes -= done.value.bytes.len;
-                if (done.value.owned) {
-                    self.allocator.free(done.value.bytes);
-                }
-                // A fully-sent response means the peer-initiated bidi request
-                // stream is finished; reclaim it into the MAX_STREAMS window.
-                if ((stream_id & 3) == 0) self.peer_bidi_streams_closed +|= 1;
-                // 回收已完成且对端已发 FIN 的流表项，防止长连接累计流数
-                // 触达 MAX_RETAINED_STREAMS 后新流创建被 StreamStateCapacity 卡死。
-                // 此处仅标记，真正的释放在 ingestDatagram 入口 sweep 点执行。
-                if (self.streams.get(stream_id)) |rs| {
-                    if (rs.fin_received) {
-                        if (!self.pending_stream_reclaim.contains(stream_id) and self.pending_stream_reclaim.count() >= MAX_RETAINED_STREAMS) return;
-                        self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch {
-                            swallowed.note(.stream_reclaim);
-                        };
+        var to_remove: [MAX_PENDING_TX]i64 = undefined;
+        var to_remove_count: usize = 0;
+        defer {
+            for (to_remove[0..to_remove_count]) |sid| {
+                if (self.pending_responses.fetchRemove(sid)) |done| {
+                    self.pending_response_bytes -= done.value.bytes.len;
+                    if (done.value.owned) {
+                        self.allocator.free(done.value.bytes);
+                    }
+                    // A fully-sent response means the peer-initiated bidi request
+                    // stream is finished; reclaim it into the MAX_STREAMS window.
+                    if ((sid & 3) == 0) self.peer_bidi_streams_closed +|= 1;
+                    // 回收已完成且对端已发 FIN 的流表项，防止长连接累计流数
+                    // 触达 MAX_RETAINED_STREAMS 后新流创建被 StreamStateCapacity 卡死。
+                    // 此处仅标记，真正的释放在 ingestDatagram 入口 sweep 点执行。
+                    if (self.streams.get(sid)) |rs| {
+                        if (rs.fin_received) {
+                            if (self.pending_stream_reclaim.count() >= MAX_RETAINED_STREAMS and !self.pending_stream_reclaim.contains(sid)) continue;
+                            self.pending_stream_reclaim.put(self.allocator, sid, {}) catch {
+                                swallowed.note(.stream_reclaim);
+                            };
+                        }
                     }
                 }
             }
+        }
+
+        var iter = self.pending_responses.iterator();
+        while (self.tx_count + 1 < MAX_PENDING_TX) {
+            const entry = iter.next() orelse break;
+            const stream_id = entry.key_ptr.*;
+            const pending = entry.value_ptr;
+            var send_blocked = false;
+            while (self.tx_count + 1 < MAX_PENDING_TX and pending.cursor < pending.bytes.len) {
+                const remaining = pending.bytes.len - pending.cursor;
+                const chunk_len = @min(remaining, 1200);
+                self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len) catch |err| {
+                    if (err != error.WouldBlock) {
+                        std.log.warn("[NATIVE_CONN_TX] sendStreamData failed: {}", .{err});
+                    }
+                    send_blocked = true;
+                    break;
+                };
+                pending.cursor += chunk_len;
+            }
+            if (pending.cursor == pending.bytes.len) {
+                if (to_remove_count < to_remove.len) {
+                    to_remove[to_remove_count] = stream_id;
+                    to_remove_count += 1;
+                }
+            }
+            if (send_blocked) break;
         }
     }
 
@@ -1001,11 +1018,15 @@ pub const NativeConnection = struct {
     /// 在未处理入站包帧时调用，此时不存在指向 Stream 的悬挂局部指针。
     fn sweepReclaimableStreams(self: *NativeConnection) void {
         if (self.pending_stream_reclaim.count() == 0) return;
+        var swept: [32]i64 = undefined;
+        var swept_count: usize = 0;
         var iter = self.pending_stream_reclaim.keyIterator();
         while (iter.next()) |key_ptr| {
+            if (swept_count >= swept.len) break;
             const stream_id = key_ptr.*;
             const st = self.streams.get(stream_id) orelse {
-                _ = self.pending_stream_reclaim.remove(stream_id);
+                swept[swept_count] = stream_id;
+                swept_count += 1;
                 continue;
             };
             // 对端 FIN 晚于响应发完的流，留待后续 sweep 再检查。
@@ -1019,7 +1040,11 @@ pub const NativeConnection = struct {
             _ = self.stream_tx_offsets.remove(stream_id);
             _ = self.stream_tx_finished.remove(stream_id);
             _ = self.stream_tx_limits.remove(stream_id);
-            _ = self.pending_stream_reclaim.remove(stream_id);
+            swept[swept_count] = stream_id;
+            swept_count += 1;
+        }
+        for (swept[0..swept_count]) |sid| {
+            _ = self.pending_stream_reclaim.remove(sid);
         }
     }
 
@@ -1689,8 +1714,8 @@ pub const NativeConnection = struct {
         const stream_offset = self.stream_tx_offsets.get(stream_id) orelse 0;
         if (data.len > stream_limit -| stream_offset or data.len > ((@as(u64, 1) << 62) - 1) -| stream_offset) return error.StreamLimitReached;
 
-        if (!self.stream_tx_offsets.contains(stream_id) and self.stream_tx_offsets.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
-        if (fin and !self.stream_tx_finished.contains(stream_id) and self.stream_tx_finished.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+        if (self.stream_tx_offsets.count() >= MAX_RETAINED_STREAMS and !self.stream_tx_offsets.contains(stream_id)) return error.StreamStateCapacity;
+        if (fin and self.stream_tx_finished.count() >= MAX_RETAINED_STREAMS and !self.stream_tx_finished.contains(stream_id)) return error.StreamStateCapacity;
         const offset_entry = try self.stream_tx_offsets.getOrPut(self.allocator, stream_id);
         if (!offset_entry.found_existing) offset_entry.value_ptr.* = 0;
         errdefer if (!offset_entry.found_existing) {
