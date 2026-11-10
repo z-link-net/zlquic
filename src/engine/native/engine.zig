@@ -248,7 +248,7 @@ pub const NativeQuicEngine = struct {
                     }
                     if (conn.draining_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
                     if (conn.old_key_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
-                    if (conn.tx_count > 0) {
+                    if (conn.gate.tx_count > 0) {
                         self.markTxPending(conn);
                     }
                     self.packets_ingested += 1;
@@ -275,7 +275,7 @@ pub const NativeQuicEngine = struct {
                     }
                     if (conn.draining_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
                     if (conn.old_key_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
-                    if (conn.tx_count > 0) {
+                    if (conn.gate.tx_count > 0) {
                         self.markTxPending(conn);
                     }
                     self.packets_ingested += 1;
@@ -339,8 +339,8 @@ pub const NativeQuicEngine = struct {
             }
 
             const conn = self.tx_pending_conns.items[read_idx];
-            if (conn.tx_count == 0) {
-                conn.in_tx_pending = false;
+            if (conn.gate.tx_count == 0) {
+                conn.gate.in_tx_pending = false;
                 continue;
             }
 
@@ -349,16 +349,16 @@ pub const NativeQuicEngine = struct {
             write_idx += 1;
 
             var offered_inflight = conn.app_sent.bytes_in_flight;
-            const head_pkt = &conn.pending_tx[conn.tx_head];
+            const head_pkt = &conn.pending_tx[conn.gate.tx_head];
 
             // 快速门控 1：未完成地址验证且首包超出放大倍数直接跳过该连接
-            if (!conn.address_validated and conn.bytes_sent +| head_pkt.len > conn.bytes_received *| 3) continue;
+            if (!conn.gate.address_validated and conn.gate.bytes_sent +| head_pkt.len > conn.gate.bytes_received *| 3) continue;
 
             // 快速门控 2：若首包为已建立应用数据，预判 cwnd 与起搏；受限则登记超时后直接跳过连接，消除空转计算
-            if (head_pkt.space == .app and head_pkt.tracked and conn.state == .established) {
+            if (head_pkt.space == .app and head_pkt.tracked and conn.gate.state == .established) {
                 if (offered_inflight +| head_pkt.len > conn.congestion_ctrl.congestion_window) continue;
-                if (offered_inflight > 0 and now_ts < conn.next_pacing_ts) {
-                    if (conn.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.next_pacing_ts);
+                if (offered_inflight > 0 and now_ts < conn.gate.next_pacing_ts) {
+                    if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                     continue;
                 }
             }
@@ -372,27 +372,27 @@ pub const NativeQuicEngine = struct {
             // 同口径，避免冷启动与长尾被人为拖慢。起搏时钟落后于当前时刻时重新对齐，
             // 消除停滞后的历史欠账（否则会一次性放行整个窗口）。
             const pacing_interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
-            const pacing_active = conn.state == .established and offered_inflight > 0 and pacing_interval > 0;
-            var offered_pacing_ts = @max(conn.next_pacing_ts, now_ts);
+            const pacing_active = conn.gate.state == .established and offered_inflight > 0 and pacing_interval > 0;
+            var offered_pacing_ts = @max(conn.gate.next_pacing_ts, now_ts);
             var initial_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.initial_space.sent_numbers);
             var handshake_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.handshake_space.sent_numbers);
             var app_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.app_space.sent_numbers);
             var packet_idx: usize = 0;
-            while (packet_idx < conn.tx_count and out_count < out_dgrams.len and out_count < self.tx_offered.len) : (packet_idx += 1) {
-                const pkt = &conn.pending_tx[(conn.tx_head + packet_idx) % connection.MAX_PENDING_TX];
-                if (!conn.address_validated and conn.bytes_sent +| offered_bytes +| pkt.len > conn.bytes_received *| 3) break;
+            while (packet_idx < conn.gate.tx_count and out_count < out_dgrams.len and out_count < self.tx_offered.len) : (packet_idx += 1) {
+                const pkt = &conn.pending_tx[(conn.gate.tx_head + packet_idx) % connection.MAX_PENDING_TX];
+                if (!conn.gate.address_validated and conn.gate.bytes_sent +| offered_bytes +| pkt.len > conn.gate.bytes_received *| 3) break;
                 // 拥塞控制门控：仅 1-RTT in-flight 应用数据受 cwnd 限制；
                 // 握手空间报文与非 in-flight 控制报文（tracked=false，如纯 ACK）
                 // 按 RFC 9002 不占窗口直接放行；closing/draining 的控制包（如
                 // CONNECTION_CLOSE）同样放行避免延迟连接拆除。窗口不足时该连接
                 // 剩余报文留在 pending_tx，ACK 释放窗口后经 ingest 重新触发派发。
-                if (pkt.space == .app and pkt.tracked and conn.state == .established) {
+                if (pkt.space == .app and pkt.tracked and conn.gate.state == .established) {
                     if (offered_inflight +| pkt.len > conn.congestion_ctrl.congestion_window) break;
                     // 起搏门控：稳态下未到 next_pacing_ts 则本连接本轮停发，剩余
                     // app 报文留在 pending_tx，并把唤醒点并入 earliest_expiry 使调度
                     // 器（worker 的 nextDeadline/onTimeout）按起搏间隔准点复投。
                     if (pacing_active and now_ts < offered_pacing_ts) {
-                        if (conn.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.next_pacing_ts);
+                        if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                         break;
                     }
                     if (pacing_active) offered_pacing_ts +|= pacing_interval;
@@ -429,11 +429,11 @@ pub const NativeQuicEngine = struct {
         var last_conn: ?*NativeConnection = null;
         for (self.tx_offered[0..accepted]) |conn| {
             const pkt = conn.peekPendingTx().?;
-            if (pkt.space == .app and pkt.tracked and conn.state == .established and conn.app_sent.bytes_in_flight > 0) {
+            if (pkt.space == .app and pkt.tracked and conn.gate.state == .established and conn.app_sent.bytes_in_flight > 0) {
                 const interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
                 if (interval > 0) {
-                    conn.next_pacing_ts = @max(conn.next_pacing_ts, self.cached_ts) +| interval;
-                    self.earliest_expiry = @min(self.earliest_expiry, conn.next_pacing_ts);
+                    conn.gate.next_pacing_ts = @max(conn.gate.next_pacing_ts, self.cached_ts) +| interval;
+                    self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                 }
             }
             conn.consumePendingTxPacket(self.cached_ts);
@@ -469,7 +469,7 @@ pub const NativeQuicEngine = struct {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
         const conn = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
         try conn.sendStreamData(stream_id, data, fin);
-        if (conn.tx_count > 0) {
+        if (conn.gate.tx_count > 0) {
             self.markTxPending(conn);
         }
         return data.len;
@@ -485,9 +485,9 @@ pub const NativeQuicEngine = struct {
     // ========================================================================
 
     pub fn markTxPending(self: *NativeQuicEngine, conn: *NativeConnection) void {
-        if (conn.in_tx_pending) return;
+        if (conn.gate.in_tx_pending) return;
         self.tx_pending_conns.append(self.allocator, conn) catch return;
-        conn.in_tx_pending = true;
+        conn.gate.in_tx_pending = true;
     }
 
     pub fn setTlsHandshakeProvider(self: *NativeQuicEngine, provider: tp.TlsHandshakeProvider) void {
@@ -516,7 +516,7 @@ pub const NativeQuicEngine = struct {
     // idle timeout is disabled or a peer keeps sending handshake packets.
     fn connectionDeadline(self: *const NativeQuicEngine, conn: *const NativeConnection) u64 {
         var deadline: u64 = std.math.maxInt(u64);
-        if (conn.state == .initial or conn.state == .handshaking) {
+        if (conn.gate.state == .initial or conn.gate.state == .handshaking) {
             if (self.created_at.get(@constCast(conn))) |created| deadline = created +| (self.config.handshake_timeout_ms *| std.time.ns_per_ms);
         }
         const local_idle = self.config.idle_timeout_ms;
@@ -580,7 +580,7 @@ pub const NativeQuicEngine = struct {
                 if (now_ts >= dl) {
                     conn.handleTimeout(now_ts);
                     expired_count += 1;
-                    if (conn.tx_count > 0) {
+                    if (conn.gate.tx_count > 0) {
                         self.markTxPending(conn);
                     }
                 }
@@ -713,7 +713,7 @@ pub const NativeQuicEngine = struct {
             conn.last_activity_ts = now;
             conn.close(0, "server draining");
             if (conn.draining_deadline) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
-            if (conn.tx_count > 0) self.markTxPending(conn);
+            if (conn.gate.tx_count > 0) self.markTxPending(conn);
         }
     }
 };
@@ -729,17 +729,17 @@ test "engine: drain schedules close and reclaims aliases and pending references 
     const scid = trait.ConnectionId.init("server01");
     const odcid = trait.ConnectionId.init("client01");
     const conn = try NativeConnection.init(testing.allocator, scid, odcid, .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
-    conn.address_validated = true;
+    conn.gate.address_validated = true;
     try engine.connections.put(scid, conn);
     try engine.connections.put(odcid, conn);
     try engine.active_conns.append(testing.allocator, conn);
     engine.cached_ts = 1000;
     engine.beginDrain();
     try testing.expect(engine.draining);
-    try testing.expect(conn.state == .closing or conn.state == .draining);
+    try testing.expect(conn.gate.state == .closing or conn.gate.state == .draining);
     const deadline = conn.draining_deadline orelse return error.MissingDeadline;
     try testing.expectEqual(@as(?u64, deadline), engine.getEarliestExpiry());
-    try testing.expect(conn.tx_count > 0);
+    try testing.expect(conn.gate.tx_count > 0);
     try testing.expectEqual(@as(usize, 0), engine.checkAndHandleAllExpiries(deadline - 1, null));
     try testing.expectEqual(@as(usize, 1), engine.checkAndHandleAllExpiries(deadline, null));
     try testing.expectEqual(@as(usize, 0), engine.active_conns.items.len);
@@ -756,7 +756,7 @@ test "engine: pollTransmit retains uncommitted datagrams and never truncates" {
     const scid = trait.ConnectionId.init("server02");
     const odcid = trait.ConnectionId.init("client02");
     const conn = try NativeConnection.init(testing.allocator, scid, odcid, .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
-    conn.address_validated = true;
+    conn.gate.address_validated = true;
     try engine.connections.put(scid, conn);
     try engine.connections.put(odcid, conn);
     try engine.active_conns.append(testing.allocator, conn);
@@ -764,29 +764,29 @@ test "engine: pollTransmit retains uncommitted datagrams and never truncates" {
         conn.pending_tx[i] = .{ .len = 4, .pn = @intCast(i) };
         @memset(conn.pending_tx[i].data[0..4], @intCast(i + 1));
     }
-    conn.tx_head = 0;
-    conn.tx_tail = 3;
-    conn.tx_count = 3;
+    conn.gate.tx_head = 0;
+    conn.gate.tx_tail = 3;
+    conn.gate.tx_count = 3;
     engine.markTxPending(conn);
     const v2 = engine.quicEngineV2();
     var tiny: [3]u8 = undefined;
     var too_small = [_]trait.TransmitDatagram{.{ .data = &tiny, .dst_addr = .{} }};
     try testing.expectEqual(@as(u32, 0), v2.pollTransmit(&too_small, 10));
-    try testing.expectEqual(@as(usize, 3), conn.tx_count);
+    try testing.expectEqual(@as(usize, 3), conn.gate.tx_count);
     var buffers: [3][8]u8 = undefined;
     var out: [3]trait.TransmitDatagram = undefined;
     for (&out, 0..) |*slot, i| slot.* = .{ .data = &buffers[i], .dst_addr = .{} };
     try testing.expectEqual(@as(u32, 3), v2.pollTransmit(&out, 10));
-    try testing.expectEqual(@as(usize, 3), conn.tx_count);
+    try testing.expectEqual(@as(usize, 3), conn.gate.tx_count);
     v2.onTxCommitted(2);
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     try testing.expectEqualSlices(u8, &.{ 3, 3, 3, 3 }, conn.peekPendingTx().?.slice());
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(out[0..1], 11));
     v2.onTxCommitted(0);
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(out[0..1], 12));
     v2.onTxCommitted(1);
-    try testing.expectEqual(@as(usize, 0), conn.tx_count);
+    try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
 }
 
 test "engine: pollTransmit paces established app data by self-clock" {
@@ -795,7 +795,7 @@ test "engine: pollTransmit paces established app data by self-clock" {
     defer engine.deinit();
     const scid = trait.ConnectionId.init("pace0001");
     const conn = try NativeConnection.init(testing.allocator, scid, trait.ConnectionId.init("peer0001"), .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
-    conn.address_validated = true;
+    conn.gate.address_validated = true;
     // 连接由 engine.deinit() 统一下线（connections 表持有所有权），此处不再 defer。
     try engine.connections.put(scid, conn);
     try engine.active_conns.append(testing.allocator, conn);
@@ -803,7 +803,7 @@ test "engine: pollTransmit paces established app data by self-clock" {
     // established 稳态：in-flight>0 令 pacing_active 生效；cwnd 足够宽，隔离出
     // pacing（而非 cwnd）作为唯一门控。RTT=20ms, mds=1200, cwnd=120000 →
     // pacing_interval = 20ms*1200/120000 = 200µs。
-    conn.state = .established;
+    conn.gate.state = .established;
     conn.rtt.smoothed_rtt = 20_000_000;
     conn.congestion_ctrl.congestion_window = 120_000;
     conn.app_sent.bytes_in_flight = 1_200;
@@ -811,9 +811,9 @@ test "engine: pollTransmit paces established app data by self-clock" {
         conn.pending_tx[i] = .{ .len = 4, .pn = @intCast(i), .space = .app, .tracked = true, .ack_eliciting = true };
         @memset(conn.pending_tx[i].data[0..4], @intCast(i + 1));
     }
-    conn.tx_head = 0;
-    conn.tx_tail = 4;
-    conn.tx_count = 4;
+    conn.gate.tx_head = 0;
+    conn.gate.tx_tail = 4;
+    conn.gate.tx_count = 4;
     engine.markTxPending(conn);
     const v2 = engine.quicEngineV2();
 
@@ -826,14 +826,14 @@ test "engine: pollTransmit paces established app data by self-clock" {
 
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, T));
     v2.onTxCommitted(0);
-    try testing.expectEqual(@as(u64, 0), conn.next_pacing_ts);
+    try testing.expectEqual(@as(u64, 0), conn.gate.next_pacing_ts);
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, T));
     v2.onTxCommitted(1);
-    try testing.expectEqual(@as(u64, T + interval), conn.next_pacing_ts);
+    try testing.expectEqual(@as(u64, T + interval), conn.gate.next_pacing_ts);
     try testing.expectEqual(@as(u32, 0), v2.pollTransmit(&out, T));
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, T + interval));
     v2.onTxCommitted(1);
-    try testing.expectEqual(@as(u64, T + 2 * interval), conn.next_pacing_ts);
+    try testing.expectEqual(@as(u64, T + 2 * interval), conn.gate.next_pacing_ts);
 }
 
 test "engine: pollTransmit bounds established app batch by congestion window" {
@@ -842,14 +842,14 @@ test "engine: pollTransmit bounds established app batch by congestion window" {
     defer engine.deinit();
     const scid = trait.ConnectionId.init("cwnd0001");
     const conn = try NativeConnection.init(testing.allocator, scid, trait.ConnectionId.init("peer0001"), .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
-    conn.address_validated = true;
+    conn.gate.address_validated = true;
     // 连接由 engine.deinit() 统一下线。
     try engine.connections.put(scid, conn);
     try engine.active_conns.append(testing.allocator, conn);
 
     // 隔离 cwnd 作为唯一门控：smoothed_rtt=0 使 pacing_interval=0（pacing 不生效），
     // cwnd=2500 且初始 in-flight=1200，每报文 1200B：整批预算最多再容纳 1 个。
-    conn.state = .established;
+    conn.gate.state = .established;
     conn.rtt.smoothed_rtt = 0;
     conn.congestion_ctrl.congestion_window = 2_500;
     conn.app_sent.bytes_in_flight = 1_200;
@@ -857,9 +857,9 @@ test "engine: pollTransmit bounds established app batch by congestion window" {
         conn.pending_tx[i] = .{ .len = 1_200, .pn = @intCast(i), .space = .app, .tracked = true, .ack_eliciting = true };
         @memset(conn.pending_tx[i].data[0..1_200], @intCast(i + 1));
     }
-    conn.tx_head = 0;
-    conn.tx_tail = 4;
-    conn.tx_count = 4;
+    conn.gate.tx_head = 0;
+    conn.gate.tx_tail = 4;
+    conn.gate.tx_count = 4;
     engine.markTxPending(conn);
     const v2 = engine.quicEngineV2();
 
@@ -877,7 +877,7 @@ test "engine: PTO starts only after a tracked datagram is committed" {
     defer engine.deinit();
     const scid = trait.ConnectionId.init("server03");
     const conn = try NativeConnection.init(testing.allocator, scid, trait.ConnectionId.init("client03"), .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
-    conn.address_validated = true;
+    conn.gate.address_validated = true;
     try engine.connections.put(scid, conn);
     try engine.active_conns.append(testing.allocator, conn);
     const pkt = try conn.reservePendingTxSlot();
@@ -962,7 +962,7 @@ test "engine: NativeQuicEngine full handshake ingest and transmit cycle" {
 
     try testing.expectEqual(@as(u32, 0), try ev2.ingestBatch(&short_dgrams, 2001));
     const created_conn = engine.active_conns.items[0];
-    try testing.expectEqual(ConnectionState.handshaking, created_conn.state);
+    try testing.expectEqual(ConnectionState.handshaking, created_conn.gate.state);
     // 验证 Server SCID 首字节嵌入 worker_id = 1
     try testing.expectEqual(@as(u8, 1), created_conn.scid.data[0]);
 
@@ -1249,10 +1249,10 @@ test "engine: unvalidated transmit budget accounts for offered and committed byt
     const cid = trait.ConnectionId.init("budget01");
     const conn = try NativeConnection.init(testing.allocator, cid, trait.ConnectionId.init("peer0001"), .{}, engine.crypto_prov, null, null, 1, .cubic);
     try engine.connections.put(cid, conn);
-    conn.bytes_received = 3;
+    conn.gate.bytes_received = 3;
     for (0..3) |i| conn.pending_tx[i] = .{ .len = 4, .pn = @intCast(i) };
-    conn.tx_count = 3;
-    conn.tx_tail = 3;
+    conn.gate.tx_count = 3;
+    conn.gate.tx_tail = 3;
     engine.markTxPending(conn);
     var buffers: [3][8]u8 = undefined;
     var out: [3]trait.TransmitDatagram = undefined;
@@ -1260,11 +1260,11 @@ test "engine: unvalidated transmit budget accounts for offered and committed byt
     const v2 = engine.quicEngineV2();
     try testing.expectEqual(@as(u32, 2), v2.pollTransmit(&out, 2));
     v2.onTxCommitted(1);
-    try testing.expectEqual(@as(u64, 4), conn.bytes_sent);
+    try testing.expectEqual(@as(u64, 4), conn.gate.bytes_sent);
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, 3));
     v2.onTxCommitted(1);
     try testing.expectEqual(@as(u32, 0), v2.pollTransmit(&out, 4));
-    conn.address_validated = true;
+    conn.gate.address_validated = true;
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, 5));
     v2.onTxCommitted(1);
 }
@@ -1276,10 +1276,10 @@ test "engine: driveAllTx preserves packet on send failure or short datagram" {
     const cid = trait.ConnectionId.init("sendfail");
     const conn = try NativeConnection.init(testing.allocator, cid, trait.ConnectionId.init("peer0001"), .{}, engine.crypto_prov, null, null, 1, .cubic);
     try engine.connections.put(cid, conn);
-    conn.address_validated = true;
+    conn.gate.address_validated = true;
     conn.pending_tx[0] = .{ .len = 4, .pn = 0 };
-    conn.tx_count = 1;
-    conn.tx_tail = 1;
+    conn.gate.tx_count = 1;
+    conn.gate.tx_tail = 1;
     engine.markTxPending(conn);
     const Sender = struct {
         short: bool,
@@ -1290,13 +1290,13 @@ test "engine: driveAllTx preserves packet on send failure or short datagram" {
     };
     var sender = Sender{ .short = false };
     try testing.expectError(error.WouldBlock, engine.driveAllTx(&sender));
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
-    try testing.expectEqual(@as(u64, 0), conn.bytes_sent);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
+    try testing.expectEqual(@as(u64, 0), conn.gate.bytes_sent);
     try testing.expectEqual(@as(usize, 0), engine.tx_offered_count);
     sender.short = true;
     try testing.expectError(error.PartialDatagram, engine.driveAllTx(&sender));
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
-    try testing.expectEqual(@as(u64, 0), conn.bytes_sent);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
+    try testing.expectEqual(@as(u64, 0), conn.gate.bytes_sent);
     try testing.expectEqual(@as(usize, 0), engine.tx_offered_count);
 }
 

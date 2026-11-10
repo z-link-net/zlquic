@@ -504,7 +504,7 @@ fn benchHttp3EndToEnd(allocator: std.mem.Allocator, total_requests: usize, cc_al
     @memcpy(&client_app_keys.rx_iv, &test_iv);
 
     // 伪握手直接推进到 established，使 H3 响应出站管线 (flushResponses) 可用
-    conn.state = .established;
+    conn.gate.state = .established;
 
     // 预编码 HTTP/3 GET / 请求帧
     var req_headers = [_]http3_server.Header{

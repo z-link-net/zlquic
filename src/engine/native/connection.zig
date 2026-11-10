@@ -41,7 +41,7 @@ pub const StreamMap = conn_mod.StreamMap;
 
 pub const Http3Dispatcher = trait.Http3Dispatcher;
 
-pub const ConnectionState = enum {
+pub const ConnectionState = enum(u8) {
     initial,
     handshaking,
     established,
@@ -330,17 +330,24 @@ const StreamPool = struct {
     }
 };
 
-pub const NativeConnection = struct {
-    // 关键快速发送与门控状态（对齐在首个 Cache Line，使 v2PollTransmit 零跨行加载）
+pub const TxFastGate = extern struct {
     tx_count: usize = 0,
     tx_head: usize = 0,
     tx_tail: usize = 0,
     next_pacing_ts: u64 = 0,
-    in_tx_pending: bool = false,
-    address_validated: bool = false,
-    state: ConnectionState = .initial,
     bytes_sent: u64 = 0,
     bytes_received: u64 = 0,
+    state: ConnectionState = .initial,
+    in_tx_pending: bool = false,
+    address_validated: bool = false,
+    _pad: [13]u8 = [_]u8{0} ** 13,
+};
+
+pub const NativeConnection = struct {
+    // 关键快速发送与门控状态（对齐在首个 Cache Line 64 字节，extern struct 保证 C ABI 零重排零跨行加载）
+    gate: TxFastGate = .{},
+    // 零堆分配固定循环出站队列（紧随 gate 之后，处于次级 Cache Line，消除跨页跳转）
+    pending_tx: [MAX_PENDING_TX]PendingTxPacket = undefined,
 
     allocator: std.mem.Allocator,
     crypto_prov: cp.CryptoProvider,
@@ -446,8 +453,6 @@ pub const NativeConnection = struct {
     close_payload: [128]u8 = undefined,
     close_payload_len: usize = 0,
 
-    // 零堆分配固定循环出站队列
-    pending_tx: [MAX_PENDING_TX]PendingTxPacket = undefined,
     pto_count: u32 = 0,
 
     pub fn init(
@@ -478,9 +483,7 @@ pub const NativeConnection = struct {
             .created_at_ts = now_ts,
             .last_activity_ts = now_ts,
             .congestion_ctrl = congestion.CongestionController.init(cc_algo, 1200),
-            .tx_head = 0,
-            .tx_tail = 0,
-            .tx_count = 0,
+            .gate = .{},
         };
 
         // 默认基于 original_dcid 立即派生 Initial Secrets 并装配服务端密钥
@@ -545,8 +548,8 @@ pub const NativeConnection = struct {
 
     /// 查看队首待发送数据报（零拷贝只读借用指针）
     pub fn peekPendingTx(self: *NativeConnection) ?*const PendingTxPacket {
-        if (self.tx_count == 0) return null;
-        return &self.pending_tx[self.tx_head];
+        if (self.gate.tx_count == 0) return null;
+        return &self.pending_tx[self.gate.tx_head];
     }
 
     /// Preflight the complete prefix because several packets may be offered in
@@ -556,7 +559,7 @@ pub const NativeConnection = struct {
         var handshake = recovery.SentNumberHistory.Preflight.init(&self.handshake_space.sent_numbers);
         var app = recovery.SentNumberHistory.Preflight.init(&self.app_space.sent_numbers);
         for (0..index + 1) |i| {
-            const pkt = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
+            const pkt = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
             const history = switch (pkt.space) {
                 .initial => &initial,
                 .handshake => &handshake,
@@ -569,8 +572,8 @@ pub const NativeConnection = struct {
 
     /// 确认消费队首数据报，推进队列游标（内部核心，供单包或批量消费）
     pub fn consumePendingTxPacket(self: *NativeConnection, now_ts: u64) void {
-        if (self.tx_count == 0) return;
-        const pkt = &self.pending_tx[self.tx_head];
+        if (self.gate.tx_count == 0) return;
+        const pkt = &self.pending_tx[self.gate.tx_head];
         const history = switch (pkt.space) {
             .initial => &self.initial_space.sent_numbers,
             .handshake => &self.handshake_space.sent_numbers,
@@ -601,21 +604,21 @@ pub const NativeConnection = struct {
                 .ack_eliciting = pkt.ack_eliciting,
                 .in_flight = pkt.ack_eliciting,
             }) catch unreachable; // unreachable-proof: pending TX capacity is reserved before send
-            if (pkt.ack_eliciting and self.pto_deadline == null and self.state != .closing and self.state != .draining and self.state != .closed) {
+            if (pkt.ack_eliciting and self.pto_deadline == null and self.gate.state != .closing and self.gate.state != .draining and self.gate.state != .closed) {
                 self.pto_deadline = now_ts +| self.rtt.computePto(self.pto_count, self.ptoIncludesMaxAckDelay());
             }
         }
-        self.bytes_sent += pkt.len;
-        self.tx_head = (self.tx_head + 1) % MAX_PENDING_TX;
-        self.tx_count -= 1;
+        self.gate.bytes_sent += pkt.len;
+        self.gate.tx_head = (self.gate.tx_head + 1) % MAX_PENDING_TX;
+        self.gate.tx_count -= 1;
     }
 
     /// 批量消费后按需刷新重传队列、关闭请求与待回响应
     pub fn postTxFlush(self: *NativeConnection) void {
-        if (self.state == .handshaking or self.state == .established) self.flushRetransmissions();
+        if (self.gate.state == .handshaking or self.gate.state == .established) self.flushRetransmissions();
         if (self.close_pending) self.tryQueueClose();
-        if (self.state == .established) self.flushResponses();
-        if (self.state == .established) self.queueAppAck() catch {
+        if (self.gate.state == .established) self.flushResponses();
+        if (self.gate.state == .established) self.queueAppAck() catch {
             swallowed.note(.ack_queue);
         };
     }
@@ -642,22 +645,22 @@ pub const NativeConnection = struct {
 
     /// 获取下一个待发槽位（原地构建，彻底避免 1508 字节栈拷贝）
     pub fn reservePendingTxSlot(self: *NativeConnection) !*PendingTxPacket {
-        if (self.tx_count == MAX_PENDING_TX) return error.WouldBlock;
-        const slot = &self.pending_tx[self.tx_tail];
+        if (self.gate.tx_count == MAX_PENDING_TX) return error.WouldBlock;
+        const slot = &self.pending_tx[self.gate.tx_tail];
         slot.* = .{};
         slot.retransmit_reservation = null;
         slot.ack_eliciting = true;
-        self.tx_tail = (self.tx_tail + 1) % MAX_PENDING_TX;
-        self.tx_count += 1;
+        self.gate.tx_tail = (self.gate.tx_tail + 1) % MAX_PENDING_TX;
+        self.gate.tx_count += 1;
         return slot;
     }
 
     /// 回滚最近一次 `reservePendingTxSlot`：仅用于尚未写入任何账本预留、也尚未
     /// 分配包号的失败分支（例如加密本身报错），把环形队列尾部指针还原。
     fn rollbackPendingTxSlot(self: *NativeConnection) void {
-        if (self.tx_count == 0) return;
-        self.tx_tail = (self.tx_tail + MAX_PENDING_TX - 1) % MAX_PENDING_TX;
-        self.tx_count -= 1;
+        if (self.gate.tx_count == 0) return;
+        self.gate.tx_tail = (self.gate.tx_tail + MAX_PENDING_TX - 1) % MAX_PENDING_TX;
+        self.gate.tx_count -= 1;
     }
 
     fn appKeysReady(self: *const NativeConnection) bool {
@@ -690,7 +693,7 @@ pub const NativeConnection = struct {
     }
 
     fn queueHandshakeAck(self: *NativeConnection) !void {
-        if (!self.handshake_space.ack_needed or self.tx_count >= MAX_PENDING_TX - 1) return;
+        if (!self.handshake_space.ack_needed or self.gate.tx_count >= MAX_PENDING_TX - 1) return;
         if (self.handshake_space.largest_rx_pn == null) return;
         var payload: [64]u8 = undefined;
         const payload_len = try self.appendAckFrame(&self.handshake_space, &payload);
@@ -710,7 +713,7 @@ pub const NativeConnection = struct {
     }
 
     fn queueAppAck(self: *NativeConnection) !void {
-        if (!self.app_space.ack_needed or !self.appKeysReady() or self.tx_count >= MAX_PENDING_TX - 1) return;
+        if (!self.app_space.ack_needed or !self.appKeysReady() or self.gate.tx_count >= MAX_PENDING_TX - 1) return;
         if (self.app_space.largest_rx_pn == null) return;
         var payload: [64]u8 = undefined;
         const payload_len = try self.appendAckFrame(&self.app_space, &payload);
@@ -731,8 +734,8 @@ pub const NativeConnection = struct {
 
     fn countQueued(self: *const NativeConnection, space: TxSpace) usize {
         var count: usize = 0;
-        for (0..self.tx_count) |i| {
-            const pkt = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
+        for (0..self.gate.tx_count) |i| {
+            const pkt = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
             if (pkt.tracked and pkt.space == space) count += 1;
         }
         return count;
@@ -743,7 +746,7 @@ pub const NativeConnection = struct {
     }
 
     fn reserveSpaceFor(self: *NativeConnection, space: TxSpace, probe: bool) !*PendingTxPacket {
-        if (!self.trackerHasCapacityFor(space, 1, probe) or (!probe and self.tx_count >= MAX_PENDING_TX - 1)) return error.WouldBlock;
+        if (!self.trackerHasCapacityFor(space, 1, probe) or (!probe and self.gate.tx_count >= MAX_PENDING_TX - 1)) return error.WouldBlock;
         const slot = try self.reservePendingTxSlot();
         slot.space = space;
         return slot;
@@ -769,7 +772,7 @@ pub const NativeConnection = struct {
 
     /// 入队一个待发数据报（保留作为兼容入口）
     pub fn pushPendingTx(self: *NativeConnection, pkt: PendingTxPacket) !void {
-        if (self.tx_count >= MAX_PENDING_TX - 1 or (pkt.tracked and !self.trackerHasCapacity(pkt.space, 1))) return error.WouldBlock;
+        if (self.gate.tx_count >= MAX_PENDING_TX - 1 or (pkt.tracked and !self.trackerHasCapacity(pkt.space, 1))) return error.WouldBlock;
         const slot = try self.reservePendingTxSlot();
         slot.* = pkt;
     }
@@ -780,11 +783,11 @@ pub const NativeConnection = struct {
     /// Finished 处理成功）作为握手确认点。draining/旧密钥窗口不依赖此函数，
     /// 固定含 max_ack_delay 取保守上界。
     fn ptoIncludesMaxAckDelay(self: *const NativeConnection) bool {
-        return self.state == .established;
+        return self.gate.state == .established;
     }
 
     pub fn lossDeadline(self: *const NativeConnection) ?u64 {
-        if (self.state == .closing or self.state == .draining or self.state == .closed) return null;
+        if (self.gate.state == .closing or self.gate.state == .draining or self.gate.state == .closed) return null;
         var earliest: ?u64 = null;
         for ([_]?u64{ self.initial_sent.loss_time, self.handshake_sent.loss_time, self.app_sent.loss_time }) |time| {
             if (time) |value| earliest = @min(earliest orelse std.math.maxInt(u64), value);
@@ -794,7 +797,7 @@ pub const NativeConnection = struct {
 
     /// A pending time-threshold loss takes priority over PTO (RFC 9002 §6.2).
     pub fn recoveryDeadline(self: *const NativeConnection) ?u64 {
-        if (self.state == .closing or self.state == .draining or self.state == .closed) return null;
+        if (self.gate.state == .closing or self.gate.state == .draining or self.gate.state == .closed) return null;
         return self.lossDeadline() orelse self.pto_deadline;
     }
 
@@ -816,7 +819,7 @@ pub const NativeConnection = struct {
                 self.old_key_deadline = null;
             }
         }
-        if (self.state == .closing or self.state == .draining or self.state == .closed) return;
+        if (self.gate.state == .closing or self.gate.state == .draining or self.gate.state == .closed) return;
         if (self.lossDeadline()) |deadline| {
             if (deadline > now_ts) return;
             self.processLoss(.initial, self.initial_sent.detectLost(now_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt), now_ts);
@@ -856,7 +859,7 @@ pub const NativeConnection = struct {
         }) return;
 
         // 若处于 established 状态且已就绪 1-RTT，按 RFC 9002 §6.2.4 发送 PING 探针驱动 ACK 与丢包检测
-        if (self.state == .established and self.appKeysReady()) {
+        if (self.gate.state == .established and self.appKeysReady()) {
             var ping_payload: [8]u8 = undefined;
             const ping_len = FrameWriter.writePing(&ping_payload) catch 0;
             if (ping_len > 0) {
@@ -892,7 +895,7 @@ pub const NativeConnection = struct {
         if (space.largest_acked_pn == null or ack.largest_acknowledged > space.largest_acked_pn.?) {
             space.largest_acked_pn = ack.largest_acknowledged;
         }
-        if (tracker.ackRttSample(ack, self.last_activity_ts)) |sample| self.rtt.update(sample, self.peerAckDelayNs(ack.ack_delay), self.state == .established);
+        if (tracker.ackRttSample(ack, self.last_activity_ts)) |sample| self.rtt.update(sample, self.peerAckDelayNs(ack.ack_delay), self.gate.state == .established);
         const result = tracker.onAckFrameWithIntervals(ack, intervals.slice(), self.last_activity_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt);
         if (result.acked_bytes > 0) {
             self.congestion_ctrl.onPacketAckedWithDelivery(result.delivered_bytes, self.last_activity_ts, self.rtt.smoothed_rtt, self.rtt.latest_rtt, result.delivery);
@@ -900,7 +903,7 @@ pub const NativeConnection = struct {
         }
         self.processLoss(ledger_space, result, self.last_activity_ts);
         self.flushRetransmissions();
-        if (self.state == .established) self.flushResponses();
+        if (self.gate.state == .established) self.flushResponses();
         if (result.acked_packets > 0 or result.lost_packets > 0) {
             if (self.initial_sent.bytes_in_flight == 0 and self.handshake_sent.bytes_in_flight == 0 and self.app_sent.bytes_in_flight == 0) {
                 self.pto_deadline = null;
@@ -928,8 +931,8 @@ pub const NativeConnection = struct {
         // Only ledger-backed application packets and ACK-only packets can be
         // rebuilt safely. Other queued packets have no retained plaintext.
         if (self.active_peer_cid_sequence < threshold) {
-            for (0..self.tx_count) |i| {
-                const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
+            for (0..self.gate.tx_count) |i| {
+                const queued = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
                 if (queued.space != .app or (queued.retransmit_reservation == null and queued.ack_eliciting)) return error.ConnectionIdRetirementPendingTx;
             }
         }
@@ -960,15 +963,15 @@ pub const NativeConnection = struct {
             count += 1;
         }
         if (!exists) self.peer_cids.appendAssumeCapacity(.{ .sequence = new_cid.sequence, .cid = cid, .reset_token = new_cid.reset_token });
-        if (self.active_peer_cid_sequence < threshold and self.tx_count != 0) {
-            for (0..self.tx_count) |i| {
-                const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
+        if (self.active_peer_cid_sequence < threshold and self.gate.tx_count != 0) {
+            for (0..self.gate.tx_count) |i| {
+                const queued = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
                 if (queued.retransmit_reservation) |reservation| self.retransmit_ledger.cancel(reservation) catch {
                     swallowed.note(.retransmit_cancel);
                 };
             }
-            self.tx_count = 0;
-            self.tx_head = self.tx_tail;
+            self.gate.tx_count = 0;
+            self.gate.tx_head = self.gate.tx_tail;
             if (self.app_space.largest_rx_pn != null) self.app_space.ack_needed = true;
         }
         self.peer_retire_prior_to = threshold;
@@ -1054,7 +1057,7 @@ pub const NativeConnection = struct {
     }
 
     fn onPeerClose(self: *NativeConnection) void {
-        self.state = .draining;
+        self.gate.state = .draining;
         self.initial_sent.loss_time = null;
         self.handshake_sent.loss_time = null;
         self.app_sent.loss_time = null;
@@ -1064,9 +1067,9 @@ pub const NativeConnection = struct {
         self.retransmit_ledger.discardSpace(.initial);
         self.retransmit_ledger.discardSpace(.handshake);
         self.retransmit_ledger.discardSpace(.application);
-        self.tx_head = 0;
-        self.tx_tail = 0;
-        self.tx_count = 0;
+        self.gate.tx_head = 0;
+        self.gate.tx_tail = 0;
+        self.gate.tx_count = 0;
         var responses = self.pending_responses.valueIterator();
         while (responses.next()) |pending| {
             if (pending.owned) self.allocator.free(pending.bytes);
@@ -1116,7 +1119,7 @@ pub const NativeConnection = struct {
     }
 
     fn flushResponses(self: *NativeConnection) void {
-        if (self.state != .established or self.pending_responses.count() == 0) return;
+        if (self.gate.state != .established or self.pending_responses.count() == 0) return;
         var to_remove: [MAX_PENDING_TX]i64 = undefined;
         var to_remove_count: usize = 0;
         defer {
@@ -1145,12 +1148,12 @@ pub const NativeConnection = struct {
         }
 
         var iter = self.pending_responses.iterator();
-        while (self.tx_count + 1 < MAX_PENDING_TX) {
+        while (self.gate.tx_count + 1 < MAX_PENDING_TX) {
             const entry = iter.next() orelse break;
             const stream_id = entry.key_ptr.*;
             const pending = entry.value_ptr;
             var send_blocked = false;
-            while (self.tx_count + 1 < MAX_PENDING_TX and pending.cursor < pending.bytes.len) {
+            while (self.gate.tx_count + 1 < MAX_PENDING_TX and pending.cursor < pending.bytes.len) {
                 const remaining = pending.bytes.len - pending.cursor;
                 const chunk_len = @min(remaining, 1200);
                 self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len) catch |err| {
@@ -1204,14 +1207,14 @@ pub const NativeConnection = struct {
     }
 
     fn closeWithKind(self: *NativeConnection, is_app: bool, error_code: u64, reason: []const u8) void {
-        if (self.state == .closing or self.state == .draining or self.state == .closed) return;
-        self.state = .closing;
+        if (self.gate.state == .closing or self.gate.state == .draining or self.gate.state == .closed) return;
+        self.gate.state = .closing;
         self.pto_deadline = null;
         self.initial_sent.loss_time = null;
         self.handshake_sent.loss_time = null;
         self.app_sent.loss_time = null;
-        for (0..self.tx_count) |i| {
-            const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
+        for (0..self.gate.tx_count) |i| {
+            const queued = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
             queued.retransmit_reservation = null;
         }
         self.retransmit_ledger.discardSpace(.initial);
@@ -1261,8 +1264,8 @@ pub const NativeConnection = struct {
     /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包，零拷贝入站）
     pub fn ingestDatagram(self: *NativeConnection, raw_pkt: []const u8, now_ts: u64) !void {
         self.rx_datagram_ts = now_ts;
-        self.bytes_received +|= raw_pkt.len;
-        if (raw_pkt.len == 0 or self.state == .closed or self.state == .draining) return;
+        self.gate.bytes_received +|= raw_pkt.len;
+        if (raw_pkt.len == 0 or self.gate.state == .closed or self.gate.state == .draining) return;
         self.sweepReclaimableStreams();
 
         var offset: usize = 0;
@@ -1304,7 +1307,7 @@ pub const NativeConnection = struct {
         }
         self.flushRetransmissions();
         self.flushResponses();
-        if (self.state == .established) try self.queueAppAck();
+        if (self.gate.state == .established) try self.queueAppAck();
     }
 
     fn handleInitialPacket(self: *NativeConnection, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
@@ -1347,7 +1350,7 @@ pub const NativeConnection = struct {
                         if (try self.initial_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x01, MAX_CLIENT_HELLO_BYTES)) |complete| {
                             client_hello_data = complete;
                         }
-                    } else if (self.state == .initial) {
+                    } else if (self.gate.state == .initial) {
                         // Existing synthetic tests deliberately use a non-TLS CHLO marker.
                         client_hello_data = cf.data;
                     }
@@ -1363,7 +1366,7 @@ pub const NativeConnection = struct {
         }
 
         // 若收到了 ClientHello，推进握手
-        if (client_hello_data) |ch| if (self.state == .initial) {
+        if (client_hello_data) |ch| if (self.gate.state == .initial) {
             try self.processClientHelloAndReply(ch);
         };
         return unprotect_res.consumed_bytes;
@@ -1442,7 +1445,7 @@ pub const NativeConnection = struct {
             self.handshake_space.crypto_tx_offset += handshake_flight.len;
         }
         self.initial_space.crypto_tx_offset += server_hello.len;
-        self.state = .handshaking;
+        self.gate.state = .handshaking;
         self.flushCrypto();
     }
 
@@ -1452,7 +1455,7 @@ pub const NativeConnection = struct {
         {
             self.flushCrypto();
         }
-        if (self.state != .established) return;
+        if (self.gate.state != .established) return;
         if (self.handshake_done_pending and self.retransmit_ledger.canAddAndReserve(1, 0)) {
             _ = self.retransmit_ledger.add(.{ .handshake_done = {} }, .application, 0, &.{}) catch {
                 self.close(0x01, "handshake confirmation failure");
@@ -1719,7 +1722,7 @@ pub const NativeConnection = struct {
     fn queueStream(self: *NativeConnection, probe: bool) !bool {
         if (!probe and self.retransmit_ledger.ready_entry_counts[@intFromEnum(retransmit.Space.application)] == 0) return false;
         if (self.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.application)] == 0) return false;
-        if (self.state != .established or !self.appKeysReady() or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(.app, 1, probe) or (!probe and (self.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
+        if (self.gate.state != .established or !self.appKeysReady() or self.gate.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(.app, 1, probe) or (!probe and (self.gate.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
         if (probe and self.retransmit_ledger.free_copies == 0) return false;
         const range = self.retransmit_ledger.select(.application, probe) orelse return false;
         try self.queueStreamRange(range.id, probe);
@@ -1775,7 +1778,7 @@ pub const NativeConnection = struct {
     }
 
     fn queueCrypto(self: *NativeConnection, space: retransmit.Space, probe: bool) !bool {
-        if (self.state == .closing or self.state == .draining or self.state == .closed) return false;
+        if (self.gate.state == .closing or self.gate.state == .draining or self.gate.state == .closed) return false;
         const tx_space: TxSpace = switch (space) {
             .initial => .initial,
             .handshake => .handshake,
@@ -1786,11 +1789,11 @@ pub const NativeConnection = struct {
             .handshake => &self.handshake_space,
             .application => unreachable,
         };
-        if (pn_space.crypto_keys.tx_aead == null or self.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(tx_space, 1, probe) or (!probe and (self.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
+        if (pn_space.crypto_keys.tx_aead == null or self.gate.tx_count == MAX_PENDING_TX or !self.trackerHasCapacityFor(tx_space, 1, probe) or (!probe and (self.gate.tx_count >= MAX_PENDING_TX - 1 or (self.retransmit_ledger.copies.len > 3 and self.retransmit_ledger.free_copies <= 3)))) return false;
         if (probe and self.retransmit_ledger.free_copies == 0) {
             // 握手中没有其它可用的探针空间；继续返回 false 会让连接静默停住。
             // 已建立连接仍可回退到 STREAM/PING，因此只在 handshaking 时失败关闭。
-            if (self.state == .handshaking) return error.CopyLimit;
+            if (self.gate.state == .handshaking) return error.CopyLimit;
             return false;
         }
         const range = self.retransmit_ledger.select(space, probe) orelse return false;
@@ -1845,7 +1848,7 @@ pub const NativeConnection = struct {
             &self.plaintext_scratch,
         );
         self.last_activity_ts = self.rx_datagram_ts;
-        self.address_validated = true;
+        self.gate.address_validated = true;
 
         const pn = unprotect_res.packet_number;
         if (self.handshake_space.largest_rx_pn == null or pn > self.handshake_space.largest_rx_pn.?) {
@@ -1868,7 +1871,7 @@ pub const NativeConnection = struct {
                         if (try self.handshake_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x14, MAX_CLIENT_FINISHED_BYTES)) |complete| {
                             client_finished_data = complete;
                         }
-                    } else if (self.state != .established) {
+                    } else if (self.gate.state != .established) {
                         client_finished_data = cf.data;
                     }
                 },
@@ -1883,7 +1886,7 @@ pub const NativeConnection = struct {
 
         // 处理客户端 Finished
         if (client_finished_data) |cf_data| {
-            if (self.state == .established) return unprotect_res.consumed_bytes;
+            if (self.gate.state == .established) return unprotect_res.consumed_bytes;
             if (self.tls_prov) |t_prov| {
                 if (self.tls_state) |st| {
                     var app_sec = try t_prov.processClientFinished(self.allocator, st, cf_data);
@@ -1895,7 +1898,7 @@ pub const NativeConnection = struct {
                     self.app_key_update = try key_update.KeyUpdate.init(self.crypto_prov, &app_sec);
                 }
             }
-            self.state = .established;
+            self.gate.state = .established;
 
             // 握手完成：发送 HANDSHAKE_DONE (RFC 9000 §19.20)
             if (self.appKeysReady()) {
@@ -1910,13 +1913,13 @@ pub const NativeConnection = struct {
 
     /// 发送 1-RTT 流数据报文（支持自动分块 Packetization 与流控校验）
     pub fn sendStreamData(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) !void {
-        if (self.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
+        if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
         if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
         if (self.stream_tx_finished.contains(stream_id)) return error.StreamAlreadyFinished;
         const chunk_size: usize = 1200;
         const needed = if (data.len == 0) @as(usize, @intFromBool(fin)) else 1 + (data.len - 1) / chunk_size;
         if (needed == 0) return;
-        if (needed > (MAX_PENDING_TX - 1) -| self.tx_count or !self.trackerHasCapacity(.app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
+        if (needed > (MAX_PENDING_TX - 1) -| self.gate.tx_count or !self.trackerHasCapacity(.app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
         if (data.len > self.max_data_remote -| self.data_sent) return error.StreamLimitReached;
         const stream_type = stream_mod.StreamType.fromId(stream_id);
         if (stream_type == .server_bidi and @as(u64, @intCast(@divTrunc(stream_id, 4))) >= self.max_streams_remote_bidi) return error.StreamLimitReached;
@@ -1957,17 +1960,17 @@ pub const NativeConnection = struct {
             added_count += 1;
             offset = end;
         }
-        const old_tail = self.tx_tail;
-        const old_count = self.tx_count;
+        const old_tail = self.gate.tx_tail;
+        const old_count = self.gate.tx_count;
         const old_pn = self.app_space.next_tx_pn;
         const old_ack = self.app_space.ack_needed;
         errdefer {
-            for (old_count..self.tx_count) |i| {
-                const queued = &self.pending_tx[(self.tx_head + i) % MAX_PENDING_TX];
+            for (old_count..self.gate.tx_count) |i| {
+                const queued = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
                 if (queued.retransmit_reservation) |reservation| self.retransmit_ledger.cancel(reservation) catch unreachable; // unreachable-proof: queued reservation is owned by this TX
             }
-            self.tx_tail = old_tail;
-            self.tx_count = old_count;
+            self.gate.tx_tail = old_tail;
+            self.gate.tx_count = old_count;
             self.app_space.next_tx_pn = old_pn;
             self.app_space.ack_needed = old_ack;
         }
@@ -2055,7 +2058,7 @@ pub const NativeConnection = struct {
                     const is_uni = (sf.stream_id & 0x02) != 0;
                     if (is_uni) {
                         try self.processPeerUniStream(sf.stream_id, st.?);
-                        if (self.state == .closing) return unprotect_res.consumed_bytes;
+                        if (self.gate.state == .closing) return unprotect_res.consumed_bytes;
                     } else {
                         // 客户端发起的双向业务请求流 (stream_id = 0, 4, 8...)
                         if (!st.?.response_sent and (st.?.fin_received or st.?.getRxData().len > 0)) {
@@ -2276,7 +2279,7 @@ test "connection: peer CID switch rebuilds queued ledger packets and preserves A
     conn.app_space.largest_rx_pn = 4;
     conn.app_space.ack_needed = false;
     try conn.onNewConnectionId(.{ .sequence = 1, .retire_prior_to = 1, .connection_id = "client02", .reset_token = [_]u8{1} ** 16 });
-    try testing.expectEqual(@as(usize, 0), conn.tx_count);
+    try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
     try testing.expect(conn.app_space.ack_needed);
     try testing.expect(conn.dcid.eql(ConnectionId.init("client02")));
     try testing.expectEqual(id, conn.retransmit_ledger.select(.application, false).?.id);
@@ -2341,7 +2344,7 @@ test "connection: NativeConnection Client Initial ingestion produces Server Init
     );
     defer conn.deinit();
 
-    try testing.expectEqual(ConnectionState.initial, conn.state);
+    try testing.expectEqual(ConnectionState.initial, conn.gate.state);
 
     // 客户端生成包含 CRYPTO 帧的 Client Initial 数据报
     var client_sec = try crypto.deriveInitialKeys(prov, client_dcid);
@@ -2372,12 +2375,12 @@ test "connection: NativeConnection Client Initial ingestion produces Server Init
 
     // 服务端接收数据报
     try conn.ingestDatagram(wire_pkt[0..wire_len], 1001);
-    try testing.expectEqual(ConnectionState.initial, conn.state);
+    try testing.expectEqual(ConnectionState.initial, conn.gate.state);
     @memset(wire_pkt[wire_len..], 0);
     try conn.ingestDatagram(&wire_pkt, 1002);
 
     // 验证状态推进至 handshaking
-    try testing.expectEqual(ConnectionState.handshaking, conn.state);
+    try testing.expectEqual(ConnectionState.handshaking, conn.gate.state);
 
     // 验证待发送队列中已生成 Server Initial 响应报文
     const resp_pkt = conn.popPendingTx();
@@ -2473,11 +2476,11 @@ test "connection: NativeConnection Coalesced Packet, Steady-State ACK & PTO Prob
 
     // 服务端摄入合并报文，验证循环解包不发生截断且正确消费
     try conn.ingestDatagram(coalesced_dgram[0..1200], 1005);
-    try testing.expect(conn.bytes_received == 1200);
-    try testing.expect(conn.tx_count > 0);
+    try testing.expect(conn.gate.bytes_received == 1200);
+    try testing.expect(conn.gate.tx_count > 0);
 
     // 2. 测试稳态 1-RTT ACK 进数据路径更新 RTT 与 PTO
-    conn.state = .established;
+    conn.gate.state = .established;
     const test_key = [_]u8{0x55} ** 16;
     const test_iv = [_]u8{0x66} ** 12;
     const test_hp = [_]u8{0x77} ** 16;
@@ -2528,13 +2531,13 @@ test "connection: NativeConnection Coalesced Packet, Steady-State ACK & PTO Prob
     try testing.expectEqual(@as(?u64, null), conn.pto_deadline);
 
     // 3. 验证稳态 PTO 超时并触发 PING 探针发包
-    const prev_tx_count = conn.tx_count;
+    const prev_tx_count = conn.gate.tx_count;
     conn.handleTimeout(1050);
-    try testing.expect(conn.tx_count == prev_tx_count + 1);
+    try testing.expect(conn.gate.tx_count == prev_tx_count + 1);
 
     // 4. 验证本地主动 CONNECTION_CLOSE 进入 closing
     conn.close(0x0a, "Test Close");
-    try testing.expectEqual(ConnectionState.closing, conn.state);
+    try testing.expectEqual(ConnectionState.closing, conn.gate.state);
     try testing.expect(conn.draining_deadline != null);
 }
 
@@ -2559,7 +2562,7 @@ test "connection: NativeConnection Large Data Packetizer, HTTP3 Uni Control Stre
     );
     defer conn.deinit();
 
-    conn.state = .established;
+    conn.gate.state = .established;
     const test_key = [_]u8{0x33} ** 16;
     const test_iv = [_]u8{0x44} ** 12;
     const test_hp = [_]u8{0x55} ** 16;
@@ -2577,7 +2580,7 @@ test "connection: NativeConnection Large Data Packetizer, HTTP3 Uni Control Stre
     @memset(&large_body, 'A');
     try conn.sendStreamData(0, &large_body, true);
     // 验证出站队列中已生成多个分块报文（3000 / 1200 = 3 chunks）
-    try testing.expect(conn.tx_count >= 3);
+    try testing.expect(conn.gate.tx_count >= 3);
 
     // 2. 测试 HTTP/3 客户端单向控制流 (Stream 2) SETTINGS 帧的解析
     var ctrl_init_buf = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
@@ -2642,6 +2645,11 @@ test "connection: NativeConnection Large Data Packetizer, HTTP3 Uni Control Stre
     try testing.expectEqual(congestion.CongestionState.recovery, conn.congestion_ctrl.state);
 }
 
+comptime {
+    std.debug.assert(@sizeOf(TxFastGate) == 64);
+    std.debug.assert(@alignOf(TxFastGate) == 8);
+}
+
 test "connection: pending queue never overwrites and local close waits for capacity" {
     const testing = std.testing;
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
@@ -2656,15 +2664,15 @@ test "connection: pending queue never overwrites and local close waits for capac
     try testing.expectError(error.WouldBlock, conn.reservePendingTxSlot());
     try testing.expectEqual(@as(u8, 0), conn.peekPendingTx().?.data[0]);
     conn.close(0, "closing");
-    try testing.expectEqual(ConnectionState.closing, conn.state);
+    try testing.expectEqual(ConnectionState.closing, conn.gate.state);
     try testing.expect(conn.close_pending);
-    try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.tx_count);
+    try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.gate.tx_count);
     _ = conn.popPendingTx();
     try testing.expect(!conn.close_pending);
-    try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.tx_count);
+    try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.gate.tx_count);
     conn.onPeerClose();
-    try testing.expectEqual(ConnectionState.draining, conn.state);
-    try testing.expectEqual(@as(usize, 0), conn.tx_count);
+    try testing.expectEqual(ConnectionState.draining, conn.gate.state);
+    try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
     try testing.expectEqual(@as(?u64, null), conn.pto_deadline);
 }
 
@@ -2680,14 +2688,14 @@ test "connection: HTTP3 response remains owned across queue refill" {
     conn.app_space.crypto_keys.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
     conn.app_space.crypto_keys.tx_hp = try prov.hpCreate(&hp);
     @memcpy(&conn.app_space.crypto_keys.tx_iv, &iv);
-    conn.state = .established;
+    conn.gate.state = .established;
     const body = try testing.allocator.alloc(u8, 11 * 1200);
     defer testing.allocator.free(body);
     @memset(body, 'x');
     try conn.queueResponse(0, body);
     // queueResponse 仅入队；出站由包末/引擎驱动的统一 flush 点执行（回收与帧处理指针隔离）。
     conn.flushResponses();
-    try testing.expectEqual(@as(usize, MAX_PENDING_TX - 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, MAX_PENDING_TX - 1), conn.gate.tx_count);
     try testing.expectEqual(@as(usize, 1), conn.pending_responses.count());
     var sent: usize = 0;
     while (conn.popPendingTx()) |_| {
@@ -2787,7 +2795,7 @@ test "connection: encrypted Initial CRYPTO fragments call TLS provider once" {
     try testing.expectEqual(@as(usize, 0), mock.calls);
     try Send.fragment(conn, &client_keys, prov, dcid, scid, 2, 3, message[3..6]);
     try testing.expectEqual(@as(usize, 1), mock.calls);
-    try testing.expectEqual(ConnectionState.handshaking, conn.state);
+    try testing.expectEqual(ConnectionState.handshaking, conn.gate.state);
     try Send.fragment(conn, &client_keys, prov, dcid, scid, 3, 6, message[6..]);
     try testing.expectEqual(@as(usize, 1), mock.calls);
     conn.deinit();
@@ -2799,10 +2807,10 @@ test "connection: CRYPTO loss retransmits with a new packet number and late ACK 
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server01"), ConnectionId.init("client01"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 100, .cubic);
     defer conn.deinit();
-    conn.state = .handshaking;
+    conn.gate.state = .handshaking;
     _ = try conn.retransmit_ledger.add(.{ .crypto = {} }, .initial, 0, "hello");
     conn.flushCrypto();
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     try testing.expectEqual(@as(u64, 0), conn.peekPendingTx().?.pn);
     conn.consumePendingTxAt(100);
     try testing.expect(conn.retransmit_ledger.select(.initial, false) == null);
@@ -2812,7 +2820,7 @@ test "connection: CRYPTO loss retransmits with a new packet number and late ACK 
     try conn.initial_sent.onPacketSent(.{ .packet_number = 3, .time_sent_ns = 110, .bytes_sent = 10 });
     conn.last_activity_ts = 120;
     try conn.onAck(&conn.initial_space, &conn.initial_sent, .{ .largest_acknowledged = 3, .ack_delay = 0, .first_ack_range = 0 });
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     try testing.expectEqual(@as(u64, 4), conn.peekPendingTx().?.pn);
     try conn.onAck(&conn.initial_space, &conn.initial_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
@@ -2825,7 +2833,7 @@ test "connection: CRYPTO PTO copies an in-flight range and queue saturation defe
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const conn = try NativeConnection.init(testing.allocator, ConnectionId.init("server02"), ConnectionId.init("client02"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 100, .cubic);
     defer conn.deinit();
-    conn.state = .handshaking;
+    conn.gate.state = .handshaking;
     _ = try conn.retransmit_ledger.add(.{ .crypto = {} }, .initial, 0, "hello");
     conn.flushCrypto();
     try testing.expectEqual(@as(usize, 1200), conn.peekPendingTx().?.len);
@@ -2835,13 +2843,13 @@ test "connection: CRYPTO PTO copies an in-flight range and queue saturation defe
         slot.pn = @intCast(i);
     }
     conn.handleTimeout(200);
-    try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.tx_count);
+    try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.gate.tx_count);
     // Drop the synthetic queue without sending it; the in-flight range remains.
-    conn.tx_count = 0;
-    conn.tx_head = 0;
-    conn.tx_tail = 0;
+    conn.gate.tx_count = 0;
+    conn.gate.tx_head = 0;
+    conn.gate.tx_tail = 0;
     conn.handleTimeout(300);
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     try testing.expectEqual(@as(u64, 1), conn.peekPendingTx().?.pn);
     var secrets = try crypto.deriveInitialKeys(provider.provider(), conn.original_dcid);
     defer secrets.secureClear();
@@ -2869,7 +2877,7 @@ test "connection: CRYPTO capacity failure and close release queued reservations"
         _ = try conn.retransmit_ledger.add(.{ .crypto = {} }, .handshake, 0, "occupied");
         break :blk conn.processClientHelloAndReply("hello");
     });
-    try testing.expectEqual(ConnectionState.closing, conn.state);
+    try testing.expectEqual(ConnectionState.closing, conn.gate.state);
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
 }
 
@@ -2880,12 +2888,12 @@ test "connection: CRYPTO copy exhaustion closes instead of stalling" {
     defer conn.deinit();
     conn.retransmit_ledger.deinit();
     conn.retransmit_ledger = try retransmit.Ledger.init(testing.allocator, 1, 1, 1024);
-    conn.state = .handshaking;
+    conn.gate.state = .handshaking;
     _ = try conn.retransmit_ledger.add(.{ .crypto = {} }, .initial, 0, "hello");
     conn.flushCrypto();
     conn.consumePendingTxAt(100);
     conn.handleTimeout(200);
-    try testing.expectEqual(ConnectionState.closing, conn.state);
+    try testing.expectEqual(ConnectionState.closing, conn.gate.state);
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
 }
 
@@ -2898,7 +2906,7 @@ fn testStreamConnection(allocator: std.mem.Allocator, prov: cp.CryptoProvider) !
     conn.app_space.crypto_keys.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
     conn.app_space.crypto_keys.tx_hp = try prov.hpCreate(&hp);
     @memcpy(&conn.app_space.crypto_keys.tx_iv, &iv);
-    conn.state = .established;
+    conn.gate.state = .established;
     return conn;
 }
 
@@ -3022,7 +3030,7 @@ test "connection: application ACK is emitted for data but does not acknowledge a
     var wire: [128]u8 = undefined;
     const first_len = try crypto.protectShortPacket(prov, &client, conn.scid, 0, 2, &.{ 1, 0 }, &wire);
     try conn.ingestDatagram(wire[0..first_len], 110);
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     const outgoing = conn.peekPendingTx().?;
     try testing.expect(!outgoing.ack_eliciting);
     try testing.expect(!outgoing.tracked);
@@ -3036,7 +3044,7 @@ test "connection: application ACK is emitted for data but does not acknowledge a
     const ack_len = try FrameWriter.writeAck(&ack, 0, 0, 0);
     const ack_wire = try crypto.protectShortPacket(prov, &client, conn.scid, 1, 2, ack[0..ack_len], &wire);
     try conn.ingestDatagram(wire[0..ack_wire], 130);
-    try testing.expectEqual(@as(usize, 0), conn.tx_count);
+    try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
 }
 
 test "connection: invalid HTTP3 frame closes with application error" {
@@ -3071,7 +3079,7 @@ test "connection: invalid HTTP3 frame closes with application error" {
         var wire: [256]u8 = undefined;
         const wire_len = try crypto.protectShortPacket(prov, &client, conn.scid, 0, 2, payload[0..payload_len], &wire);
         try conn.ingestDatagram(wire[0..wire_len], 110);
-        try testing.expectEqual(ConnectionState.closing, conn.state);
+        try testing.expectEqual(ConnectionState.closing, conn.gate.state);
         const outgoing = conn.peekPendingTx().?;
         var response = outgoing.data;
         var plain: [1500]u8 = undefined;
@@ -3108,10 +3116,10 @@ test "connection: malformed HTTP3 message resets only its stream and retries res
     var wire: [256]u8 = undefined;
     const wire_len = try crypto.protectShortPacket(prov, &client, conn.scid, 0, 2, payload[0..payload_len], &wire);
     try conn.ingestDatagram(wire[0..wire_len], 110);
-    try testing.expectEqual(ConnectionState.established, conn.state);
+    try testing.expectEqual(ConnectionState.established, conn.gate.state);
     try testing.expectEqual(@as(u64, 4), conn.data_consumed);
     try testing.expectError(error.StreamAlreadyFinished, conn.sendStreamData(0, "x", false));
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     conn.consumePendingTxAt(120);
     conn.handleTimeout(200);
     const outgoing = conn.peekPendingTx().?;
@@ -3140,7 +3148,7 @@ test "connection: message reset waits for retransmission ledger capacity" {
     try testing.expectEqual(@as(usize, 1), conn.pending_message_resets.count());
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
     try testing.expectEqual(@as(usize, 0), conn.pending_message_resets.count());
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
 }
 
 test "connection: consumed connection credit is sent and survives a lost update" {
@@ -3153,7 +3161,7 @@ test "connection: consumed connection credit is sent and survives a lost update"
     conn.data_consumed = window / 2;
     conn.flushRetransmissions();
     try testing.expectEqual(@as(u64, window + window / 2), conn.max_data_local);
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     conn.consumePendingTxAt(100);
     conn.handleTimeout(200);
     const pkt = conn.peekPendingTx().?;
@@ -3191,7 +3199,7 @@ test "connection: connection credit retries after ledger backpressure clears" {
     try testing.expectEqual(@as(u64, window), conn.max_data_local);
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
     try testing.expectEqual(@as(u64, window + window / 2), conn.max_data_local);
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
 }
 
 test "connection: stream credit waits for application consumption and retries on backpressure" {
@@ -3246,7 +3254,7 @@ test "connection: STREAM loss and late ACK preserve offsets and release reservat
     for (0..4) |i| conn.consumePendingTxAt(100 + i);
     conn.last_activity_ts = 104;
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 3, .ack_delay = 0, .first_ack_range = 0 });
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     try testing.expectEqual(@as(u64, 4), conn.peekPendingTx().?.pn);
     try testing.expectEqual(@as(u64, 4), conn.data_sent);
     try testing.expectEqual(@as(u64, 1), conn.stream_tx_offsets.get(0).?);
@@ -3290,7 +3298,7 @@ test "connection: STREAM admission rolls back allocation failure and enforces ca
     try testing.expectEqual(@as(u64, 0), conn.data_sent);
     try testing.expect(conn.stream_tx_offsets.get(0) == null);
     try testing.expect(!conn.stream_tx_finished.contains(0));
-    try testing.expectEqual(@as(usize, 0), conn.tx_count);
+    try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
     conn.retransmit_ledger.allocator = testing.allocator;
     conn.retransmit_ledger.max_payload_bytes = 1200;
     try testing.expectError(error.WouldBlock, conn.sendStreamData(0, &body, true));
@@ -3307,7 +3315,7 @@ test "connection: STREAM FIN-only PTO and close cleanup" {
     try testing.expectError(error.StreamAlreadyFinished, conn.sendStreamData(0, "", true));
     conn.consumePendingTxAt(100);
     conn.handleTimeout(200);
-    try testing.expectEqual(@as(usize, 1), conn.tx_count);
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
     try testing.expectEqual(@as(u64, 1), conn.peekPendingTx().?.pn);
     try testing.expectEqual(@as(u64, 0), conn.data_sent);
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
@@ -3331,7 +3339,7 @@ test "connection: STREAM packet construction failure rolls back every accepted r
     var body: [1201]u8 = undefined;
     @memset(&body, 'b');
     try testing.expectError(error.KeyNotAvailable, conn.sendStreamData(0, &body, true));
-    try testing.expectEqual(@as(usize, 0), conn.tx_count);
+    try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
     try testing.expectEqual(@as(u64, 0), conn.app_space.next_tx_pn);
     try testing.expect(conn.app_space.ack_needed);
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
@@ -3362,7 +3370,7 @@ test "connection: peer control consumes split frames and detects duplicate qpack
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
     defer conn.deinit();
-    conn.state = .established;
+    conn.gate.state = .established;
     const ctrl = try Stream.init(a, 2);
     try conn.streams.put(a, 2, ctrl);
     // SETTINGS frame split at every byte, followed by an unknown frame whose
@@ -3384,7 +3392,7 @@ test "connection: peer control consumes split frames and detects duplicate qpack
     try conn.streams.put(a, 10, duplicate);
     try duplicate.ingestRxDataAtOffset(0, &.{2}, false);
     try conn.processPeerUniStream(10, duplicate);
-    try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+    try std.testing.expectEqual(@TypeOf(conn.gate.state).closing, conn.gate.state);
 }
 
 test "connection: peer qpack decoder FIN closes the connection" {
@@ -3392,12 +3400,12 @@ test "connection: peer qpack decoder FIN closes the connection" {
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
     defer conn.deinit();
-    conn.state = .established;
+    conn.gate.state = .established;
     const stream = try Stream.init(a, 2);
     try conn.streams.put(a, 2, stream);
     try stream.ingestRxDataAtOffset(0, &.{3}, true);
     try conn.processPeerUniStream(2, stream);
-    try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+    try std.testing.expectEqual(@TypeOf(conn.gate.state).closing, conn.gate.state);
 }
 
 test "connection: zero capacity QPACK instructions are validated incrementally" {
@@ -3405,7 +3413,7 @@ test "connection: zero capacity QPACK instructions are validated incrementally" 
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
     defer conn.deinit();
-    conn.state = .established;
+    conn.gate.state = .established;
     const enc = try Stream.init(a, 2);
     try conn.streams.put(a, 2, enc);
     // A non-minimal QUIC stream type split across packets, then capacity 0.
@@ -3428,7 +3436,7 @@ test "connection: zero capacity QPACK instructions are validated incrementally" 
     // Nonzero capacity is rejected immediately, without waiting for the integer.
     try enc.ingestRxDataAtOffset(3, &.{0x3f}, false);
     try conn.processPeerUniStream(2, enc);
-    try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+    try std.testing.expectEqual(@TypeOf(conn.gate.state).closing, conn.gate.state);
     try std.testing.expectEqual(@as(u8, 0x1d), conn.close_payload[0]);
     try std.testing.expectEqual(@as(u8, 0x42), conn.close_payload[1]);
     try std.testing.expectEqual(@as(u8, 0x01), conn.close_payload[2]);
@@ -3439,12 +3447,12 @@ test "connection: zero capacity QPACK rejects invalid decoder acknowledgments" {
     var provider = cp.DefaultCryptoProvider.init(a);
     const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
     defer conn.deinit();
-    conn.state = .established;
+    conn.gate.state = .established;
     const dec = try Stream.init(a, 2);
     try conn.streams.put(a, 2, dec);
     try dec.ingestRxDataAtOffset(0, &.{ 3, 0x80 }, false);
     try conn.processPeerUniStream(2, dec);
-    try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+    try std.testing.expectEqual(@TypeOf(conn.gate.state).closing, conn.gate.state);
     try std.testing.expectEqual(@as(u8, 0x42), conn.close_payload[1]);
     try std.testing.expectEqual(@as(u8, 0x02), conn.close_payload[2]);
 }
@@ -3455,12 +3463,12 @@ test "connection: zero capacity QPACK rejects inserts and decoder increments" {
         var provider = cp.DefaultCryptoProvider.init(a);
         const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .cubic);
         defer conn.deinit();
-        conn.state = .established;
+        conn.gate.state = .established;
         const stream = try Stream.init(a, 2);
         try conn.streams.put(a, 2, stream);
         try stream.ingestRxDataAtOffset(0, case[0..2], false);
         try conn.processPeerUniStream(2, stream);
-        try std.testing.expectEqual(@TypeOf(conn.state).closing, conn.state);
+        try std.testing.expectEqual(@TypeOf(conn.gate.state).closing, conn.gate.state);
         try std.testing.expectEqual(case[2], conn.close_payload[2]);
     }
 }

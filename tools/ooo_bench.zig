@@ -84,8 +84,8 @@ pub fn main() !void {
     const iv2 = [_]u8{0x55} ** 12;
     const hp2 = [_]u8{0x66} ** 16;
 
-    sender.state = .established;
-    receiver.state = .established;
+    sender.gate.state = .established;
+    receiver.gate.state = .established;
     sender.app_space.crypto_keys.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key1, &iv1);
     sender.app_space.crypto_keys.tx_hp = try prov.hpCreate(&hp1);
     @memcpy(&sender.app_space.crypto_keys.tx_iv, &iv1);
