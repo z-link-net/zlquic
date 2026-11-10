@@ -23,6 +23,7 @@ const http3_server = @import("../../http3/server.zig");
 const h3_adapter = @import("h3_adapter.zig");
 const transport_params = @import("transport_params.zig");
 const key_update = @import("key_update.zig");
+const trans_p = @import("../../transport_provider.zig");
 pub const recovery = @import("recovery.zig");
 pub const congestion = @import("congestion.zig");
 pub const QuicConfig = @import("../../config.zig").QuicConfig;
@@ -544,6 +545,17 @@ pub const NativeConnection = struct {
         } else {
             stream.deinit();
         }
+    }
+
+    /// 零拷贝校验入站 UDP 数据报对端地址与当前连接是否完全一致
+    pub inline fn matchesDatagram(self: *const NativeConnection, dgram: trans_p.UdpDatagram) bool {
+        if (dgram.remote_addr) |ra| return self.remote_addr.eql(ra);
+        if (self.remote_addr.port != dgram.remote_port) return false;
+        if (self.remote_addr.family != dgram.remote_family) return false;
+        return switch (self.remote_addr.family) {
+            .ipv4 => self.remote_addr.ip == dgram.remote_ip,
+            .ipv6 => std.mem.eql(u8, &self.remote_addr.ip6, &dgram.remote_ip6),
+        };
     }
 
     /// 查看队首待发送数据报（零拷贝只读借用指针）

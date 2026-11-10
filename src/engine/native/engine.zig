@@ -40,7 +40,6 @@ pub const NativeQuicEngine = struct {
     // 连接表（支持 ConnectionIdWyhash）
     connections: std.HashMap(trait.ConnectionId, *NativeConnection, trait.ConnectionIdContext, std.hash_map.default_max_load_percentage),
     active_conns: std.ArrayListUnmanaged(*NativeConnection) = .{ .items = &.{}, .capacity = 0 },
-    created_at: std.AutoHashMapUnmanaged(*NativeConnection, u64) = .{},
     tx_pending_conns: std.ArrayListUnmanaged(*NativeConnection) = .{ .items = &.{}, .capacity = 0 },
     // pollTransmit borrows queued packets until onTxCommitted reports the
     // accepted prefix. Keep the connection for each offered datagram.
@@ -122,7 +121,6 @@ pub const NativeQuicEngine = struct {
             }
         }
         self.connections.deinit();
-        self.created_at.deinit(self.allocator);
         self.active_conns.deinit(self.allocator);
         self.tx_pending_conns.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -225,18 +223,16 @@ pub const NativeQuicEngine = struct {
                     errdefer new_conn.deinit();
                     try self.connections.ensureUnusedCapacity(2);
                     try self.active_conns.ensureUnusedCapacity(self.allocator, 1);
-                    try self.created_at.ensureUnusedCapacity(self.allocator, 1);
                     self.connections.putAssumeCapacity(server_scid, new_conn);
                     self.connections.putAssumeCapacity(lh.dcid, new_conn);
                     self.active_conns.appendAssumeCapacity(new_conn);
-                    self.created_at.putAssumeCapacity(new_conn, now_ts);
                     self.earliest_expiry = @min(self.earliest_expiry, self.connectionDeadline(new_conn));
 
                     conn_opt = new_conn;
                 }
 
                 if (conn_opt) |conn| {
-                    if (!conn.remote_addr.eql(dgram.toRemoteAddr())) continue;
+                    if (!conn.matchesDatagram(dgram)) continue;
                     conn.ingestDatagram(dgram.data, now_ts) catch |err| {
                         std.log.warn("ingestDatagram failed: {}", .{err});
                         closeForIngestError(conn, err);
@@ -263,7 +259,7 @@ pub const NativeQuicEngine = struct {
                 const dcid = trait.ConnectionId.init(dcid_slice);
 
                 if (self.connections.get(dcid)) |conn| {
-                    if (!conn.remote_addr.eql(dgram.toRemoteAddr())) continue;
+                    if (!conn.matchesDatagram(dgram)) continue;
                     conn.ingestDatagram(dgram.data, now_ts) catch |err| {
                         std.log.warn("ingestDatagram short packet failed: {}", .{err});
                         closeForIngestError(conn, err);
@@ -517,7 +513,7 @@ pub const NativeQuicEngine = struct {
     fn connectionDeadline(self: *const NativeQuicEngine, conn: *const NativeConnection) u64 {
         var deadline: u64 = std.math.maxInt(u64);
         if (conn.gate.state == .initial or conn.gate.state == .handshaking) {
-            if (self.created_at.get(@constCast(conn))) |created| deadline = created +| (self.config.handshake_timeout_ms *| std.time.ns_per_ms);
+            deadline = conn.created_at_ts +| (self.config.handshake_timeout_ms *| std.time.ns_per_ms);
         }
         const local_idle = self.config.idle_timeout_ms;
         const peer_idle = conn.peer_idle_timeout_ms;
@@ -678,18 +674,20 @@ pub const NativeQuicEngine = struct {
     }
 
     fn removeConnection(self: *NativeQuicEngine, conn: *NativeConnection) void {
-        _ = self.created_at.remove(conn);
         if (self.connections.get(conn.scid)) |entry| {
             if (entry == conn) _ = self.connections.remove(conn.scid);
         }
         if (self.connections.get(conn.original_dcid)) |entry| {
             if (entry == conn) _ = self.connections.remove(conn.original_dcid);
         }
-        for (self.tx_pending_conns.items, 0..) |entry, idx| {
-            if (entry == conn) {
-                _ = self.tx_pending_conns.swapRemove(idx);
-                break;
+        if (conn.gate.in_tx_pending) {
+            for (self.tx_pending_conns.items, 0..) |entry, idx| {
+                if (entry == conn) {
+                    _ = self.tx_pending_conns.swapRemove(idx);
+                    break;
+                }
             }
+            conn.gate.in_tx_pending = false;
         }
         for (self.active_conns.items, 0..) |entry, idx| {
             if (entry == conn) {
@@ -1230,7 +1228,7 @@ test "engine: native admission limits and handshake lifetime" {
     const conn = try NativeConnection.init(testing.allocator, cid, trait.ConnectionId.init("peer0001"), .{}, engine.crypto_prov, null, null, 10, .cubic);
     try engine.connections.put(cid, conn);
     try engine.active_conns.append(testing.allocator, conn);
-    try engine.created_at.put(testing.allocator, conn, 10);
+    conn.created_at_ts = 10;
     engine.config.idle_timeout_ms = 9000;
     conn.peer_idle_timeout_ms = 5000;
     try testing.expectEqual(@as(u64, 10 + 5 * std.time.ns_per_s), engine.connectionDeadline(conn));
