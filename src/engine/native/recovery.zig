@@ -182,13 +182,13 @@ pub const SentPacket = struct {
 pub const MAX_TRACKED_PACKETS: usize = @import("build_options").native_tracked_packets;
 
 pub const SentPacketTracker = struct {
-    slots: [MAX_TRACKED_PACKETS]?SentPacket = [_]?SentPacket{null} ** MAX_TRACKED_PACKETS,
+    bytes_in_flight: usize = 0,
+    count: usize = 0,
     head: usize = 0,
     tail: usize = 0,
-    count: usize = 0,
-    bytes_in_flight: usize = 0,
     largest_acked: ?u64 = null,
     loss_time: ?u64 = null,
+    slots: [MAX_TRACKED_PACKETS]?SentPacket = [_]?SentPacket{null} ** MAX_TRACKED_PACKETS,
     retired_probes: [MAX_TRACKED_PACKETS]?SentPacket = [_]?SentPacket{null} ** MAX_TRACKED_PACKETS,
 
     pub fn onPacketSent(self: *SentPacketTracker, pkt: SentPacket) !void {

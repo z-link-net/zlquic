@@ -331,6 +331,17 @@ const StreamPool = struct {
 };
 
 pub const NativeConnection = struct {
+    // 关键快速发送与门控状态（对齐在首个 Cache Line，使 v2PollTransmit 零跨行加载）
+    tx_count: usize = 0,
+    tx_head: usize = 0,
+    tx_tail: usize = 0,
+    next_pacing_ts: u64 = 0,
+    in_tx_pending: bool = false,
+    address_validated: bool = false,
+    state: ConnectionState = .initial,
+    bytes_sent: u64 = 0,
+    bytes_received: u64 = 0,
+
     allocator: std.mem.Allocator,
     crypto_prov: cp.CryptoProvider,
     config: QuicConfig = .{},
@@ -351,7 +362,6 @@ pub const NativeConnection = struct {
     active_peer_cid_sequence: u64 = 0,
     peer_cids: std.ArrayListUnmanaged(PeerConnectionId) = .{ .items = &.{}, .capacity = 0 },
     remote_addr: RemoteAddr,
-    state: ConnectionState = .initial,
 
     // 三大包号空间
     initial_space: PnSpace = .{},
@@ -360,13 +370,13 @@ pub const NativeConnection = struct {
     app_key_update: ?key_update.KeyUpdate = null,
     old_key_deadline: ?u64 = null,
 
-    // RFC 9002 丢包恢复与拥塞控制
-    rtt: recovery.RttEstimator = .{},
-    retransmit_ledger: retransmit.Ledger,
-    initial_sent: recovery.SentPacketTracker = .{},
-    handshake_sent: recovery.SentPacketTracker = .{},
-    app_sent: recovery.SentPacketTracker = .{},
+    // RFC 9002 丢包恢复与拥塞控制（按高频热度紧凑排列）
     congestion_ctrl: congestion.CongestionController = congestion.CongestionController.init(.cubic, 1200),
+    app_sent: recovery.SentPacketTracker = .{},
+    rtt: recovery.RttEstimator = .{},
+    handshake_sent: recovery.SentPacketTracker = .{},
+    initial_sent: recovery.SentPacketTracker = .{},
+    retransmit_ledger: retransmit.Ledger,
 
     // 流量控制 (RFC 9000 §4)
     max_data_local: u64 = 16 * 1024 * 1024, // 16MB 初始接收窗口
@@ -407,16 +417,10 @@ pub const NativeConnection = struct {
     // 统计与时间
     created_at_ts: u64,
     last_activity_ts: u64,
-    bytes_received: u64 = 0,
-    bytes_sent: u64 = 0,
-    address_validated: bool = false,
     rx_datagram_ts: u64 = 0,
     handshake_done_pending: bool = false,
     h3_control_pending: bool = false,
     pto_deadline: ?u64 = null,
-    /// 起搏自时钟下一可发时刻（RFC 9002 §7.3 Pacing）。仅由 engine.v2PollTransmit
-    /// 在 established 连接 app 空间数据派发时读写，0 表示尚未对齐。
-    next_pacing_ts: u64 = 0,
 
     // TLS 握手状态句柄（用于 processClientFinished）
     tls_state: ?*anyopaque = null,
@@ -444,10 +448,6 @@ pub const NativeConnection = struct {
 
     // 零堆分配固定循环出站队列
     pending_tx: [MAX_PENDING_TX]PendingTxPacket = undefined,
-    tx_head: usize = 0,
-    tx_tail: usize = 0,
-    tx_count: usize = 0,
-    in_tx_pending: bool = false,
     pto_count: u32 = 0,
 
     pub fn init(
