@@ -567,8 +567,8 @@ pub const NativeConnection = struct {
         return true;
     }
 
-    /// 确认消费队首数据报，推进队列游标（零拷贝出队）
-    pub fn consumePendingTxAt(self: *NativeConnection, now_ts: u64) void {
+    /// 确认消费队首数据报，推进队列游标（内部核心，供单包或批量消费）
+    pub fn consumePendingTxPacket(self: *NativeConnection, now_ts: u64) void {
         if (self.tx_count == 0) return;
         const pkt = &self.pending_tx[self.tx_head];
         const history = switch (pkt.space) {
@@ -608,12 +608,22 @@ pub const NativeConnection = struct {
         self.bytes_sent += pkt.len;
         self.tx_head = (self.tx_head + 1) % MAX_PENDING_TX;
         self.tx_count -= 1;
+    }
+
+    /// 批量消费后按需刷新重传队列、关闭请求与待回响应
+    pub fn postTxFlush(self: *NativeConnection) void {
         if (self.state == .handshaking or self.state == .established) self.flushRetransmissions();
         if (self.close_pending) self.tryQueueClose();
         if (self.state == .established) self.flushResponses();
         if (self.state == .established) self.queueAppAck() catch {
             swallowed.note(.ack_queue);
         };
+    }
+
+    /// 确认消费队首数据报并立即冲刷（单包调用语义，兼容单包驱动与测试）
+    pub fn consumePendingTxAt(self: *NativeConnection, now_ts: u64) void {
+        self.consumePendingTxPacket(now_ts);
+        self.postTxFlush();
     }
 
     pub fn consumePendingTx(self: *NativeConnection) void {

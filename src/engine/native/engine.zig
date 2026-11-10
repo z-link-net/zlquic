@@ -426,6 +426,7 @@ pub const NativeQuicEngine = struct {
     fn v2OnTxCommitted(ctx: *anyopaque, committed_count: u32) void {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
         const accepted = @min(@as(usize, committed_count), self.tx_offered_count);
+        var last_conn: ?*NativeConnection = null;
         for (self.tx_offered[0..accepted]) |conn| {
             const pkt = conn.peekPendingTx().?;
             if (pkt.space == .app and pkt.tracked and conn.state == .established and conn.app_sent.bytes_in_flight > 0) {
@@ -435,8 +436,18 @@ pub const NativeQuicEngine = struct {
                     self.earliest_expiry = @min(self.earliest_expiry, conn.next_pacing_ts);
                 }
             }
-            conn.consumePendingTxAt(self.cached_ts);
-            if (conn.recoveryDeadline()) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
+            conn.consumePendingTxPacket(self.cached_ts);
+            if (conn != last_conn) {
+                if (last_conn) |c| {
+                    c.postTxFlush();
+                    if (c.recoveryDeadline()) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
+                }
+                last_conn = conn;
+            }
+        }
+        if (last_conn) |c| {
+            c.postTxFlush();
+            if (c.recoveryDeadline()) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
         }
         self.tx_offered_count = 0;
         self.packets_sent += accepted;

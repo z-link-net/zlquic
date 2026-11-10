@@ -716,7 +716,8 @@ pub const CongestionController = struct {
 
         // BDP = BtlBw * MinRTT；Target CWND = BDP * cwnd_gain
         const bdp_128: u128 = @as(u128, btlbw) * @as(u128, min_rtt) / std.time.ns_per_s;
-        const target_cwnd_f = @as(f64, @floatFromInt(bdp_128)) * self.bbr_cwnd_gain;
+        const bdp: u64 = @intCast(@min(bdp_128, std.math.maxInt(u64)));
+        const target_cwnd_f = @as(f64, @floatFromInt(bdp)) * self.bbr_cwnd_gain;
         var target_cwnd: usize = @intFromFloat(@max(
             @as(f64, @floatFromInt(min_cwnd)),
             target_cwnd_f,
