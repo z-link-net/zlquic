@@ -422,23 +422,17 @@ pub const NativeQuicEngine = struct {
         const accepted = @min(@as(usize, committed_count), self.tx_offered_count);
         for (self.tx_offered[0..accepted]) |conn| {
             const pkt = conn.peekPendingTx().?;
-            const interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
-            if (pkt.space == .app and pkt.tracked and conn.state == .established and conn.app_sent.bytes_in_flight > 0 and interval > 0) {
-                conn.next_pacing_ts = @max(conn.next_pacing_ts, self.cached_ts) +| interval;
-                self.earliest_expiry = @min(self.earliest_expiry, conn.next_pacing_ts);
+            if (pkt.space == .app and pkt.tracked and conn.state == .established and conn.app_sent.bytes_in_flight > 0) {
+                const interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
+                if (interval > 0) {
+                    conn.next_pacing_ts = @max(conn.next_pacing_ts, self.cached_ts) +| interval;
+                    self.earliest_expiry = @min(self.earliest_expiry, conn.next_pacing_ts);
+                }
             }
             conn.consumePendingTxAt(self.cached_ts);
             if (conn.recoveryDeadline()) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
         }
         self.tx_offered_count = 0;
-        var i: usize = 0;
-        while (i < self.tx_pending_conns.items.len) {
-            const conn = self.tx_pending_conns.items[i];
-            if (conn.tx_count == 0) {
-                conn.in_tx_pending = false;
-                _ = self.tx_pending_conns.swapRemove(i);
-            } else i += 1;
-        }
         self.packets_sent += accepted;
     }
 
