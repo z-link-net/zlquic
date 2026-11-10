@@ -102,6 +102,8 @@ pub const Ledger = struct {
     /// 空间分区条目计数（O(1) 预检快速门控，消除空空间 entries 全表线性扫描）
     space_entry_counts: [3]u32 = .{ 0, 0, 0 },
     ready_entry_counts: [3]u32 = .{ 0, 0, 0 },
+    /// 空间分区副本计数（O(1) 快速门控，消除无活动副本空间对 copies 全表的无效扫描）
+    space_copy_counts: [3]u32 = .{ 0, 0, 0 },
 
     /// Slot and byte limits bound memory, including retained lost copies.
     pub fn init(allocator: std.mem.Allocator, max_ranges: usize, max_copies: usize, max_payload_bytes: usize) !Ledger {
@@ -238,11 +240,10 @@ pub const Ledger = struct {
     }
 
     /// Roll back an entry that has not been reserved or sent.
+    /// P1-opt: 直接利用 entry 自身的副本链头 O(1) 判定，消灭 copies 全表扫描。
     pub fn removeUnsent(self: *Ledger, id: RangeId) !void {
-        if (self.find(id) == null) return error.UnknownRange;
-        for (self.copies) |copy| if (copy) |c| {
-            if (c.id == id) return error.RangeInUse;
-        };
+        const entry = self.find(id) orelse return error.UnknownRange;
+        if (entry.copy_index != null) return error.RangeInUse;
         self.remove(id);
     }
 
@@ -293,18 +294,21 @@ pub const Ledger = struct {
             self.releaseCopySlot(copy_index);
             return error.IdExhausted;
         }
-        const token = self.next_token;
-        self.next_token += 1;
+        // P1-opt: 预留令牌高 32 位编码槽位索引，代际复合消除 findReservationIndex 线性遍历
+        const token = makeId(copy_index, self.next_token);
+        self.next_token +%= 1;
         self.copies[copy_index] = .{ .id = id, .space = space, .packet = packet, .token = token, .state = .reserved, .loss_epoch = entry.loss_epoch, .probe = probe };
         const new_copy = optCopy(&self.copies[copy_index]).?;
         new_copy.next = entry.copy_index;
         entry.copy_index = copy_index;
         entry.reserved += 1;
+        self.space_copy_counts[@intFromEnum(space)] += 1;
         return .{ .token = token };
     }
 
     /// Release a redundant committed PTO copy without declaring data lost.
     pub fn retireProbe(self: *Ledger, space: Space, packet: u64) void {
+        if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
         for (self.copies, 0..) |copy, i| {
             const c = copy orelse continue;
             if (!c.probe or c.state != .sent or c.space != space or c.packet != packet) continue;
@@ -372,16 +376,21 @@ pub const Ledger = struct {
     }
 
     fn clearCopy(self: *Ledger, index: usize) void {
+        if (self.copies[index]) |c| {
+            self.space_copy_counts[@intFromEnum(c.space)] -= 1;
+        }
         self.copies[index] = null;
         self.releaseCopySlot(index);
     }
 
-    /// P1-opt: 预留令牌直接存在副本上，令牌查询仅扫副本一次（与旧实现同阶）；
-    /// 返回索引以便后续 O(1) 取回副本本体。
+    /// P1-opt: 预留令牌高 32 位编码槽位索引，代际直接寻址降为 O(1)。
     fn findReservationIndex(self: *Ledger, reservation_id: Reservation) ?usize {
-        for (self.copies, 0..) |copy, i| if (copy) |c| {
-            if (c.token == reservation_id.token and c.state == .reserved) return i;
-        };
+        const copy_index = idIndex(reservation_id.token);
+        if (copy_index < self.copies.len) {
+            if (self.copies[copy_index]) |c| {
+                if (c.token == reservation_id.token and c.state == .reserved) return copy_index;
+            }
+        }
         return null;
     }
 
@@ -389,6 +398,7 @@ pub const Ledger = struct {
     /// a later retransmission ready again after that loss was already handled.
     pub fn lost(self: *Ledger, space: Space, packet: u64) void {
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
+        if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
         for (self.copies) |*copy| if (copy.*) |*c| {
             if (c.space == space and c.packet == packet and c.state == .sent) {
                 c.state = .lost;
@@ -406,6 +416,7 @@ pub const Ledger = struct {
     /// ACKing any retained copy confirms the whole range, including after loss.
     pub fn ack(self: *Ledger, space: Space, packet: u64) void {
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
+        if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
         for (self.copies) |copy| if (copy) |c| {
             if (c.space == space and c.packet == packet and c.state != .reserved) self.remove(c.id);
         };
@@ -418,8 +429,9 @@ pub const Ledger = struct {
         for (ranges) |range| {
             if (range.low > range.high or range.high > MAX_VARINT) return error.InvalidAckRange;
         }
-        // O(1) 快速门控：当前空间无活动条目时直接返回，消除对 128 槽位的无效扫描
+        // O(1) 快速门控：当前空间无活动条目或无活动副本时直接返回，消除对 128~256 槽位的无效扫描
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
+        if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
         for (self.copies) |copy| if (copy) |c| {
             if (c.space != space or c.state == .reserved) continue;
             for (ranges) |range| {
@@ -449,6 +461,7 @@ pub const Ledger = struct {
         };
         self.space_entry_counts[@intFromEnum(space)] = 0;
         self.ready_entry_counts[@intFromEnum(space)] = 0;
+        self.space_copy_counts[@intFromEnum(space)] = 0;
     }
 
     /// P1-opt: id 自带槽位索引与代际，查找降为 O(1) 直接寻址。

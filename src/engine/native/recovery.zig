@@ -231,18 +231,12 @@ pub const SentPacketTracker = struct {
         acked_bytes: usize = 0,
         delivered_bytes: usize = 0,
         delivery: ?@import("congestion.zig").DeliverySnapshot = null,
-        acked_pns: [MAX_TRACKED_PACKETS]u64 = undefined,
-        acked_pn_count: usize = 0,
         lost_packets: u32 = 0,
         lost_bytes: usize = 0,
         lost_pns: [MAX_TRACKED_PACKETS]u64 = undefined,
         lost_pn_count: usize = 0,
         largest_lost_sent_time_ns: ?u64 = null,
         rtt_sample: ?u64 = null,
-
-        pub fn ackedPnSlice(self: *const AckProcessResult) []const u64 {
-            return self.acked_pns[0..self.acked_pn_count];
-        }
 
         pub fn lostPnSlice(self: *const AckProcessResult) []const u64 {
             return self.lost_pns[0..self.lost_pn_count];
@@ -331,8 +325,6 @@ pub const SentPacketTracker = struct {
                     }
                     res.acked_packets += 1;
                     res.acked_bytes += pkt.bytes_sent;
-                    res.acked_pns[res.acked_pn_count] = pkt.packet_number;
-                    res.acked_pn_count += 1;
                     if (pkt.in_flight) {
                         self.bytes_in_flight -|= pkt.bytes_sent;
                     }
