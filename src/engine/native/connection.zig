@@ -1113,7 +1113,10 @@ pub const NativeConnection = struct {
             self.allocator.free(owned);
             return error.ResponseTooLarge;
         }
-        const gop = try self.pending_responses.getOrPut(self.allocator, stream_id);
+        const gop = self.pending_responses.getOrPut(self.allocator, stream_id) catch |err| {
+            self.allocator.free(owned);
+            return err;
+        };
         if (gop.found_existing) {
             self.allocator.free(owned);
             return error.ResponseAlreadyQueued;
@@ -2721,6 +2724,19 @@ test "connection: pending queue never overwrites and local close waits for capac
     try testing.expectEqual(ConnectionState.draining, conn.gate.state);
     try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
     try testing.expectEqual(@as(?u64, null), conn.pto_deadline);
+}
+
+test "connection: full response queue releases transferred buffer" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+    for (0..PendingResponses.CAPACITY) |i| {
+        try conn.queueResponseStatic(@intCast(i * 4), "x");
+    }
+    const owned = try testing.allocator.dupe(u8, "dynamic");
+    try testing.expectError(error.StreamStateCapacity, conn.queueResponseOwned(1024, owned));
+    try testing.expectEqual(PendingResponses.CAPACITY, conn.pending_responses.count());
 }
 
 test "connection: HTTP3 response remains owned across queue refill" {

@@ -107,8 +107,6 @@ pub const Ledger = struct {
     space_copy_counts: [3]u32 = .{ 0, 0, 0 },
     /// 空间分区活动副本稀疏位图（每字 64 槽，消除对 copies 全表的 14KB 线性扫描）
     active_copies_by_space: [3][]u64,
-    /// 空间分区活动条目稀疏位图（每字 64 槽，使 select() 降为 O(1) 瞬时寻址）
-    ready_entries_by_space: [3][]u64,
 
     /// Slot and byte limits bound memory, including retained lost copies.
     pub fn init(allocator: std.mem.Allocator, max_ranges: usize, max_copies: usize, max_payload_bytes: usize) !Ledger {
@@ -123,19 +121,12 @@ pub const Ledger = struct {
         const entry_gen = try allocator.alloc(u64, max_ranges);
         errdefer allocator.free(entry_gen);
         const copy_words = if (max_copies == 0) 0 else (max_copies + 63) / 64;
-        const entry_words = if (max_ranges == 0) 0 else (max_ranges + 63) / 64;
         var active_copies_by_space: [3][]u64 = undefined;
-        var ready_entries_by_space: [3][]u64 = undefined;
         var inited_spaces: usize = 0;
-        errdefer for (0..inited_spaces) |s| {
-            allocator.free(active_copies_by_space[s]);
-            allocator.free(ready_entries_by_space[s]);
-        };
+        errdefer for (0..inited_spaces) |s| allocator.free(active_copies_by_space[s]);
         for (0..3) |s| {
             active_copies_by_space[s] = try allocator.alloc(u64, copy_words);
             @memset(active_copies_by_space[s], 0);
-            ready_entries_by_space[s] = try allocator.alloc(u64, entry_words);
-            @memset(ready_entries_by_space[s], 0);
             inited_spaces += 1;
         }
         @memset(entries, null);
@@ -158,7 +149,6 @@ pub const Ledger = struct {
             .free_copies = max_copies,
             .max_payload_bytes = max_payload_bytes,
             .active_copies_by_space = active_copies_by_space,
-            .ready_entries_by_space = ready_entries_by_space,
         };
     }
 
@@ -171,10 +161,7 @@ pub const Ledger = struct {
         self.allocator.free(self.entry_next);
         self.allocator.free(self.copy_next);
         self.allocator.free(self.entry_gen);
-        for (0..3) |s| {
-            self.allocator.free(self.active_copies_by_space[s]);
-            self.allocator.free(self.ready_entries_by_space[s]);
-        }
+        for (0..3) |s| self.allocator.free(self.active_copies_by_space[s]);
         self.* = undefined;
     }
 
@@ -256,6 +243,7 @@ pub const Ledger = struct {
         if (end > MAX_VARINT) return error.InvalidRange;
         if (payload.len > self.max_payload_bytes - self.payload_bytes) return error.PayloadLimit;
         const index = self.takeEntrySlot() orelse return error.RangeLimit;
+        errdefer self.releaseEntrySlot(index);
         const owned = if (owned_payload and payload.len > 0)
             try self.allocator.dupe(u8, payload)
         else
@@ -273,7 +261,6 @@ pub const Ledger = struct {
         };
         self.space_entry_counts[@intFromEnum(space)] += 1;
         self.ready_entry_counts[@intFromEnum(space)] += 1;
-        self.ready_entries_by_space[@intFromEnum(space)][index / 64] |= (@as(u64, 1) << @intCast(index % 64));
         self.payload_bytes += payload.len;
         return id;
     }
@@ -302,23 +289,6 @@ pub const Ledger = struct {
     pub fn select(self: *const Ledger, space: Space, probe: bool) ?Range {
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return null;
         if (!probe and self.ready_entry_counts[@intFromEnum(space)] == 0) return null;
-        if (!probe) {
-            // P1-opt: 稀疏位图 O(1) 极速跳过空槽，消灭全表线性遍历
-            const words = self.ready_entries_by_space[@intFromEnum(space)];
-            for (words, 0..) |w_init, w_idx| {
-                var w = w_init;
-                while (w != 0) {
-                    const bit = @ctz(w);
-                    const ei = w_idx * 64 + bit;
-                    w &= w -% 1;
-                    if (self.entries[ei]) |e| {
-                        if (e.reserved != 0) continue;
-                        return e.range;
-                    }
-                }
-            }
-            return null;
-        }
         for (self.entries) |entry| if (entry) |e| {
             if (e.range.space != space or (!probe and !e.ready)) continue;
             if (e.reserved != 0) continue;
@@ -428,8 +398,6 @@ pub const Ledger = struct {
             if (entry.ready) {
                 entry.ready = false;
                 self.ready_entry_counts[@intFromEnum(entry.range.space)] -= 1;
-                const ei = idIndex(slot.id);
-                self.ready_entries_by_space[@intFromEnum(entry.range.space)][ei / 64] &= ~(@as(u64, 1) << @intCast(ei % 64));
             }
         }
     }
@@ -498,8 +466,6 @@ pub const Ledger = struct {
                             if (!entry.ready) {
                                 entry.ready = true;
                                 self.ready_entry_counts[@intFromEnum(entry.range.space)] += 1;
-                                const ei = idIndex(c.id);
-                                self.ready_entries_by_space[@intFromEnum(entry.range.space)][ei / 64] |= (@as(u64, 1) << @intCast(ei % 64));
                             }
                             entry.loss_epoch +%= 1;
                         }
@@ -579,7 +545,6 @@ pub const Ledger = struct {
             }
         }
         @memset(self.active_copies_by_space[@intFromEnum(space)], 0);
-        @memset(self.ready_entries_by_space[@intFromEnum(space)], 0);
         self.space_entry_counts[@intFromEnum(space)] = 0;
         self.ready_entry_counts[@intFromEnum(space)] = 0;
         self.space_copy_counts[@intFromEnum(space)] = 0;
@@ -616,7 +581,6 @@ pub const Ledger = struct {
         if (self.entries[index] != null) {
             if (self.entries[index].?.ready) {
                 self.ready_entry_counts[@intFromEnum(entry_space)] -= 1;
-                self.ready_entries_by_space[@intFromEnum(entry_space)][index / 64] &= ~(@as(u64, 1) << @intCast(index % 64));
             }
             self.space_entry_counts[@intFromEnum(entry_space)] -= 1;
             self.releaseEntrySlot(index);
@@ -805,6 +769,20 @@ test "retransmit: getBorrowedPayload returns zero-copy slice and handles errors"
     try ledger.commit(res);
     ledger.ack(.initial, 1);
     try std.testing.expectError(error.UnknownReservation, ledger.getBorrowedPayload(res));
+}
+
+test "retransmit: allocation failure restores entry capacity" {
+    const testing = std.testing;
+    var ledger = try Ledger.init(testing.allocator, 1, 1, 128);
+    defer ledger.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    ledger.allocator = failing.allocator();
+    try testing.expectError(error.OutOfMemory, ledger.add(.{ .crypto = {} }, .initial, 0, "abc"));
+    ledger.allocator = testing.allocator;
+    try testing.expectEqual(@as(usize, 1), ledger.free_entries);
+    const id = try ledger.add(.{ .crypto = {} }, .initial, 0, "abc");
+    try ledger.removeUnsent(id);
+    try testing.expectEqual(@as(usize, 1), ledger.free_entries);
 }
 
 test "retransmit: addStatic zero-copy borrows without allocation and releases safely" {

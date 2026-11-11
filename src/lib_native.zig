@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const swallowed = @import("swallowed.zig");
 const build_options = @import("build_options");
 
 // 加密提供者接口（由 zlcore 实现，注入到 zlquic）

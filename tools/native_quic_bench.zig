@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const zlquic = @import("zlquic");
-const swallowed = @import("../src/swallowed.zig");
+const swallowed = zlquic.swallowed;
 
 const cp = zlquic.crypto_provider;
 const trait = zlquic.engine.trait;

@@ -304,6 +304,14 @@ pub const UdpTransport = struct {
             if (p.sendTransmitBatch(self.udp_handle, dgrams)) |sent| {
                 return sent;
             }
+            var sent: usize = 0;
+            for (dgrams) |dgram| {
+                if (dgram.len > dgram.data.len) break;
+                const n = p.sendToAddr(self.udp_handle, dgram.dst_addr, dgram.data[0..dgram.len]) catch break;
+                if (n != dgram.len) break;
+                sent += 1;
+            }
+            return sent;
         }
 
         // 原生路径：使用 sendmmsg 系统调用批量发送 TransmitDatagram
@@ -572,6 +580,83 @@ pub const UdpTransport = struct {
         return self.recvmmsgBatch(self.recv_pool[0..cap], out[0..cap]);
     }
 };
+
+test "transport: transmit batch falls back to provider and stops at first failure" {
+    const Mock = struct {
+        calls: usize = 0,
+        fn open(_: *anyopaque, _: u16) !UdpHandle {
+            return 999999;
+        }
+        fn close(_: *anyopaque, _: UdpHandle) void {}
+        fn send(ptr: *anyopaque, handle: UdpHandle, _: u32, _: u16, data: []const u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(UdpHandle, 999999), handle);
+            self.calls += 1;
+            if (self.calls == 2) return error.WouldBlock;
+            return data.len;
+        }
+        fn recv(_: *anyopaque, _: UdpHandle, _: []u8) !UdpDatagramView {
+            return error.WouldBlock;
+        }
+        fn release(_: *anyopaque, _: *UdpDatagramView) void {}
+        const vtable = TransportProvider.VTable{ .open = open, .close = close, .sendTo = send, .recv = recv, .release = release };
+    };
+    var mock = Mock{};
+    var transport = try UdpTransport.initWithProvider(.{ .ptr = &mock, .vtable = &Mock.vtable }, 0);
+    defer transport.deinit();
+    var payload = [_]u8{ 1, 2, 3 };
+    const addr: RemoteAddr = .{ .ip = 0x7f000001, .port = 443 };
+    const packets = [_]TransmitDatagram{
+        .{ .data = &payload, .len = 3, .dst_addr = addr },
+        .{ .data = &payload, .len = 3, .dst_addr = addr },
+        .{ .data = &payload, .len = 3, .dst_addr = addr },
+    };
+    try std.testing.expectEqual(@as(usize, 1), transport.sendTransmitBatch(&packets));
+    try std.testing.expectEqual(@as(usize, 2), mock.calls);
+}
+
+test "transport: transmit batch reports short provider commit as a retryable prefix" {
+    const Mock = struct {
+        calls: usize = 0,
+        short_once: bool = true,
+        fn open(_: *anyopaque, _: u16) !UdpHandle {
+            // Deliberately not an OS descriptor: provider handles are opaque.
+            return 999999;
+        }
+        fn close(_: *anyopaque, _: UdpHandle) void {}
+        fn send(ptr: *anyopaque, handle: UdpHandle, _: u32, _: u16, data: []const u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(UdpHandle, 999999), handle);
+            self.calls += 1;
+            if (self.short_once and self.calls == 2) {
+                self.short_once = false;
+                return data.len - 1;
+            }
+            return data.len;
+        }
+        fn recv(_: *anyopaque, _: UdpHandle, _: []u8) !UdpDatagramView {
+            return error.WouldBlock;
+        }
+        fn release(_: *anyopaque, _: *UdpDatagramView) void {}
+        const vtable = TransportProvider.VTable{ .open = open, .close = close, .sendTo = send, .recv = recv, .release = release };
+    };
+    var mock = Mock{};
+    var transport = try UdpTransport.initWithProvider(.{ .ptr = &mock, .vtable = &Mock.vtable }, 0);
+    defer transport.deinit();
+    var payload = [_]u8{ 1, 2, 3 };
+    const addr: RemoteAddr = .{ .ip = 0x7f000001, .port = 443 };
+    const packets = [_]TransmitDatagram{
+        .{ .data = &payload, .len = 3, .dst_addr = addr },
+        .{ .data = &payload, .len = 3, .dst_addr = addr },
+        .{ .data = &payload, .len = 3, .dst_addr = addr },
+    };
+    // First packet committed; the short second datagram is not a committed item.
+    try std.testing.expectEqual(@as(usize, 1), transport.sendTransmitBatch(&packets));
+    try std.testing.expectEqual(@as(usize, 2), mock.calls);
+    // Caller retries from the returned prefix, including the short datagram.
+    try std.testing.expectEqual(@as(usize, 2), transport.sendTransmitBatch(packets[1..]));
+    try std.testing.expectEqual(@as(usize, 4), mock.calls);
+}
 
 test "transport: IPv4-mapped IPv6 peer preserves IPv4 address" {
     var raw: SockRaw = .{};
