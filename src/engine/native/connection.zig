@@ -449,6 +449,7 @@ pub const NativeConnection = struct {
     // 入站解保护与解密专用暂存区，消灭上层栈拷贝与巨型栈帧
     rx_scratch: [1500]u8 = undefined,
     plaintext_scratch: [1500]u8 = undefined,
+    h3_scratch: [4096]u8 = undefined,
     draining_deadline: ?u64 = null,
     close_pending: bool = false,
     close_payload: [128]u8 = undefined,
@@ -2080,13 +2081,24 @@ pub const NativeConnection = struct {
                     } else {
                         // 客户端发起的双向业务请求流 (stream_id = 0, 4, 8...)
                         if (!st.?.response_sent and (st.?.fin_received or st.?.getRxData().len > 0)) {
-                            var h3_h = h3_adapter.NativeH3Handler.init(self.allocator);
+                            var fba = std.heap.FixedBufferAllocator.init(&self.h3_scratch);
+                            const scratch_allocator = fba.allocator();
+                            var h3_h = h3_adapter.NativeH3Handler.init(scratch_allocator);
+                            var is_scratch = true;
                             var dispatched = false;
-                            const req_res = h3_h.tryProcessRequest(st.?);
+                            var req_res = h3_h.tryProcessRequest(st.?);
+                            if (req_res) |_| {} else |err| {
+                                if (err == error.OutOfMemory) {
+                                    is_scratch = false;
+                                    var fallback_h = h3_adapter.NativeH3Handler.init(self.allocator);
+                                    req_res = fallback_h.tryProcessRequest(st.?);
+                                }
+                            }
                             if (req_res) |req_val| {
                                 if (req_val) |r| {
                                     var req = r;
-                                    defer req.deinit(self.allocator);
+                                    const req_allocator = if (is_scratch) scratch_allocator else self.allocator;
+                                    defer req.deinit(req_allocator);
 
                                     var resp_status: u16 = 200;
                                     var resp_body: []const u8 = "Hello Native QUIC HTTP/3!";

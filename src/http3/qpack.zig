@@ -346,14 +346,10 @@ pub fn decodeHeadersWithDyn(
     } else std.math.add(u64, required, delta) catch return error.InvalidQpackInstruction;
     if (dyn_table) |table| if (required > table.insert_count) return error.QpackBlocked;
 
-    // 性能优化：为高频请求解析预分配初始容量，避免 1->2->4->8->16 逐级重新分配与内存拷贝
+    // 性能优化：为高频请求解析预分配头部列表初始容量，避免 1->2->4->8->16 逐级重新分配与内存拷贝。
+    // allocated_strings 保持按需动态分配，使无 Huffman 字面量的常规请求实现零额外字符串分配。
     if (out_headers.capacity == 0) {
         out_headers.ensureTotalCapacity(allocator, 16) catch {
-            swallowed.note(.qpack_alloc);
-        };
-    }
-    if (allocated_strings.capacity == 0) {
-        allocated_strings.ensureTotalCapacity(allocator, 8) catch {
             swallowed.note(.qpack_alloc);
         };
     }

@@ -370,8 +370,8 @@ pub const NativeQuicEngine = struct {
             const pacing_interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
             const pacing_active = conn.gate.state == .established and offered_inflight > 0 and pacing_interval > 0;
             var offered_pacing_ts = @max(conn.gate.next_pacing_ts, now_ts);
-            var initial_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.initial_space.sent_numbers);
-            var handshake_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.handshake_space.sent_numbers);
+            var initial_pf: ?connection.recovery.SentNumberHistory.Preflight = null;
+            var handshake_pf: ?connection.recovery.SentNumberHistory.Preflight = null;
             var app_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.app_space.sent_numbers);
             var packet_idx: usize = 0;
             while (packet_idx < conn.gate.tx_count and out_count < out_dgrams.len and out_count < self.tx_offered.len) : (packet_idx += 1) {
@@ -395,8 +395,14 @@ pub const NativeQuicEngine = struct {
                     offered_inflight += pkt.len;
                 }
                 const pf = switch (pkt.space) {
-                    .initial => &initial_pf,
-                    .handshake => &handshake_pf,
+                    .initial => blk: {
+                        if (initial_pf == null) initial_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.initial_space.sent_numbers);
+                        break :blk &initial_pf.?;
+                    },
+                    .handshake => blk: {
+                        if (handshake_pf == null) handshake_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.handshake_space.sent_numbers);
+                        break :blk &handshake_pf.?;
+                    },
                     .app => &app_pf,
                 };
                 if (pf.record(pkt.pn)) |_| {} else |_| {
