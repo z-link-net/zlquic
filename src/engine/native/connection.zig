@@ -1154,7 +1154,12 @@ pub const NativeConnection = struct {
             while (self.gate.tx_count + 1 < MAX_PENDING_TX and pending.cursor < pending.bytes.len) {
                 const remaining = pending.bytes.len - pending.cursor;
                 const chunk_len = @min(remaining, 1200);
-                self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len) catch |err| {
+                const is_static = !pending.owned;
+                const send_res = if (is_static)
+                    self.sendStreamDataStatic(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len)
+                else
+                    self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len);
+                send_res catch |err| {
                     if (err != error.WouldBlock) {
                         std.log.warn("[NATIVE_CONN_TX] sendStreamData failed: {}", .{err});
                     }
@@ -1927,6 +1932,15 @@ pub const NativeConnection = struct {
 
     /// 发送 1-RTT 流数据报文（支持自动分块 Packetization 与流控校验）
     pub fn sendStreamData(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) !void {
+        return self.sendStreamDataWithStatic(stream_id, data, fin, false);
+    }
+
+    /// P1-opt: 零拷贝静态 payload 借用下发（省去 retransmit_ledger 内部的 dupe 堆分配）
+    pub fn sendStreamDataStatic(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) !void {
+        return self.sendStreamDataWithStatic(stream_id, data, fin, true);
+    }
+
+    fn sendStreamDataWithStatic(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool, is_static: bool) !void {
         if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
         if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
         if (self.stream_tx_finished.count() > 0 and self.stream_tx_finished.contains(stream_id)) return error.StreamAlreadyFinished;
@@ -1971,7 +1985,10 @@ pub const NativeConnection = struct {
         var offset: usize = 0;
         while (added_count < needed) {
             const end = @min(offset + chunk_size, data.len);
-            const id = self.retransmit_ledger.add(.{ .stream = .{ .id = @intCast(stream_id), .fin = fin and end == data.len } }, .application, stream_offset + offset, data[offset..end]) catch |err| switch (err) {
+            const id = (if (is_static)
+                self.retransmit_ledger.addStatic(.{ .stream = .{ .id = @intCast(stream_id), .fin = fin and end == data.len } }, .application, stream_offset + offset, data[offset..end])
+            else
+                self.retransmit_ledger.add(.{ .stream = .{ .id = @intCast(stream_id), .fin = fin and end == data.len } }, .application, stream_offset + offset, data[offset..end])) catch |err| switch (err) {
                 error.RangeLimit, error.PayloadLimit => return error.WouldBlock,
                 else => return err,
             };
