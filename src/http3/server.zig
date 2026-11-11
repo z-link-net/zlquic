@@ -721,6 +721,37 @@ pub fn encodeResponse(
     }
 }
 
+inline fn isValidHeaderValue(val: []const u8) bool {
+    var i: usize = 0;
+    while (i + 16 <= val.len) : (i += 16) {
+        const chunk: @Vector(16, u8) = val[i..][0..16].*;
+        const has_zero = chunk == @as(@Vector(16, u8), @splat(0));
+        const has_cr = chunk == @as(@Vector(16, u8), @splat('\r'));
+        const has_lf = chunk == @as(@Vector(16, u8), @splat('\n'));
+        if (@reduce(.Or, has_zero | has_cr | has_lf)) return false;
+    }
+    while (i < val.len) : (i += 1) {
+        const ch = val[i];
+        if (ch == 0 or ch == '\r' or ch == '\n') return false;
+    }
+    return true;
+}
+
+inline fn isLowerAsciiName(name: []const u8) bool {
+    var i: usize = 0;
+    while (i + 16 <= name.len) : (i += 16) {
+        const chunk: @Vector(16, u8) = name[i..][0..16].*;
+        const ge_a = chunk >= @as(@Vector(16, u8), @splat('A'));
+        const le_z = chunk <= @as(@Vector(16, u8), @splat('Z'));
+        if (@reduce(.Or, ge_a & le_z)) return false;
+    }
+    while (i < name.len) : (i += 1) {
+        const ch = name[i];
+        if (ch >= 'A' and ch <= 'Z') return false;
+    }
+    return true;
+}
+
 /// 从 Stream 字节流中解析 HTTP/3 请求。
 ///
 /// 帧序列按 RFC 9114 §4.1 裁决：HEADERS 必须最先且只允许一次；DATA 可以有任意多帧，
@@ -773,41 +804,38 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                 } else {
                     for (req.headers.items) |h| {
                         if (h.name.len == 0) return error.InvalidMessage;
-                        for (h.name) |ch| if (ch >= 'A' and ch <= 'Z') {
-                            return error.InvalidMessage;
-                        };
+                        if (!isLowerAsciiName(h.name)) return error.InvalidMessage;
+                        if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
                         const pseudo = h.name[0] == ':';
-                        if (pseudo and regular_header_seen) return error.InvalidMessage;
-                        if (!pseudo) regular_header_seen = true;
-                        if (pseudo and !std.mem.eql(u8, h.name, ":method") and !std.mem.eql(u8, h.name, ":scheme") and
-                            !std.mem.eql(u8, h.name, ":path") and !std.mem.eql(u8, h.name, ":authority") and
-                            !std.mem.eql(u8, h.name, ":protocol")) return error.InvalidMessage;
-                        for (h.value) |ch| if (ch == 0 or ch == '\r' or ch == '\n') {
-                            return error.InvalidMessage;
-                        };
-                        if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "proxy-connection") or
-                            std.mem.eql(u8, h.name, "keep-alive") or std.mem.eql(u8, h.name, "transfer-encoding") or
-                            std.mem.eql(u8, h.name, "upgrade")) return error.InvalidMessage;
-                        if (std.mem.eql(u8, h.name, "te") and !std.ascii.eqlIgnoreCase(h.value, "trailers")) return error.InvalidMessage;
-                        if (std.mem.eql(u8, h.name, ":method")) {
-                            if (has_method) return error.InvalidMessage;
-                            req.method = h.value;
-                            has_method = true;
-                        }
-                        if (std.mem.eql(u8, h.name, ":path")) {
-                            if (has_path) return error.InvalidMessage;
-                            req.path = h.value;
-                            has_path = true;
-                        }
-                        if (std.mem.eql(u8, h.name, ":scheme")) {
-                            if (has_scheme) return error.InvalidMessage;
-                            req.scheme = h.value;
-                            has_scheme = true;
-                        }
-                        if (std.mem.eql(u8, h.name, ":authority")) {
-                            if (has_authority) return error.InvalidMessage;
-                            has_authority = true;
-                            req.authority = h.value;
+                        if (pseudo) {
+                            if (regular_header_seen) return error.InvalidMessage;
+                            if (std.mem.eql(u8, h.name, ":path")) {
+                                if (has_path) return error.InvalidMessage;
+                                req.path = h.value;
+                                has_path = true;
+                            } else if (std.mem.eql(u8, h.name, ":method")) {
+                                if (has_method) return error.InvalidMessage;
+                                req.method = h.value;
+                                has_method = true;
+                            } else if (std.mem.eql(u8, h.name, ":scheme")) {
+                                if (has_scheme) return error.InvalidMessage;
+                                req.scheme = h.value;
+                                has_scheme = true;
+                            } else if (std.mem.eql(u8, h.name, ":authority")) {
+                                if (has_authority) return error.InvalidMessage;
+                                req.authority = h.value;
+                                has_authority = true;
+                            } else if (std.mem.eql(u8, h.name, ":protocol")) {
+                                // valid RFC 8441 extended CONNECT pseudo-header
+                            } else {
+                                return error.InvalidMessage;
+                            }
+                        } else {
+                            regular_header_seen = true;
+                            if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "proxy-connection") or
+                                std.mem.eql(u8, h.name, "keep-alive") or std.mem.eql(u8, h.name, "transfer-encoding") or
+                                std.mem.eql(u8, h.name, "upgrade")) return error.InvalidMessage;
+                            if (std.mem.eql(u8, h.name, "te") and !std.ascii.eqlIgnoreCase(h.value, "trailers")) return error.InvalidMessage;
                         }
                     }
                     headers_seen = true;
