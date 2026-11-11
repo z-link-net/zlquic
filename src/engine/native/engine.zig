@@ -640,6 +640,7 @@ pub const NativeQuicEngine = struct {
         }
         const TransportT = @TypeOf(transport);
         const TransportStruct = if (@typeInfo(TransportT) == .pointer) @typeInfo(TransportT).pointer.child else TransportT;
+        const has_transmit_batch = comptime @hasDecl(TransportStruct, "sendTransmitBatch");
         const has_batch = comptime @hasDecl(TransportStruct, "sendmmsgBatch");
 
         while (sent < 256) {
@@ -647,7 +648,12 @@ pub const NativeQuicEngine = struct {
             const polled = v2PollTransmit(self, slots[0..batch_limit], self.cached_ts);
             if (polled == 0) break;
 
-            if (has_batch) {
+            if (has_transmit_batch) {
+                const committed = transport.sendTransmitBatch(slots[0..polled]);
+                v2OnTxCommitted(self, @intCast(committed));
+                sent += committed;
+                if (committed < polled) break;
+            } else if (has_batch) {
                 var msgs: [TX_BATCH]trans_p.BatchMsg = undefined;
                 for (slots[0..polled], 0..) |s, i| {
                     msgs[i] = .{ .data = s.data[0..s.len], .dst = s.dst_addr };

@@ -13,6 +13,7 @@ pub const TransportProvider = transport_provider.TransportProvider;
 pub const UdpHandle = transport_provider.UdpHandle;
 pub const RemoteAddr = transport_provider.RemoteAddr;
 pub const AddrFamily = transport_provider.AddrFamily;
+pub const TransmitDatagram = transport_provider.TransmitDatagram;
 
 /// Linux sockaddr_storage 等价物：128 字节日志对齐到 usize，容纳 sockaddr_in / sockaddr_in6。
 /// Zig 0.16 std 未直接暴露 sockaddr_storage，此处手写以保持 recvfrom 输出缓冲可寻址。
@@ -296,6 +297,83 @@ pub const UdpTransport = struct {
     /// Linux mmsghdr（sendmmsg / recvmmsg 参数）。直接用 std 定义：
     /// 自造结构体 + 手写 syscall 正是旧实现把 recvmmsg 的 vlen 传成 0 的根源。
     const Mmsghdr = std.os.linux.mmsghdr;
+
+    /// 直接接收 TransmitDatagram 批量发送 — 零中转转换，直通底层 Provider 或 sendmmsg
+    pub fn sendTransmitBatch(self: *UdpTransport, dgrams: []const TransmitDatagram) usize {
+        if (self.provider) |p| {
+            if (p.sendTransmitBatch(self.udp_handle, dgrams)) |sent| {
+                return sent;
+            }
+        }
+
+        // 原生路径：使用 sendmmsg 系统调用批量发送 TransmitDatagram
+        const fd: i32 = @intCast(self.udp_handle);
+        const batch_size = @min(dgrams.len, 64);
+
+        var mmsgs: [64]Mmsghdr = undefined;
+        var iovecs: [64]std.posix.iovec_const = undefined;
+        var sa_storage: [64]SockRaw = undefined;
+
+        var valid: usize = 0;
+        for (dgrams[0..batch_size]) |d| {
+            const sa = &sa_storage[valid];
+            switch (d.dst_addr.family) {
+                .ipv4 => {
+                    const s4: *std.posix.sockaddr.in = @ptrCast(sa);
+                    s4.* = .{
+                        .family = std.posix.AF.INET,
+                        .port = std.mem.nativeToBig(u16, d.dst_addr.port),
+                        .addr = std.mem.nativeToBig(u32, d.dst_addr.ip),
+                        .zero = [_]u8{0} ** 8,
+                    };
+                    iovecs[valid] = .{ .base = @constCast(d.data.ptr), .len = d.len };
+                    mmsgs[valid] = .{
+                        .hdr = .{
+                            .name = @ptrCast(sa),
+                            .namelen = @sizeOf(std.posix.sockaddr.in),
+                            .iov = @ptrCast(&iovecs[valid]),
+                            .iovlen = 1,
+                            .control = null,
+                            .controllen = 0,
+                            .flags = 0,
+                        },
+                        .len = 0,
+                    };
+                },
+                .ipv6 => {
+                    const s6: *std.posix.sockaddr.in6 = @ptrCast(sa);
+                    s6.* = .{
+                        .family = std.posix.AF.INET6,
+                        .port = std.mem.nativeToBig(u16, d.dst_addr.port),
+                        .flowinfo = 0,
+                        .addr = d.dst_addr.ip6,
+                        .scope_id = 0,
+                    };
+                    iovecs[valid] = .{ .base = @constCast(d.data.ptr), .len = d.len };
+                    mmsgs[valid] = .{
+                        .hdr = .{
+                            .name = @ptrCast(sa),
+                            .namelen = @sizeOf(std.posix.sockaddr.in6),
+                            .iov = @ptrCast(&iovecs[valid]),
+                            .iovlen = 1,
+                            .control = null,
+                            .controllen = 0,
+                            .flags = 0,
+                        },
+                        .len = 0,
+                    };
+                },
+            }
+            valid += 1;
+        }
+
+        if (valid == 0) return 0;
+
+        const ret = std.os.linux.sendmmsg(fd, &mmsgs, @intCast(valid), 0);
+        const err = std.os.linux.errno(ret);
+        if (err != .SUCCESS) return 0;
+        return @intCast(ret);
+    }
 
     /// UDP GSO 批量发送 — 使用 Linux sendmmsg 系统调用 (syscall 307)
     /// 将多个 UDP 数据报合并到一次系统调用中发送，显著降低 syscall 开销

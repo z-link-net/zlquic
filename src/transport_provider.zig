@@ -18,6 +18,7 @@ pub const UdpHandle = u64;
 /// 地址族别名（与 trait.AddrFamily 同一 enum，供 UdpDatagram/RemoteAddr 共用）
 pub const AddrFamily = trait_mod.AddrFamily;
 pub const RemoteAddr = trait_mod.RemoteAddr;
+pub const TransmitDatagram = trait_mod.TransmitDatagram;
 
 /// 批量发送消息
 pub const BatchMsg = struct {
@@ -121,6 +122,9 @@ pub const TransportProvider = struct {
         /// 批量发送多个数据报（可选，如用户态驱动的 TX 批量推送或 GSO）
         sendBatch: ?*const fn (*anyopaque, UdpHandle, []const BatchMsg) usize = null,
 
+        /// 批量发送多个 TransmitDatagram（可选，直接接收引擎输出，消除中间中转结构）
+        sendTransmitBatch: ?*const fn (*anyopaque, UdpHandle, []const TransmitDatagram) usize = null,
+
         /// 刷出发送队列或通知对端（可选，如用户态驱动的 eventfd 通知）
         flushTx: ?*const fn (*anyopaque, UdpHandle) void = null,
 
@@ -180,6 +184,14 @@ pub const TransportProvider = struct {
             sent += 1;
         }
         return sent;
+    }
+
+    /// 批量发送多个 TransmitDatagram（直接接收引擎出站切片，0 中转拷贝）
+    pub fn sendTransmitBatch(self: TransportProvider, handle: UdpHandle, dgrams: []const TransmitDatagram) ?usize {
+        if (self.vtable.sendTransmitBatch) |f| {
+            return f(self.ptr, handle, dgrams);
+        }
+        return null;
     }
 
     /// 预分配 TX 缓冲区
