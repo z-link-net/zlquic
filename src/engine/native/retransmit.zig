@@ -339,6 +339,15 @@ pub const Ledger = struct {
         }
     }
 
+    /// Zero-copy access directly to ledger-owned storage.
+    /// The returned payload slice is borrowed and valid until commit/cancel/deinit.
+    pub fn getBorrowedPayload(self: *Ledger, reservation: Reservation) !struct { kind: Kind, offset: u64, payload: []const u8 } {
+        const copy_index = self.findReservationIndex(reservation) orelse return error.UnknownReservation;
+        const slot = optCopy(&self.copies[copy_index]).?;
+        const entry = self.find(slot.id) orelse return error.AlreadyAcknowledged;
+        return .{ .kind = entry.range.kind, .offset = entry.range.offset, .payload = entry.range.payload };
+    }
+
     /// Copy into caller-owned storage; no ledger pointer escapes the call.
     /// If an earlier copy was ACKed, the reservation is still cancellable.
     pub fn copyPayload(self: *Ledger, reservation: Reservation, buffer: []u8) !struct { kind: Kind, offset: u64, len: usize } {
@@ -726,4 +735,17 @@ test "retransmit: flow control frame admission validates fields and space" {
     try std.testing.expectError(error.InvalidRange, ledger.add(.{ .max_stream_data = .{ .id = 0, .maximum = MAX_VARINT + 1 } }, .application, 0, ""));
     _ = try ledger.add(data, .application, 0, "");
     _ = try ledger.add(.{ .max_stream_data = .{ .id = MAX_VARINT, .maximum = MAX_VARINT } }, .application, 0, "");
+}
+
+test "retransmit: getBorrowedPayload returns zero-copy slice and handles errors" {
+    var ledger = try Ledger.init(std.testing.allocator, 2, 2, 64);
+    defer ledger.deinit();
+    const id = try ledger.add(.{ .crypto = {} }, .initial, 42, "hello quic");
+    const res = try ledger.reserve(id, .initial, 1, false);
+    const borrowed = try ledger.getBorrowedPayload(res);
+    try std.testing.expectEqualStrings("hello quic", borrowed.payload);
+    try std.testing.expectEqual(@as(u64, 42), borrowed.offset);
+    try ledger.commit(res);
+    ledger.ack(.initial, 1);
+    try std.testing.expectError(error.UnknownReservation, ledger.getBorrowedPayload(res));
 }

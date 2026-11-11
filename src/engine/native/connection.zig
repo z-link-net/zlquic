@@ -1132,39 +1132,24 @@ pub const NativeConnection = struct {
 
     fn flushResponses(self: *NativeConnection) void {
         if (self.gate.state != .established or self.pending_responses.count() == 0) return;
-        var to_remove: [MAX_PENDING_TX]i64 = undefined;
-        var to_remove_count: usize = 0;
-        defer {
-            for (to_remove[0..to_remove_count]) |sid| {
-                if (self.pending_responses.fetchRemove(sid)) |done| {
-                    self.pending_response_bytes -= done.value.bytes.len;
-                    if (done.value.owned) {
-                        self.allocator.free(done.value.bytes);
-                    }
-                    // A fully-sent response means the peer-initiated bidi request
-                    // stream is finished; reclaim it into the MAX_STREAMS window.
-                    if ((sid & 3) == 0) self.peer_bidi_streams_closed +|= 1;
-                    // 回收已完成且对端已发 FIN 的流表项，防止长连接累计流数
-                    // 触达 MAX_RETAINED_STREAMS 后新流创建被 StreamStateCapacity 卡死。
-                    // 此处仅标记，真正的释放在 ingestDatagram 入口 sweep 点执行。
-                    if (self.streams.get(sid)) |rs| {
-                        if (rs.fin_received) {
-                            if (self.pending_stream_reclaim.count() >= MAX_RETAINED_STREAMS and !self.pending_stream_reclaim.contains(sid)) continue;
-                            self.pending_stream_reclaim.put(self.allocator, sid, {}) catch {
-                                swallowed.note(.stream_reclaim);
-                            };
-                        }
-                    }
-                }
-            }
-        }
+        var r_idx: usize = 0;
+        var w_idx: usize = 0;
+        const total = self.pending_responses.len;
+        var send_blocked = false;
 
-        var iter = self.pending_responses.iterator();
-        while (self.gate.tx_count + 1 < MAX_PENDING_TX) {
-            const entry = iter.next() orelse break;
-            const stream_id = entry.key_ptr.*;
-            const pending = entry.value_ptr;
-            var send_blocked = false;
+        while (r_idx < total) : (r_idx += 1) {
+            if (send_blocked or self.gate.tx_count + 1 >= MAX_PENDING_TX) {
+                // 不能再发后续响应，将剩余未处理的响应保留并前移
+                if (w_idx != r_idx) {
+                    self.pending_responses.items[w_idx] = self.pending_responses.items[r_idx];
+                }
+                w_idx += 1;
+                continue;
+            }
+
+            const stream_id = self.pending_responses.items[r_idx].key;
+            const pending = &self.pending_responses.items[r_idx].value;
+
             while (self.gate.tx_count + 1 < MAX_PENDING_TX and pending.cursor < pending.bytes.len) {
                 const remaining = pending.bytes.len - pending.cursor;
                 const chunk_len = @min(remaining, 1200);
@@ -1177,14 +1162,32 @@ pub const NativeConnection = struct {
                 };
                 pending.cursor += chunk_len;
             }
+
             if (pending.cursor == pending.bytes.len) {
-                if (to_remove_count < to_remove.len) {
-                    to_remove[to_remove_count] = stream_id;
-                    to_remove_count += 1;
+                // 该响应已全部发完：就地释放资源，不复制到 w_idx（即从队列剔除）
+                self.pending_response_bytes -= pending.bytes.len;
+                if (pending.owned) {
+                    self.allocator.free(pending.bytes);
                 }
+                if ((stream_id & 3) == 0) self.peer_bidi_streams_closed +|= 1;
+                if (self.streams.get(stream_id)) |rs| {
+                    if (rs.fin_received) {
+                        if (self.pending_stream_reclaim.count() < MAX_RETAINED_STREAMS or self.pending_stream_reclaim.contains(stream_id)) {
+                            self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch {
+                                swallowed.note(.stream_reclaim);
+                            };
+                        }
+                    }
+                }
+            } else {
+                // 尚未完全发完（如受 tx_count 或 WouldBlock 限制），保留该响应
+                if (w_idx != r_idx) {
+                    self.pending_responses.items[w_idx] = self.pending_responses.items[r_idx];
+                }
+                w_idx += 1;
             }
-            if (send_blocked) break;
         }
+        self.pending_responses.len = w_idx;
     }
 
     fn tryQueueClose(self: *NativeConnection) void {
@@ -1747,14 +1750,13 @@ pub const NativeConnection = struct {
         errdefer self.retransmit_ledger.cancel(reservation) catch {
             swallowed.note(.retransmit_cancel);
         };
-        var data: [1200]u8 = undefined;
-        const snapshot = try self.retransmit_ledger.copyPayload(reservation, &data);
+        const snapshot = try self.retransmit_ledger.getBorrowedPayload(reservation);
         var payload: [1400]u8 = undefined;
         var pos: usize = 0;
         const include_ack = self.app_space.ack_needed and self.app_space.largest_rx_pn != null;
         if (include_ack) pos += try self.appendAckFrame(&self.app_space, payload[pos..]);
         pos += switch (snapshot.kind) {
-            .stream => |stream| try FrameWriter.writeStream(payload[pos..], @intCast(stream.id), snapshot.offset, data[0..snapshot.len], stream.fin),
+            .stream => |stream| try FrameWriter.writeStream(payload[pos..], @intCast(stream.id), snapshot.offset, snapshot.payload, stream.fin),
             .max_data => |credit| try FrameWriter.writeMaxData(payload[pos..], credit.maximum),
             .max_stream_data => |credit| try FrameWriter.writeMaxStreamData(payload[pos..], @intCast(credit.id), credit.maximum),
             .max_streams => |credit| try FrameWriter.writeMaxStreams(payload[pos..], credit.is_bidi, credit.maximum),
@@ -1814,13 +1816,12 @@ pub const NativeConnection = struct {
         errdefer self.retransmit_ledger.cancel(reservation) catch {
             swallowed.note(.retransmit_cancel);
         };
-        var data: [1200]u8 = undefined;
-        const snapshot = try self.retransmit_ledger.copyPayload(reservation, &data);
+        const snapshot = try self.retransmit_ledger.getBorrowedPayload(reservation);
         var payload: [1200]u8 = undefined;
         var pos: usize = 0;
         const include_ack = space == .initial and pn_space.ack_needed and pn_space.largest_rx_pn != null;
         if (include_ack) pos += try self.appendAckFrame(pn_space, payload[pos..]);
-        pos += try FrameWriter.writeCrypto(payload[pos..], snapshot.offset, data[0..snapshot.len]);
+        pos += try FrameWriter.writeCrypto(payload[pos..], snapshot.offset, snapshot.payload);
         if (space == .initial) {
             // At this size the QUIC length field takes two bytes. Include the
             // complete long header, two-byte PN and 16-byte AEAD tag when
@@ -1927,7 +1928,7 @@ pub const NativeConnection = struct {
     pub fn sendStreamData(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) !void {
         if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
         if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
-        if (self.stream_tx_finished.contains(stream_id)) return error.StreamAlreadyFinished;
+        if (self.stream_tx_finished.count() > 0 and self.stream_tx_finished.contains(stream_id)) return error.StreamAlreadyFinished;
         const chunk_size: usize = 1200;
         const needed = if (data.len == 0) @as(usize, @intFromBool(fin)) else 1 + (data.len - 1) / chunk_size;
         if (needed == 0) return;
@@ -1942,17 +1943,22 @@ pub const NativeConnection = struct {
             .server_uni => self.max_stream_data_remote_uni,
             .client_uni => return error.StreamDirectionViolation,
         };
-        const stream_limit = self.stream_tx_limits.get(stream_id) orelse initial_limit;
-        const stream_offset = self.stream_tx_offsets.get(stream_id) orelse 0;
-        if (data.len > stream_limit -| stream_offset or data.len > ((@as(u64, 1) << 62) - 1) -| stream_offset) return error.StreamLimitReached;
+        const stream_limit = if (self.stream_tx_limits.count() > 0) (self.stream_tx_limits.get(stream_id) orelse initial_limit) else initial_limit;
 
         if (self.stream_tx_offsets.count() >= MAX_RETAINED_STREAMS and !self.stream_tx_offsets.contains(stream_id)) return error.StreamStateCapacity;
         if (fin and self.stream_tx_finished.count() >= MAX_RETAINED_STREAMS and !self.stream_tx_finished.contains(stream_id)) return error.StreamStateCapacity;
         const offset_entry = try self.stream_tx_offsets.getOrPut(self.allocator, stream_id);
+        const stream_offset = if (offset_entry.found_existing) offset_entry.value_ptr.* else 0;
         if (!offset_entry.found_existing) offset_entry.value_ptr.* = 0;
         errdefer if (!offset_entry.found_existing) {
             _ = self.stream_tx_offsets.remove(stream_id);
         };
+        if (data.len > stream_limit -| stream_offset or data.len > ((@as(u64, 1) << 62) - 1) -| stream_offset) {
+            if (!offset_entry.found_existing) {
+                _ = self.stream_tx_offsets.remove(stream_id);
+            }
+            return error.StreamLimitReached;
+        }
         if (fin) try self.stream_tx_finished.put(self.allocator, stream_id, {});
         errdefer if (fin) {
             _ = self.stream_tx_finished.remove(stream_id);
