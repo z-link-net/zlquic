@@ -104,6 +104,8 @@ pub const Ledger = struct {
     ready_entry_counts: [3]u32 = .{ 0, 0, 0 },
     /// 空间分区副本计数（O(1) 快速门控，消除无活动副本空间对 copies 全表的无效扫描）
     space_copy_counts: [3]u32 = .{ 0, 0, 0 },
+    /// 空间分区活动副本稀疏位图（每字 64 槽，消除对 copies 全表的 14KB 线性扫描）
+    active_copies_by_space: [3][]u64,
 
     /// Slot and byte limits bound memory, including retained lost copies.
     pub fn init(allocator: std.mem.Allocator, max_ranges: usize, max_copies: usize, max_payload_bytes: usize) !Ledger {
@@ -117,6 +119,15 @@ pub const Ledger = struct {
         errdefer allocator.free(copy_next);
         const entry_gen = try allocator.alloc(u64, max_ranges);
         errdefer allocator.free(entry_gen);
+        const copy_words = if (max_copies == 0) 0 else (max_copies + 63) / 64;
+        var active_copies_by_space: [3][]u64 = undefined;
+        var inited_spaces: usize = 0;
+        errdefer for (0..inited_spaces) |s| allocator.free(active_copies_by_space[s]);
+        for (0..3) |s| {
+            active_copies_by_space[s] = try allocator.alloc(u64, copy_words);
+            @memset(active_copies_by_space[s], 0);
+            inited_spaces += 1;
+        }
         @memset(entries, null);
         @memset(copies, null);
         @memset(entry_gen, 0);
@@ -136,6 +147,7 @@ pub const Ledger = struct {
             .free_entries = max_ranges,
             .free_copies = max_copies,
             .max_payload_bytes = max_payload_bytes,
+            .active_copies_by_space = active_copies_by_space,
         };
     }
 
@@ -146,6 +158,7 @@ pub const Ledger = struct {
         self.allocator.free(self.entry_next);
         self.allocator.free(self.copy_next);
         self.allocator.free(self.entry_gen);
+        for (0..3) |s| self.allocator.free(self.active_copies_by_space[s]);
         self.* = undefined;
     }
 
@@ -303,17 +316,26 @@ pub const Ledger = struct {
         entry.copy_index = copy_index;
         entry.reserved += 1;
         self.space_copy_counts[@intFromEnum(space)] += 1;
+        self.active_copies_by_space[@intFromEnum(space)][copy_index / 64] |= (@as(u64, 1) << @intCast(copy_index % 64));
         return .{ .token = token };
     }
 
     /// Release a redundant committed PTO copy without declaring data lost.
     pub fn retireProbe(self: *Ledger, space: Space, packet: u64) void {
         if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
-        for (self.copies, 0..) |copy, i| {
-            const c = copy orelse continue;
-            if (!c.probe or c.state != .sent or c.space != space or c.packet != packet) continue;
-            if (self.find(c.id)) |entry| self.unlinkCopy(entry, i);
-            self.clearCopy(i);
+        const words = self.active_copies_by_space[@intFromEnum(space)];
+        for (words, 0..) |w_init, w_idx| {
+            var w = w_init;
+            while (w != 0) {
+                const bit = @ctz(w);
+                const ci = w_idx * 64 + bit;
+                w &= w -% 1;
+                if (self.copies[ci]) |c| {
+                    if (!c.probe or c.state != .sent or c.space != space or c.packet != packet) continue;
+                    if (self.find(c.id)) |entry| self.unlinkCopy(entry, ci);
+                    self.clearCopy(ci);
+                }
+            }
         }
     }
 
@@ -378,6 +400,7 @@ pub const Ledger = struct {
     fn clearCopy(self: *Ledger, index: usize) void {
         if (self.copies[index]) |c| {
             self.space_copy_counts[@intFromEnum(c.space)] -= 1;
+            self.active_copies_by_space[@intFromEnum(c.space)][index / 64] &= ~(@as(u64, 1) << @intCast(index % 64));
         }
         self.copies[index] = null;
         self.releaseCopySlot(index);
@@ -399,27 +422,45 @@ pub const Ledger = struct {
     pub fn lost(self: *Ledger, space: Space, packet: u64) void {
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
         if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
-        for (self.copies) |*copy| if (copy.*) |*c| {
-            if (c.space == space and c.packet == packet and c.state == .sent) {
-                c.state = .lost;
-                if (self.find(c.id)) |entry| {
-                    if (!entry.ready) {
-                        entry.ready = true;
-                        self.ready_entry_counts[@intFromEnum(entry.range.space)] += 1;
+        const words = self.active_copies_by_space[@intFromEnum(space)];
+        for (words, 0..) |w_init, w_idx| {
+            var w = w_init;
+            while (w != 0) {
+                const bit = @ctz(w);
+                const ci = w_idx * 64 + bit;
+                w &= w -% 1;
+                if (self.copies[ci]) |*c| {
+                    if (c.space == space and c.packet == packet and c.state == .sent) {
+                        c.state = .lost;
+                        if (self.find(c.id)) |entry| {
+                            if (!entry.ready) {
+                                entry.ready = true;
+                                self.ready_entry_counts[@intFromEnum(entry.range.space)] += 1;
+                            }
+                            entry.loss_epoch +%= 1;
+                        }
                     }
-                    entry.loss_epoch +%= 1;
                 }
             }
-        };
+        }
     }
 
     /// ACKing any retained copy confirms the whole range, including after loss.
     pub fn ack(self: *Ledger, space: Space, packet: u64) void {
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
         if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
-        for (self.copies) |copy| if (copy) |c| {
-            if (c.space == space and c.packet == packet and c.state != .reserved) self.remove(c.id);
-        };
+        const words = self.active_copies_by_space[@intFromEnum(space)];
+        for (words, 0..) |w_init, w_idx| {
+            var w = w_init;
+            while (w != 0) {
+                const bit = @ctz(w);
+                const ci = w_idx * 64 + bit;
+                w &= w -% 1;
+                if (self.copies[ci]) |c| {
+                    if (c.space == space and c.packet == packet and c.state != .reserved) self.remove(c.id);
+                }
+            }
+        }
     }
 
     /// Match retained packet numbers against prevalidated ACK intervals, without
@@ -432,15 +473,24 @@ pub const Ledger = struct {
         // O(1) 快速门控：当前空间无活动条目或无活动副本时直接返回，消除对 128~256 槽位的无效扫描
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
         if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
-        for (self.copies) |copy| if (copy) |c| {
-            if (c.space != space or c.state == .reserved) continue;
-            for (ranges) |range| {
-                if (c.packet >= range.low and c.packet <= range.high) {
-                    self.remove(c.id);
-                    break;
+        const words = self.active_copies_by_space[@intFromEnum(space)];
+        for (words, 0..) |w_init, w_idx| {
+            var w = w_init;
+            while (w != 0) {
+                const bit = @ctz(w);
+                const ci = w_idx * 64 + bit;
+                w &= w -% 1;
+                if (self.copies[ci]) |c| {
+                    if (c.state == .reserved) continue;
+                    for (ranges) |range| {
+                        if (c.packet >= range.low and c.packet <= range.high) {
+                            self.remove(c.id);
+                            break;
+                        }
+                    }
                 }
             }
-        };
+        }
     }
 
     /// Abandon an encryption level, invalidating all outstanding reservations.
@@ -453,12 +503,18 @@ pub const Ledger = struct {
                 self.releaseEntrySlot(index);
             }
         };
-        for (self.copies, 0..) |*copy, index| if (copy.*) |c| {
-            if (c.space == space) {
-                copy.* = null;
-                self.releaseCopySlot(index);
+        const words = self.active_copies_by_space[@intFromEnum(space)];
+        for (words, 0..) |w_init, w_idx| {
+            var w = w_init;
+            while (w != 0) {
+                const bit = @ctz(w);
+                const ci = w_idx * 64 + bit;
+                w &= w -% 1;
+                self.copies[ci] = null;
+                self.releaseCopySlot(ci);
             }
-        };
+        }
+        @memset(self.active_copies_by_space[@intFromEnum(space)], 0);
         self.space_entry_counts[@intFromEnum(space)] = 0;
         self.ready_entry_counts[@intFromEnum(space)] = 0;
         self.space_copy_counts[@intFromEnum(space)] = 0;

@@ -730,6 +730,22 @@ inline fn isValidHeaderValue(val: []const u8) bool {
         const has_lf = chunk == @as(@Vector(16, u8), @splat('\n'));
         if (@reduce(.Or, has_zero | has_cr | has_lf)) return false;
     }
+    if (i + 8 <= val.len) {
+        const chunk8: @Vector(8, u8) = val[i..][0..8].*;
+        const has_zero8 = chunk8 == @as(@Vector(8, u8), @splat(0));
+        const has_cr8 = chunk8 == @as(@Vector(8, u8), @splat('\r'));
+        const has_lf8 = chunk8 == @as(@Vector(8, u8), @splat('\n'));
+        if (@reduce(.Or, has_zero8 | has_cr8 | has_lf8)) return false;
+        i += 8;
+    }
+    if (i + 4 <= val.len) {
+        const chunk4: @Vector(4, u8) = val[i..][0..4].*;
+        const has_zero4 = chunk4 == @as(@Vector(4, u8), @splat(0));
+        const has_cr4 = chunk4 == @as(@Vector(4, u8), @splat('\r'));
+        const has_lf4 = chunk4 == @as(@Vector(4, u8), @splat('\n'));
+        if (@reduce(.Or, has_zero4 | has_cr4 | has_lf4)) return false;
+        i += 4;
+    }
     while (i < val.len) : (i += 1) {
         const ch = val[i];
         if (ch == 0 or ch == '\r' or ch == '\n') return false;
@@ -744,6 +760,20 @@ inline fn isLowerAsciiName(name: []const u8) bool {
         const ge_a = chunk >= @as(@Vector(16, u8), @splat('A'));
         const le_z = chunk <= @as(@Vector(16, u8), @splat('Z'));
         if (@reduce(.Or, ge_a & le_z)) return false;
+    }
+    if (i + 8 <= name.len) {
+        const chunk8: @Vector(8, u8) = name[i..][0..8].*;
+        const ge_a8 = chunk8 >= @as(@Vector(8, u8), @splat('A'));
+        const le_z8 = chunk8 <= @as(@Vector(8, u8), @splat('Z'));
+        if (@reduce(.Or, ge_a8 & le_z8)) return false;
+        i += 8;
+    }
+    if (i + 4 <= name.len) {
+        const chunk4: @Vector(4, u8) = name[i..][0..4].*;
+        const ge_a4 = chunk4 >= @as(@Vector(4, u8), @splat('A'));
+        const le_z4 = chunk4 <= @as(@Vector(4, u8), @splat('Z'));
+        if (@reduce(.Or, ge_a4 & le_z4)) return false;
+        i += 4;
     }
     while (i < name.len) : (i += 1) {
         const ch = name[i];
@@ -804,33 +834,37 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                 } else {
                     for (req.headers.items) |h| {
                         if (h.name.len == 0) return error.InvalidMessage;
-                        if (!isLowerAsciiName(h.name)) return error.InvalidMessage;
-                        if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
-                        const pseudo = h.name[0] == ':';
-                        if (pseudo) {
+                        if (h.name[0] == ':') {
                             if (regular_header_seen) return error.InvalidMessage;
                             if (std.mem.eql(u8, h.name, ":path")) {
                                 if (has_path) return error.InvalidMessage;
+                                if (!std.mem.eql(u8, h.value, "/") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
                                 req.path = h.value;
                                 has_path = true;
                             } else if (std.mem.eql(u8, h.name, ":method")) {
                                 if (has_method) return error.InvalidMessage;
+                                if (!std.mem.eql(u8, h.value, "GET") and !std.mem.eql(u8, h.value, "POST") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
                                 req.method = h.value;
                                 has_method = true;
                             } else if (std.mem.eql(u8, h.name, ":scheme")) {
                                 if (has_scheme) return error.InvalidMessage;
+                                if (!std.mem.eql(u8, h.value, "https") and !std.mem.eql(u8, h.value, "http") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
                                 req.scheme = h.value;
                                 has_scheme = true;
                             } else if (std.mem.eql(u8, h.name, ":authority")) {
                                 if (has_authority) return error.InvalidMessage;
+                                if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
                                 req.authority = h.value;
                                 has_authority = true;
                             } else if (std.mem.eql(u8, h.name, ":protocol")) {
+                                if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
                                 // valid RFC 8441 extended CONNECT pseudo-header
                             } else {
                                 return error.InvalidMessage;
                             }
                         } else {
+                            if (!isLowerAsciiName(h.name)) return error.InvalidMessage;
+                            if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
                             regular_header_seen = true;
                             if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "proxy-connection") or
                                 std.mem.eql(u8, h.name, "keep-alive") or std.mem.eql(u8, h.name, "transfer-encoding") or

@@ -190,6 +190,7 @@ pub const SentPacketTracker = struct {
     loss_time: ?u64 = null,
     slots: [MAX_TRACKED_PACKETS]?SentPacket = [_]?SentPacket{null} ** MAX_TRACKED_PACKETS,
     retired_probes: [MAX_TRACKED_PACKETS]?SentPacket = [_]?SentPacket{null} ** MAX_TRACKED_PACKETS,
+    retired_probes_count: usize = 0,
 
     pub fn onPacketSent(self: *SentPacketTracker, pkt: SentPacket) !void {
         if (self.count == MAX_TRACKED_PACKETS or self.slots[self.tail] != null) return error.TrackerFull;
@@ -216,6 +217,7 @@ pub const SentPacketTracker = struct {
             };
             const target = retired orelse return null;
             target.* = pkt; // Still in flight; do not release congestion credit.
+            self.retired_probes_count += 1;
             var j = i;
             while (j + 1 < self.count) : (j += 1) self.slots[(self.head + j) % MAX_TRACKED_PACKETS] = self.slots[(self.head + j + 1) % MAX_TRACKED_PACKETS];
             self.tail = (self.tail + MAX_TRACKED_PACKETS - 1) % MAX_TRACKED_PACKETS;
@@ -244,10 +246,16 @@ pub const SentPacketTracker = struct {
     };
 
     pub fn ackRttSample(self: *const SentPacketTracker, ack: frame.Frame.AckFrame, now_ns: u64) ?u64 {
-        for (self.slots) |slot| if (slot) |pkt| {
-            if (pkt.packet_number == ack.largest_acknowledged and pkt.ack_eliciting and now_ns >= pkt.time_sent_ns)
-                return now_ns - pkt.time_sent_ns;
-        };
+        if (self.count == 0) return null;
+        var i: usize = self.count;
+        while (i > 0) {
+            i -= 1;
+            const idx = (self.head + i) % MAX_TRACKED_PACKETS;
+            if (self.slots[idx]) |pkt| {
+                if (pkt.packet_number == ack.largest_acknowledged and pkt.ack_eliciting and now_ns >= pkt.time_sent_ns)
+                    return now_ns - pkt.time_sent_ns;
+            }
+        }
         return null;
     }
 
@@ -286,20 +294,23 @@ pub const SentPacketTracker = struct {
             self.largest_acked = ack.largest_acknowledged;
         }
 
-        for (&self.retired_probes) |*slot| {
-            const pkt = slot.* orelse continue;
-            for (intervals) |interval| {
-                if (pkt.packet_number >= interval.low and pkt.packet_number <= interval.high) {
-                    self.bytes_in_flight -|= pkt.bytes_sent;
-                    res.acked_packets += 1;
-                    res.acked_bytes += pkt.bytes_sent;
-                    res.delivered_bytes += pkt.bytes_sent;
-                    if (pkt.delivery) |snapshot| {
-                        if (res.delivery == null or snapshot.delivered > res.delivery.?.delivered or
-                            (snapshot.delivered == res.delivery.?.delivered and snapshot.sent_time_ns > res.delivery.?.sent_time_ns)) res.delivery = snapshot;
+        if (self.retired_probes_count > 0) {
+            for (&self.retired_probes) |*slot| {
+                const pkt = slot.* orelse continue;
+                for (intervals) |interval| {
+                    if (pkt.packet_number >= interval.low and pkt.packet_number <= interval.high) {
+                        self.bytes_in_flight -|= pkt.bytes_sent;
+                        res.acked_packets += 1;
+                        res.acked_bytes += pkt.bytes_sent;
+                        res.delivered_bytes += pkt.bytes_sent;
+                        if (pkt.delivery) |snapshot| {
+                            if (res.delivery == null or snapshot.delivered > res.delivery.?.delivered or
+                                (snapshot.delivered == res.delivery.?.delivered and snapshot.sent_time_ns > res.delivery.?.sent_time_ns)) res.delivery = snapshot;
+                        }
+                        slot.* = null;
+                        self.retired_probes_count -= 1;
+                        break;
                     }
-                    slot.* = null;
-                    break;
                 }
             }
         }
