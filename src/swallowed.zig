@@ -15,6 +15,7 @@ pub const Site = enum(u8) {
     deinit_put,
     bench_ingest,
     thread_yield,
+    early_pkt,
 };
 
 const SLOT_COUNT = 16;

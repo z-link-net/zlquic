@@ -435,6 +435,8 @@ pub const NativeConnection = struct {
     tls_flight: ?tp.ServerFlight = null,
     initial_crypto_rx: CryptoMessage = .{},
     handshake_crypto_rx: CryptoMessage = .{},
+    early_packets: [2]struct { len: u16, data: [1500]u8 } = undefined,
+    early_packet_count: u8 = 0,
 
     // HTTP/3 派发器与对端设置
     http3_dispatcher: ?Http3Dispatcher = null,
@@ -676,8 +678,29 @@ pub const NativeConnection = struct {
         self.gate.tx_count -= 1;
     }
 
-    fn appKeysReady(self: *const NativeConnection) bool {
+    pub fn appKeysReady(self: *const NativeConnection) bool {
         return self.app_key_update != null or self.app_space.crypto_keys.tx_aead != null;
+    }
+
+    pub fn bufferEarlyPacket(self: *NativeConnection, pkt: []const u8) !void {
+        if (self.early_packet_count >= 2) return error.BufferFull;
+        if (pkt.len > 1500) return error.PacketTooLarge;
+        const idx = self.early_packet_count;
+        self.early_packets[idx].len = @intCast(pkt.len);
+        @memcpy(self.early_packets[idx].data[0..pkt.len], pkt);
+        self.early_packet_count += 1;
+    }
+
+    pub fn flushEarlyPackets(self: *NativeConnection) void {
+        if (self.early_packet_count == 0) return;
+        const count = self.early_packet_count;
+        self.early_packet_count = 0;
+        for (0..count) |i| {
+            const ep = &self.early_packets[i];
+            self.ingestDatagram(ep.data[0..ep.len], self.last_activity_ts) catch |err| {
+                std.log.warn("flushEarlyPackets short packet failed: {}", .{err});
+            };
+        }
     }
 
     /// P0-opt: 本端 ACK 的 ack_delay 编码值（RFC 9000 §19.3.1）：自 largest_rx_pn
@@ -1323,6 +1346,12 @@ pub const NativeConnection = struct {
                     .one_rtt => unreachable,
                 };
             } else {
+                if (!self.appKeysReady()) {
+                    self.bufferEarlyPacket(remaining) catch {
+                        swallowed.note(.early_pkt);
+                    };
+                    break;
+                }
                 consumed = try self.handleShortPacket(remaining);
             }
 
@@ -1928,6 +1957,7 @@ pub const NativeConnection = struct {
                 self.h3_control_pending = true;
                 try self.queueHandshakeAck();
                 self.flushRetransmissions();
+                self.flushEarlyPackets();
             }
         }
         return unprotect_res.consumed_bytes;

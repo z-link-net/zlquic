@@ -28,6 +28,51 @@ pub const NativeConnection = connection.NativeConnection;
 pub const ConnectionState = connection.ConnectionState;
 pub const Http3Dispatcher = connection.Http3Dispatcher;
 
+/// B5 pacing/cwnd 门控与 offer/commit 观测计数（进程级聚合，跨 worker 原子累加）。
+/// 仅观测，不改变门控/派发行为；worker 经 zlcore.quic.zlquic.engine.native 读取并
+/// 周期导出 QUIC_TX_DIAG，用于证实限速/饱和负载下 pacing/cwnd 是否真正门控 TX。
+/// offered=引擎 pollTransmit 产出报文数；committed=onTxCommitted 接受前缀数；
+/// pacing_gated/cwnd_gated=起搏/拥塞窗口门控命中次数（快速门控+整批内门控）。
+pub var g_tx_offered: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+pub var g_tx_committed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+pub var g_tx_pacing_gated: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+pub var g_tx_cwnd_gated: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+/// B5 TX 观测计数快照。offered>=committed 恒成立（每次 commit 接受数<=该次 offer），
+/// short_writes=offered-committed 即 socket 短写残留待复投报文数。
+pub const TxCounters = struct {
+    offered: u64,
+    committed: u64,
+    pacing_gated: u64,
+    cwnd_gated: u64,
+};
+
+/// 读取进程级 TX 观测计数快照（monotonic 无锁读，供 worker 周期导出）。
+pub fn txCountersSnapshot() TxCounters {
+    return .{
+        .offered = g_tx_offered.load(.monotonic),
+        .committed = g_tx_committed.load(.monotonic),
+        .pacing_gated = g_tx_pacing_gated.load(.monotonic),
+        .cwnd_gated = g_tx_cwnd_gated.load(.monotonic),
+    };
+}
+
+/// 测试隔离：重置进程级 TX 计数（单测前重置、后恢复，避免跨用例共享可变全局）。
+fn txCountersReset() void {
+    g_tx_offered.store(0, .monotonic);
+    g_tx_committed.store(0, .monotonic);
+    g_tx_pacing_gated.store(0, .monotonic);
+    g_tx_cwnd_gated.store(0, .monotonic);
+}
+
+/// 测试隔离：恢复保存的进程级 TX 计数快照。
+fn txCountersRestore(s: TxCounters) void {
+    g_tx_offered.store(s.offered, .monotonic);
+    g_tx_committed.store(s.committed, .monotonic);
+    g_tx_pacing_gated.store(s.pacing_gated, .monotonic);
+    g_tx_cwnd_gated.store(s.cwnd_gated, .monotonic);
+}
+
 pub const NativeQuicEngine = struct {
     allocator: std.mem.Allocator,
     config: QuicConfig,
@@ -260,6 +305,12 @@ pub const NativeQuicEngine = struct {
 
                 if (self.connections.get(dcid)) |conn| {
                     if (!conn.matchesDatagram(dgram)) continue;
+                    if (!conn.appKeysReady()) {
+                        conn.bufferEarlyPacket(dgram.data) catch {
+                            swallowed.note(.early_pkt);
+                        };
+                        continue;
+                    }
                     conn.ingestDatagram(dgram.data, now_ts) catch |err| {
                         std.log.warn("ingestDatagram short packet failed: {}", .{err});
                         closeForIngestError(conn, err);
@@ -352,8 +403,12 @@ pub const NativeQuicEngine = struct {
 
             // 快速门控 2：若首包为已建立应用数据，预判 cwnd 与起搏；受限则登记超时后直接跳过连接，消除空转计算
             if (head_pkt.space == .app and head_pkt.tracked and conn.gate.state == .established) {
-                if (offered_inflight +| head_pkt.len > conn.congestion_ctrl.congestion_window) continue;
+                if (offered_inflight +| head_pkt.len > conn.congestion_ctrl.congestion_window) {
+                    _ = g_tx_cwnd_gated.fetchAdd(1, .monotonic);
+                    continue;
+                }
                 if (offered_inflight > 0 and now_ts < conn.gate.next_pacing_ts) {
+                    _ = g_tx_pacing_gated.fetchAdd(1, .monotonic);
                     if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                     continue;
                 }
@@ -383,11 +438,15 @@ pub const NativeQuicEngine = struct {
                 // CONNECTION_CLOSE）同样放行避免延迟连接拆除。窗口不足时该连接
                 // 剩余报文留在 pending_tx，ACK 释放窗口后经 ingest 重新触发派发。
                 if (pkt.space == .app and pkt.tracked and conn.gate.state == .established) {
-                    if (offered_inflight +| pkt.len > conn.congestion_ctrl.congestion_window) break;
+                    if (offered_inflight +| pkt.len > conn.congestion_ctrl.congestion_window) {
+                        _ = g_tx_cwnd_gated.fetchAdd(1, .monotonic);
+                        break;
+                    }
                     // 起搏门控：稳态下未到 next_pacing_ts 则本连接本轮停发，剩余
                     // app 报文留在 pending_tx，并把唤醒点并入 earliest_expiry 使调度
                     // 器（worker 的 nextDeadline/onTimeout）按起搏间隔准点复投。
                     if (pacing_active and now_ts < offered_pacing_ts) {
+                        _ = g_tx_pacing_gated.fetchAdd(1, .monotonic);
                         if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                         break;
                     }
@@ -422,6 +481,7 @@ pub const NativeQuicEngine = struct {
         }
         self.tx_pending_conns.items.len = write_idx;
         self.tx_offered_count = out_count;
+        _ = g_tx_offered.fetchAdd(out_count, .monotonic);
         return out_count;
     }
 
@@ -453,6 +513,7 @@ pub const NativeQuicEngine = struct {
         }
         self.tx_offered_count = 0;
         self.packets_sent += accepted;
+        _ = g_tx_committed.fetchAdd(accepted, .monotonic);
     }
 
     fn v2NextDeadline(ctx: *anyopaque) ?u64 {
@@ -879,6 +940,85 @@ test "engine: pollTransmit bounds established app batch by congestion window" {
 
     // 1200 + 1200 fits, a second packet would exceed the window.
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, 1_000_000_000));
+}
+
+test "engine: tx counters record cwnd-gated batch and offer/commit" {
+    const testing = std.testing;
+    const saved = txCountersSnapshot();
+    defer txCountersRestore(saved);
+    txCountersReset();
+    const engine = try NativeQuicEngine.init(testing.allocator, .{});
+    defer engine.deinit();
+    const scid = trait.ConnectionId.init("cwcnt001");
+    const conn = try NativeConnection.init(testing.allocator, scid, trait.ConnectionId.init("peer0001"), .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
+    conn.gate.address_validated = true;
+    // 连接由 engine.deinit() 统一下线（connections 表持有所有权）。
+    try engine.connections.put(scid, conn);
+    try engine.active_conns.append(testing.allocator, conn);
+    // 隔离 cwnd：smoothed_rtt=0 → pacing_interval=0（pacing 不生效）；cwnd=2500，
+    // in-flight=1200，每报文 1200B → 整批仅容 1 个，第 2 个触发 cwnd 内门控。
+    conn.gate.state = .established;
+    conn.rtt.smoothed_rtt = 0;
+    conn.congestion_ctrl.congestion_window = 2_500;
+    conn.app_sent.bytes_in_flight = 1_200;
+    for (0..4) |i| {
+        conn.pending_tx[i] = .{ .len = 1_200, .pn = @intCast(i), .space = .app, .tracked = true, .ack_eliciting = true };
+        @memset(conn.pending_tx[i].data[0..1_200], @intCast(i + 1));
+    }
+    conn.gate.tx_head = 0;
+    conn.gate.tx_tail = 4;
+    conn.gate.tx_count = 4;
+    engine.markTxPending(conn);
+    const v2 = engine.quicEngineV2();
+    var buffers: [4][1_200]u8 = undefined;
+    var out: [4]trait.TransmitDatagram = undefined;
+    for (&out, 0..) |*slot, i| slot.* = .{ .data = &buffers[i], .dst_addr = .{} };
+    try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, 1_000_000_000));
+    const c = txCountersSnapshot();
+    try testing.expectEqual(@as(u64, 1), c.offered);
+    try testing.expectEqual(@as(u64, 1), c.cwnd_gated);
+    try testing.expectEqual(@as(u64, 0), c.pacing_gated);
+    try testing.expectEqual(@as(u64, 0), c.committed);
+    v2.onTxCommitted(1);
+    try testing.expectEqual(@as(u64, 1), txCountersSnapshot().committed);
+}
+
+test "engine: tx counters record pacing-gated batch" {
+    const testing = std.testing;
+    const saved = txCountersSnapshot();
+    defer txCountersRestore(saved);
+    txCountersReset();
+    const engine = try NativeQuicEngine.init(testing.allocator, .{});
+    defer engine.deinit();
+    const scid = trait.ConnectionId.init("pacnt001");
+    const conn = try NativeConnection.init(testing.allocator, scid, trait.ConnectionId.init("peer0001"), .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
+    conn.gate.address_validated = true;
+    try engine.connections.put(scid, conn);
+    try engine.active_conns.append(testing.allocator, conn);
+    // 隔离 pacing：cwnd 足够宽（120000），in-flight=1200>0 令 pacing_active 生效；
+    // RTT=20ms, mds=1200 → interval=200µs。首包放行后第 2 包未到起搏点被门控。
+    conn.gate.state = .established;
+    conn.rtt.smoothed_rtt = 20_000_000;
+    conn.congestion_ctrl.congestion_window = 120_000;
+    conn.app_sent.bytes_in_flight = 1_200;
+    for (0..4) |i| {
+        conn.pending_tx[i] = .{ .len = 4, .pn = @intCast(i), .space = .app, .tracked = true, .ack_eliciting = true };
+        @memset(conn.pending_tx[i].data[0..4], @intCast(i + 1));
+    }
+    conn.gate.tx_head = 0;
+    conn.gate.tx_tail = 4;
+    conn.gate.tx_count = 4;
+    engine.markTxPending(conn);
+    const v2 = engine.quicEngineV2();
+    var buffers: [4][8]u8 = undefined;
+    var out: [4]trait.TransmitDatagram = undefined;
+    for (&out, 0..) |*slot, i| slot.* = .{ .data = &buffers[i], .dst_addr = .{} };
+    const T: u64 = 1_000_000_000;
+    try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, T));
+    const c = txCountersSnapshot();
+    try testing.expectEqual(@as(u64, 1), c.offered);
+    try testing.expectEqual(@as(u64, 1), c.pacing_gated);
+    try testing.expectEqual(@as(u64, 0), c.cwnd_gated);
 }
 
 test "engine: PTO starts only after a tracked datagram is committed" {
