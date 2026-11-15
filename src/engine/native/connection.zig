@@ -1867,12 +1867,15 @@ pub const NativeConnection = struct {
         if (include_ack) pos += try self.appendAckFrame(pn_space, payload[pos..]);
         pos += try FrameWriter.writeCrypto(payload[pos..], snapshot.offset, snapshot.payload);
         if (space == .initial) {
-            // At this size the QUIC length field takes two bytes. Include the
-            // complete long header, two-byte PN and 16-byte AEAD tag when
-            // padding the UDP datagram to 1200 bytes.
-            const overhead = 28 + @as(usize, self.dcid.len) + @as(usize, self.scid.len);
-            const min_payload = 1200 - overhead;
-            if (pos < min_payload) pos += try FrameWriter.writePadding(payload[pos..], min_payload - pos);
+            // P2-opt: QUIC Packet Coalescing (RFC 9000 §12.2 / §14.1)
+            // 若 Handshake 也有数据待发，Initial 不需要单独 padding 到 1200 字节，
+            // 由引擎在发送时聚合为单个 UDP 数据报并补齐 1200 字节。
+            const handshake_ready = self.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.handshake)] != 0;
+            if (!handshake_ready) {
+                const overhead = 28 + @as(usize, self.dcid.len) + @as(usize, self.scid.len);
+                const min_payload = 1200 - overhead;
+                if (pos < min_payload) pos += try FrameWriter.writePadding(payload[pos..], min_payload - pos);
+            }
         }
         // P1-opt: 直接加密到出站槽位，省去 1500 字节 wire 暂存与二次 memcpy
         const slot = try self.reserveSpaceFor(tx_space, probe);

@@ -89,6 +89,7 @@ pub const NativeQuicEngine = struct {
     // pollTransmit borrows queued packets until onTxCommitted reports the
     // accepted prefix. Keep the connection for each offered datagram.
     tx_offered: [256]*NativeConnection = undefined,
+    tx_offered_pkts: [256]u8 = undefined,
     tx_offered_count: usize = 0,
     rotate_idx: usize = 0,
 
@@ -476,6 +477,52 @@ pub const NativeQuicEngine = struct {
                 slot.dst_addr = conn.remote_addr;
                 offered_bytes +|= pkt.len;
                 self.tx_offered[out_count] = conn;
+                var pkts_in_dgram: u8 = 1;
+
+                // P2-opt: QUIC Packet Coalescing (RFC 9000 §12.2 / §14.1)
+                // 若当前报文带有 Long Header（含 Length 字段），且同一个连接后续还有待发报文，
+                // 在不超过 MTU (1472 / slot.data.len) 的前提下拼接输出为同一个 UDP 数据报。
+                var has_initial = (pkt.space == .initial);
+                var last_space = pkt.space;
+                while (last_space != .app and packet_idx + 1 < conn.gate.tx_count) {
+                    const next_pkt = &conn.pending_tx[(conn.gate.tx_head + packet_idx + 1) % connection.MAX_PENDING_TX];
+                    if (slot.len + next_pkt.len > slot.data.len or slot.len + next_pkt.len > 1472) break;
+                    if (!conn.gate.address_validated and conn.gate.bytes_sent +| offered_bytes +| next_pkt.len > conn.gate.bytes_received *| 3) break;
+                    if (next_pkt.space == .app and next_pkt.tracked and conn.gate.state == .established) {
+                        if (offered_inflight +| next_pkt.len > conn.congestion_ctrl.congestion_window) break;
+                        if (pacing_active and now_ts < offered_pacing_ts) break;
+                    }
+                    const next_pf = switch (next_pkt.space) {
+                        .initial => blk: {
+                            if (initial_pf == null) initial_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.initial_space.sent_numbers);
+                            break :blk &initial_pf.?;
+                        },
+                        .handshake => blk: {
+                            if (handshake_pf == null) handshake_pf = connection.recovery.SentNumberHistory.Preflight.init(&conn.handshake_space.sent_numbers);
+                            break :blk &handshake_pf.?;
+                        },
+                        .app => &app_pf,
+                    };
+                    if (next_pf.record(next_pkt.pn)) |_| {} else |_| break;
+                    @memcpy(slot.data[slot.len .. slot.len + next_pkt.len], next_pkt.data[0..next_pkt.len]);
+                    slot.len += next_pkt.len;
+                    offered_bytes +|= next_pkt.len;
+                    if (next_pkt.space == .app and next_pkt.tracked and conn.gate.state == .established) {
+                        if (pacing_active) offered_pacing_ts +|= pacing_interval;
+                        offered_inflight += next_pkt.len;
+                    }
+                    if (next_pkt.space == .initial) has_initial = true;
+                    last_space = next_pkt.space;
+                    packet_idx += 1;
+                    pkts_in_dgram += 1;
+                }
+                // RFC 9000 §14.1: 若合并后的 UDP 报文包含 Initial 报文且不足 1200 字节，补充 0x00 PADDING
+                if (has_initial and slot.len < 1200 and slot.data.len >= 1200) {
+                    @memset(slot.data[slot.len..1200], 0);
+                    slot.len = 1200;
+                }
+
+                self.tx_offered_pkts[out_count] = pkts_in_dgram;
                 out_count += 1;
             }
         }
@@ -489,16 +536,20 @@ pub const NativeQuicEngine = struct {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
         const accepted = @min(@as(usize, committed_count), self.tx_offered_count);
         var last_conn: ?*NativeConnection = null;
-        for (self.tx_offered[0..accepted]) |conn| {
-            const pkt = conn.peekPendingTx().?;
-            if (pkt.space == .app and pkt.tracked and conn.gate.state == .established and conn.app_sent.bytes_in_flight > 0) {
-                const interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
-                if (interval > 0) {
-                    conn.gate.next_pacing_ts = @max(conn.gate.next_pacing_ts, self.cached_ts) +| interval;
-                    self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
+        var total_pkts_sent: usize = 0;
+        for (self.tx_offered[0..accepted], self.tx_offered_pkts[0..accepted]) |conn, pkts_in_dgram| {
+            for (0..pkts_in_dgram) |_| {
+                const pkt = conn.peekPendingTx().?;
+                if (pkt.space == .app and pkt.tracked and conn.gate.state == .established and conn.app_sent.bytes_in_flight > 0) {
+                    const interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
+                    if (interval > 0) {
+                        conn.gate.next_pacing_ts = @max(conn.gate.next_pacing_ts, self.cached_ts) +| interval;
+                        self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
+                    }
                 }
+                conn.consumePendingTxPacket(self.cached_ts);
+                total_pkts_sent += 1;
             }
-            conn.consumePendingTxPacket(self.cached_ts);
             if (conn != last_conn) {
                 if (last_conn) |c| {
                     c.postTxFlush();
@@ -512,7 +563,7 @@ pub const NativeQuicEngine = struct {
             if (c.recoveryDeadline()) |dl| self.earliest_expiry = @min(self.earliest_expiry, dl);
         }
         self.tx_offered_count = 0;
-        self.packets_sent += accepted;
+        self.packets_sent += total_pkts_sent;
         _ = g_tx_committed.fetchAdd(accepted, .monotonic);
     }
 
@@ -1019,6 +1070,50 @@ test "engine: tx counters record pacing-gated batch" {
     try testing.expectEqual(@as(u64, 1), c.offered);
     try testing.expectEqual(@as(u64, 1), c.pacing_gated);
     try testing.expectEqual(@as(u64, 0), c.cwnd_gated);
+}
+
+test "engine: pollTransmit coalesces Initial and Handshake into a single datagram" {
+    const testing = std.testing;
+    const engine = try NativeQuicEngine.init(testing.allocator, .{});
+    defer engine.deinit();
+    const scid = trait.ConnectionId.init("coalesc1");
+    const conn = try NativeConnection.init(testing.allocator, scid, trait.ConnectionId.init("peer0001"), .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
+    conn.gate.address_validated = true;
+    try engine.connections.put(scid, conn);
+    try engine.active_conns.append(testing.allocator, conn);
+
+    // 构造 2 个待发报文：Slot 0 为 Initial (200B)，Slot 1 为 Handshake (600B)
+    conn.pending_tx[0] = .{ .len = 200, .pn = 0, .space = .initial, .tracked = true, .ack_eliciting = true };
+    @memset(conn.pending_tx[0].data[0..200], 0x11);
+    conn.pending_tx[1] = .{ .len = 600, .pn = 0, .space = .handshake, .tracked = true, .ack_eliciting = true };
+    @memset(conn.pending_tx[1].data[0..600], 0x22);
+    conn.gate.tx_head = 0;
+    conn.gate.tx_tail = 2;
+    conn.gate.tx_count = 2;
+
+    engine.markTxPending(conn);
+    const v2 = engine.quicEngineV2();
+
+    var buffer: [1500]u8 = undefined;
+    var out = [_]trait.TransmitDatagram{.{ .data = &buffer, .dst_addr = .{} }};
+    const produced = v2.pollTransmit(&out, 1_000_000_000);
+
+    // RFC 9000 §12.2 Coalescing: 2 个报文应合并为 1 个 UDP 数据报产出
+    try testing.expectEqual(@as(u32, 1), produced);
+    // RFC 9000 §14.1 Padding: 包含 Initial 的合并包补齐至 1200 字节
+    try testing.expectEqual(@as(usize, 1200), out[0].len);
+    // 验证前 200 字节为 Initial 内容，接下来的 600 字节为 Handshake 内容
+    try testing.expectEqual(@as(u8, 0x11), out[0].data[0]);
+    try testing.expectEqual(@as(u8, 0x11), out[0].data[199]);
+    try testing.expectEqual(@as(u8, 0x22), out[0].data[200]);
+    try testing.expectEqual(@as(u8, 0x22), out[0].data[799]);
+    // 尾部 400 字节为 0x00 PADDING
+    try testing.expectEqual(@as(u8, 0x00), out[0].data[800]);
+    try testing.expectEqual(@as(u8, 0x00), out[0].data[1199]);
+
+    // onTxCommitted(1) 应同步消费掉 connection 的全部 2 个待发报文
+    v2.onTxCommitted(1);
+    try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
 }
 
 test "engine: PTO starts only after a tracked datagram is committed" {
