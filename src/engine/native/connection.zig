@@ -63,6 +63,8 @@ pub const PnSpace = struct {
     rx_pns: frame.RxPacketRanges = .{},
     largest_acked_pn: ?u64 = null,
     ack_needed: bool = false,
+    /// P3-opt: ACK Decimation (RFC 9002 §2.1) 累计未确认的 ack-eliciting 包数
+    ack_eliciting_rx_count: u8 = 0,
     crypto_tx_offset: u64 = 0,
     crypto_rx_offset: u64 = 0,
     sent_numbers: recovery.SentNumberHistory = .{},
@@ -766,6 +768,7 @@ pub const NativeConnection = struct {
         slot.ack_eliciting = false;
         self.app_space.next_tx_pn += 1;
         self.app_space.ack_needed = false;
+        self.app_space.ack_eliciting_rx_count = 0;
     }
 
     fn countQueued(self: *const NativeConnection, space: TxSpace) usize {
@@ -1817,7 +1820,10 @@ pub const NativeConnection = struct {
         slot.pto_probe = probe;
         slot.retransmit_reservation = reservation;
         self.app_space.next_tx_pn += 1;
-        if (include_ack) self.app_space.ack_needed = false;
+        if (include_ack) {
+            self.app_space.ack_needed = false;
+            self.app_space.ack_eliciting_rx_count = 0;
+        }
     }
 
     fn flushCrypto(self: *NativeConnection) void {
@@ -2070,16 +2076,39 @@ pub const NativeConnection = struct {
         }
 
         const pn = unprotect_res.packet_number;
+        const prev_largest = self.app_space.largest_rx_pn;
+        const is_reordering = if (prev_largest) |lpn| pn < lpn or pn > lpn + 1 else false;
         if (self.app_space.largest_rx_pn == null or pn > self.app_space.largest_rx_pn.?) {
             self.app_space.largest_rx_pn = pn;
             self.app_space.largest_rx_ts = self.last_activity_ts;
         }
         self.app_space.rx_pns.insert(pn);
         var iter = FrameIterator.init(unprotect_res.payload);
+        var packet_ack_counted = false;
         while (try iter.next()) |f| {
+            var is_ack_eliciting = false;
+            var immediate_ack = false;
             switch (f) {
                 .ack, .padding, .connection_close => {},
-                else => self.app_space.ack_needed = true,
+                .ping, .handshake_done => {
+                    is_ack_eliciting = true;
+                    immediate_ack = true;
+                },
+                .stream => |sf| {
+                    is_ack_eliciting = true;
+                    if (sf.fin) immediate_ack = true;
+                },
+                else => is_ack_eliciting = true,
+            }
+            if (is_ack_eliciting) {
+                if (!packet_ack_counted) {
+                    packet_ack_counted = true;
+                    self.app_space.ack_eliciting_rx_count +|= 1;
+                }
+                // ACK Decimation (RFC 9002 §2.1): 乱序/空洞/PING/FIN 立即确认；稳态连续报文每 2 包回复一次
+                if (is_reordering or immediate_ack or self.app_space.ack_eliciting_rx_count >= 2) {
+                    self.app_space.ack_needed = true;
+                }
             }
             switch (f) {
                 .ack => |af| {
@@ -3241,6 +3270,62 @@ test "connection: message reset waits for retransmission ledger capacity" {
     try testing.expectEqual(@as(usize, 1), conn.pending_message_resets.count());
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
     try testing.expectEqual(@as(usize, 0), conn.pending_message_resets.count());
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
+}
+
+test "connection: ACK decimation delays ACK until second packet or reordering or FIN" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = provider.provider();
+    const conn = try testStreamConnection(testing.allocator, prov);
+    defer conn.deinit();
+    const key = [_]u8{0x11} ** 16;
+    const iv = [_]u8{0x22} ** 12;
+    const hp = [_]u8{0x33} ** 16;
+    conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&conn.app_space.crypto_keys.rx_iv, &iv);
+    var client = LevelCrypto{};
+    defer client.deinit(prov);
+    client.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    client.tx_hp = try prov.hpCreate(&hp);
+    @memcpy(&client.tx_iv, &iv);
+
+    // 1. Packet 0: normal stream data without FIN
+    var payload: [128]u8 = undefined;
+    const p0_len = try FrameWriter.writeStream(&payload, 0, 0, "hello", false);
+    var wire: [256]u8 = undefined;
+    const w0_len = try crypto.protectShortPacket(prov, &client, conn.scid, 0, 1, payload[0..p0_len], &wire);
+    try conn.ingestDatagram(wire[0..w0_len], 100);
+
+    // ACK Decimation: 第 1 个普通连续包不应立即回复 ACK (tx_count == 0)
+    try testing.expectEqual(@as(usize, 0), conn.gate.tx_count);
+    try testing.expect(!conn.app_space.ack_needed);
+    try testing.expectEqual(@as(u8, 1), conn.app_space.ack_eliciting_rx_count);
+
+    // 2. Packet 1: 连续第 2 个普通包 (pn=1)，应触发 ACK 发送
+    const p1_len = try FrameWriter.writeStream(&payload, 0, 5, "world", false);
+    const w1_len = try crypto.protectShortPacket(prov, &client, conn.scid, 1, 1, payload[0..p1_len], &wire);
+    try conn.ingestDatagram(wire[0..w1_len], 110);
+
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
+    try testing.expect(!conn.app_space.ack_needed);
+    try testing.expectEqual(@as(u8, 0), conn.app_space.ack_eliciting_rx_count);
+    conn.consumePendingTxAt(120);
+
+    // 3. Packet 3: 乱序跳号包 (pn=3，跳过了 pn=2)，检测到洞立即触发 ACK
+    const p3_len = try FrameWriter.writeStream(&payload, 0, 10, "skip", false);
+    const w3_len = try crypto.protectShortPacket(prov, &client, conn.scid, 3, 1, payload[0..p3_len], &wire);
+    try conn.ingestDatagram(wire[0..w3_len], 130);
+
+    try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
+    conn.consumePendingTxAt(140);
+
+    // 4. Packet 4: 带有 FIN 的包，必须立即触发 ACK
+    const p4_len = try FrameWriter.writeStream(&payload, 0, 14, "!", true);
+    const w4_len = try crypto.protectShortPacket(prov, &client, conn.scid, 4, 1, payload[0..p4_len], &wire);
+    try conn.ingestDatagram(wire[0..w4_len], 150);
+
     try testing.expectEqual(@as(usize, 1), conn.gate.tx_count);
 }
 
