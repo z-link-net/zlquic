@@ -318,6 +318,7 @@ pub const SentPacketTracker = struct {
         while (i < self.count) : (i += 1) {
             const idx = (self.head + i) % MAX_TRACKED_PACKETS;
             if (self.slots[idx]) |pkt| {
+                if (pkt.packet_number > ack.largest_acknowledged) break;
                 var acknowledged = false;
                 for (intervals) |interval| {
                     if (pkt.packet_number >= interval.low and pkt.packet_number <= interval.high) {
@@ -366,9 +367,11 @@ pub const SentPacketTracker = struct {
         const rtt = @max(smoothed_rtt, latest_rtt);
         const delay = @max(rtt +| (rtt / K_TIME_THRESHOLD_DENOMINATOR), std.time.ns_per_ms);
         if (self.largest_acked) |largest| {
-            for (&self.slots) |*slot| {
-                const pkt = slot.* orelse continue;
-                if (pkt.packet_number > largest) continue;
+            var i: usize = 0;
+            while (i < self.count) : (i += 1) {
+                const idx = (self.head + i) % MAX_TRACKED_PACKETS;
+                const pkt = self.slots[idx] orelse continue;
+                if (pkt.packet_number > largest) break;
                 const deadline = pkt.time_sent_ns +| delay;
                 if (largest - pkt.packet_number >= K_PACKET_THRESHOLD or deadline <= now_ns) {
                     res.lost_packets += 1;
@@ -377,24 +380,26 @@ pub const SentPacketTracker = struct {
                     res.lost_pn_count += 1;
                     res.largest_lost_sent_time_ns = @max(res.largest_lost_sent_time_ns orelse 0, pkt.time_sent_ns);
                     if (pkt.in_flight) self.bytes_in_flight -|= pkt.bytes_sent;
-                    slot.* = null;
+                    self.slots[idx] = null;
                 } else {
                     self.loss_time = @min(self.loss_time orelse std.math.maxInt(u64), deadline);
                 }
             }
-        }
-        if (self.largest_acked) |largest| {
-            for (&self.retired_probes) |*slot| {
-                const pkt = slot.* orelse continue;
-                if (pkt.packet_number > largest) continue;
-                const deadline = pkt.time_sent_ns +| delay;
-                if (largest - pkt.packet_number >= K_PACKET_THRESHOLD or deadline <= now_ns) {
-                    res.lost_packets += 1;
-                    res.lost_bytes += pkt.bytes_sent;
-                    res.largest_lost_sent_time_ns = @max(res.largest_lost_sent_time_ns orelse 0, pkt.time_sent_ns);
-                    self.bytes_in_flight -|= pkt.bytes_sent;
-                    slot.* = null;
-                } else self.loss_time = @min(self.loss_time orelse std.math.maxInt(u64), deadline);
+            if (self.retired_probes_count > 0) {
+                for (&self.retired_probes) |*slot| {
+                    const pkt = slot.* orelse continue;
+                    if (pkt.packet_number > largest) continue;
+                    const deadline = pkt.time_sent_ns +| delay;
+                    if (largest - pkt.packet_number >= K_PACKET_THRESHOLD or deadline <= now_ns) {
+                        res.lost_packets += 1;
+                        res.lost_bytes += pkt.bytes_sent;
+                        res.largest_lost_sent_time_ns = @max(res.largest_lost_sent_time_ns orelse 0, pkt.time_sent_ns);
+                        self.bytes_in_flight -|= pkt.bytes_sent;
+                        slot.* = null;
+                        self.retired_probes_count -= 1;
+                        if (self.retired_probes_count == 0) break;
+                    } else self.loss_time = @min(self.loss_time orelse std.math.maxInt(u64), deadline);
+                }
             }
         }
         // 整理环头部的空槽

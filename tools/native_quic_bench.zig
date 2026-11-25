@@ -271,9 +271,10 @@ fn benchHandshakeThroughput(allocator: std.mem.Allocator, total_iterations: usiz
             }
         }
 
-        // 客户端接收服务端回包
+        // 客户端接收服务端回包（有界等待，防止服务端拒收后无限空转）
         var got_client = false;
-        while (!got_client) {
+        var wait_spins: usize = 0;
+        while (!got_client and wait_spins < 10000) : (wait_spins += 1) {
             const cn = client_transport.recvBatch(&client_views) catch 0;
             if (cn > 0) {
                 for (client_views[0..cn]) |*cv| {

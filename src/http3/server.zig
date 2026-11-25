@@ -707,13 +707,21 @@ pub fn encodeResponse(
     }
 
     // 3. 动态通用路径：用于任意状态码和自定义响应头
-    // QPACK 压缩 HEADERS payload（流式编码前置 :status，消除中间 headers_list 堆分配）
-    var qpack_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer qpack_buf.deinit(allocator);
-    try qpack.encodeResponseHeaders(resp.status, resp.headers, &qpack_buf, allocator);
-
-    // 写入 HEADERS 帧
-    try encodeFrame(FrameType.HEADERS, qpack_buf.items, out, allocator);
+    // 优先使用栈上固定缓冲区编码 QPACK HEADERS payload，仅超长头部回退至堆分配
+    var qpack_stack: [1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&qpack_stack);
+    var stack_qpack_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    if (qpack.encodeResponseHeaders(resp.status, resp.headers, &stack_qpack_buf, fba.allocator())) |_| {
+        try encodeFrame(FrameType.HEADERS, stack_qpack_buf.items, out, allocator);
+    } else |err| switch (err) {
+        error.OutOfMemory => {
+            var qpack_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+            defer qpack_buf.deinit(allocator);
+            try qpack.encodeResponseHeaders(resp.status, resp.headers, &qpack_buf, allocator);
+            try encodeFrame(FrameType.HEADERS, qpack_buf.items, out, allocator);
+        },
+        else => return err,
+    }
 
     // 如果有响应体，写入 DATA 帧
     if (resp.body.len > 0) {
