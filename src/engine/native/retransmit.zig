@@ -107,6 +107,9 @@ pub const Ledger = struct {
     space_copy_counts: [3]u32 = .{ 0, 0, 0 },
     /// 空间分区活动副本稀疏位图（每字 64 槽，消除对 copies 全表的 14KB 线性扫描）
     active_copies_by_space: [3][]u64,
+    /// W6: 空间分区条目与就绪未预留条目位图（每字 64 槽，消除 select 的 entries 线性扫描）
+    active_entries_by_space: [3][]u64,
+    ready_entries_by_space: [3][]u64,
 
     /// Slot and byte limits bound memory, including retained lost copies.
     pub fn init(allocator: std.mem.Allocator, max_ranges: usize, max_copies: usize, max_payload_bytes: usize) !Ledger {
@@ -129,6 +132,22 @@ pub const Ledger = struct {
             @memset(active_copies_by_space[s], 0);
             inited_spaces += 1;
         }
+        const entry_words = if (max_ranges == 0) 0 else (max_ranges + 63) / 64;
+        var active_entries_by_space: [3][]u64 = undefined;
+        var ready_entries_by_space: [3][]u64 = undefined;
+        var inited_entry_spaces: usize = 0;
+        errdefer for (0..inited_entry_spaces) |s| {
+            allocator.free(active_entries_by_space[s]);
+            allocator.free(ready_entries_by_space[s]);
+        };
+        for (0..3) |s| {
+            active_entries_by_space[s] = try allocator.alloc(u64, entry_words);
+            errdefer allocator.free(active_entries_by_space[s]);
+            ready_entries_by_space[s] = try allocator.alloc(u64, entry_words);
+            @memset(active_entries_by_space[s], 0);
+            @memset(ready_entries_by_space[s], 0);
+            inited_entry_spaces += 1;
+        }
         @memset(entries, null);
         @memset(copies, null);
         @memset(entry_gen, 0);
@@ -149,6 +168,8 @@ pub const Ledger = struct {
             .free_copies = max_copies,
             .max_payload_bytes = max_payload_bytes,
             .active_copies_by_space = active_copies_by_space,
+            .active_entries_by_space = active_entries_by_space,
+            .ready_entries_by_space = ready_entries_by_space,
         };
     }
 
@@ -161,8 +182,31 @@ pub const Ledger = struct {
         self.allocator.free(self.entry_next);
         self.allocator.free(self.copy_next);
         self.allocator.free(self.entry_gen);
-        for (0..3) |s| self.allocator.free(self.active_copies_by_space[s]);
+        for (0..3) |s| {
+            self.allocator.free(self.active_copies_by_space[s]);
+            self.allocator.free(self.active_entries_by_space[s]);
+            self.allocator.free(self.ready_entries_by_space[s]);
+        }
         self.* = undefined;
+    }
+
+    inline fn syncEntryBitmaps(self: *Ledger, index: usize) void {
+        const word = index / 64;
+        const mask = @as(u64, 1) << @intCast(index % 64);
+        if (self.entries[index]) |e| {
+            const s = @intFromEnum(e.range.space);
+            self.active_entries_by_space[s][word] |= mask;
+            if (e.ready and e.reserved == 0) {
+                self.ready_entries_by_space[s][word] |= mask;
+            } else {
+                self.ready_entries_by_space[s][word] &= ~mask;
+            }
+        } else {
+            for (0..3) |s| {
+                self.active_entries_by_space[s][word] &= ~mask;
+                self.ready_entries_by_space[s][word] &= ~mask;
+            }
+        }
     }
 
     fn takeEntrySlot(self: *Ledger) ?usize {
@@ -262,6 +306,7 @@ pub const Ledger = struct {
         self.space_entry_counts[@intFromEnum(space)] += 1;
         self.ready_entry_counts[@intFromEnum(space)] += 1;
         self.payload_bytes += payload.len;
+        self.syncEntryBitmaps(index);
         return id;
     }
 
@@ -287,13 +332,29 @@ pub const Ledger = struct {
     /// P1-opt: 预留标记改由 entry 上的计数承担，消除 entries×copies 嵌套扫描。
     /// 语义与旧实现一致：只要存在 .reserved 副本就跳过，probe 只放宽 ready 判定。
     pub fn select(self: *const Ledger, space: Space, probe: bool) ?Range {
-        if (self.space_entry_counts[@intFromEnum(space)] == 0) return null;
-        if (!probe and self.ready_entry_counts[@intFromEnum(space)] == 0) return null;
-        for (self.entries) |entry| if (entry) |e| {
-            if (e.range.space != space or (!probe and !e.ready)) continue;
-            if (e.reserved != 0) continue;
-            return e.range;
-        };
+        const s = @intFromEnum(space);
+        if (self.space_entry_counts[s] == 0) return null;
+        if (!probe) {
+            if (self.ready_entry_counts[s] == 0) return null;
+            for (self.ready_entries_by_space[s], 0..) |w, w_idx| {
+                if (w == 0) continue;
+                const idx = w_idx * 64 + @ctz(w);
+                return self.entries[idx].?.range;
+            }
+            return null;
+        }
+        for (self.active_entries_by_space[s], 0..) |w_init, w_idx| {
+            var w = w_init;
+            while (w != 0) {
+                const bit = @ctz(w);
+                const idx = w_idx * 64 + bit;
+                w &= w -% 1;
+                if (self.entries[idx]) |e| {
+                    if (e.reserved != 0) continue;
+                    return e.range;
+                }
+            }
+        }
         return null;
     }
 
@@ -336,6 +397,7 @@ pub const Ledger = struct {
         new_copy.next = entry.copy_index;
         entry.copy_index = copy_index;
         entry.reserved += 1;
+        self.syncEntryBitmaps(idIndex(id));
         self.space_copy_counts[@intFromEnum(space)] += 1;
         self.active_copies_by_space[@intFromEnum(space)][copy_index / 64] |= (@as(u64, 1) << @intCast(copy_index % 64));
         return .{ .token = token };
@@ -400,6 +462,7 @@ pub const Ledger = struct {
                 self.ready_entry_counts[@intFromEnum(entry.range.space)] -= 1;
             }
         }
+        self.syncEntryBitmaps(idIndex(slot.id));
     }
 
     pub fn cancel(self: *Ledger, reservation_id: Reservation) !void {
@@ -411,6 +474,7 @@ pub const Ledger = struct {
             std.debug.assert(entry.reserved != 0);
             entry.reserved -= 1;
             self.unlinkCopy(entry, copy_index);
+            self.syncEntryBitmaps(idIndex(id));
         }
         self.clearCopy(copy_index);
     }
@@ -466,6 +530,7 @@ pub const Ledger = struct {
                             if (!entry.ready) {
                                 entry.ready = true;
                                 self.ready_entry_counts[@intFromEnum(entry.range.space)] += 1;
+                                self.syncEntryBitmaps(idIndex(c.id));
                             }
                             entry.loss_epoch +%= 1;
                         }
@@ -586,6 +651,7 @@ pub const Ledger = struct {
             self.releaseEntrySlot(index);
         }
         self.entries[index] = null;
+        self.syncEntryBitmaps(index);
     }
 };
 
