@@ -38,6 +38,11 @@ pub var g_tx_committed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 pub var g_tx_pacing_gated: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 pub var g_tx_cwnd_gated: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
+var g_tx_poll_calls: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+var g_tx_poll_empty: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+var g_tx_polled_connections: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+var g_tx_expiry_connections: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
 /// B5 TX 观测计数快照。offered>=committed 恒成立（每次 commit 接受数<=该次 offer），
 /// short_writes=offered-committed 即 socket 短写残留待复投报文数。
 pub const TxCounters = struct {
@@ -45,6 +50,11 @@ pub const TxCounters = struct {
     committed: u64,
     pacing_gated: u64,
     cwnd_gated: u64,
+    poll_calls: u64 = 0,
+    poll_empty: u64 = 0,
+    polled_connections: u64 = 0,
+    expiry_connections: u64 = 0,
+    app_limited_signals: u64 = 0,
 };
 
 /// 读取进程级 TX 观测计数快照（monotonic 无锁读，供 worker 周期导出）。
@@ -54,6 +64,11 @@ pub fn txCountersSnapshot() TxCounters {
         .committed = g_tx_committed.load(.monotonic),
         .pacing_gated = g_tx_pacing_gated.load(.monotonic),
         .cwnd_gated = g_tx_cwnd_gated.load(.monotonic),
+        .poll_calls = g_tx_poll_calls.load(.monotonic),
+        .poll_empty = g_tx_poll_empty.load(.monotonic),
+        .polled_connections = g_tx_polled_connections.load(.monotonic),
+        .expiry_connections = g_tx_expiry_connections.load(.monotonic),
+        .app_limited_signals = connection.congestion.app_limited_signals.load(.monotonic),
     };
 }
 
@@ -63,6 +78,11 @@ fn txCountersReset() void {
     g_tx_committed.store(0, .monotonic);
     g_tx_pacing_gated.store(0, .monotonic);
     g_tx_cwnd_gated.store(0, .monotonic);
+    g_tx_poll_calls.store(0, .monotonic);
+    g_tx_poll_empty.store(0, .monotonic);
+    g_tx_polled_connections.store(0, .monotonic);
+    g_tx_expiry_connections.store(0, .monotonic);
+    connection.congestion.app_limited_signals.store(0, .monotonic);
 }
 
 /// 测试隔离：恢复保存的进程级 TX 计数快照。
@@ -71,6 +91,11 @@ fn txCountersRestore(s: TxCounters) void {
     g_tx_committed.store(s.committed, .monotonic);
     g_tx_pacing_gated.store(s.pacing_gated, .monotonic);
     g_tx_cwnd_gated.store(s.cwnd_gated, .monotonic);
+    g_tx_poll_calls.store(s.poll_calls, .monotonic);
+    g_tx_poll_empty.store(s.poll_empty, .monotonic);
+    g_tx_polled_connections.store(s.polled_connections, .monotonic);
+    g_tx_expiry_connections.store(s.expiry_connections, .monotonic);
+    connection.congestion.app_limited_signals.store(s.app_limited_signals, .monotonic);
 }
 
 pub const NativeQuicEngine = struct {
@@ -528,6 +553,11 @@ pub const NativeQuicEngine = struct {
         }
         self.tx_pending_conns.items.len = write_idx;
         self.tx_offered_count = out_count;
+        // Count only eligible polls. read_idx excludes the unvisited suffix
+        // preserved after filling the caller's output batch.
+        _ = g_tx_poll_calls.fetchAdd(1, .monotonic);
+        _ = g_tx_polled_connections.fetchAdd(read_idx, .monotonic);
+        if (out_count == 0) _ = g_tx_poll_empty.fetchAdd(1, .monotonic);
         _ = g_tx_offered.fetchAdd(out_count, .monotonic);
         return out_count;
     }
@@ -651,6 +681,7 @@ pub const NativeQuicEngine = struct {
         _ = sender;
         if (self.earliest_expiry > now_ts) return 0;
 
+        _ = g_tx_expiry_connections.fetchAdd(self.active_conns.items.len, .monotonic);
         var expired_count: usize = 0;
         var next_earliest: u64 = std.math.maxInt(u64);
         var i: usize = 0;

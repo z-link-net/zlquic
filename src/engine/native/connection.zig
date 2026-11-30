@@ -84,6 +84,7 @@ pub const PendingTxPacket = struct {
     space: TxSpace = .app,
     tracked: bool = false,
     pto_probe: bool = false,
+    response_fin: bool = false,
     ack_eliciting: bool = true,
     data: [1500]u8 = undefined,
 
@@ -146,8 +147,8 @@ const CryptoMessage = struct {
         return null;
     }
 };
-// Until completed-stream tombstones can be safely retired, cap retained
-// per-connection stream state. Exhaustion closes inbound traffic explicitly.
+// Bound active streams and exact final-size intervals per connection.
+// Exhaustion closes inbound traffic explicitly.
 const MAX_RETAINED_STREAMS: usize = @intCast(transport_params.native_max_retained_streams);
 const MAX_PENDING_RESPONSE_BYTES: usize = 1024 * 1024;
 const PendingResponse = struct { bytes: []const u8, cursor: usize = 0, owned: bool = false };
@@ -405,7 +406,7 @@ pub const NativeConnection = struct {
     peer_bidi_streams_closed: u64 = 0,
     // Retain exact final sizes for reclaimed streams; a high stream ID does not
     // imply that lower IDs have already arrived or been reclaimed.
-    reclaimed_streams: std.AutoHashMapUnmanaged(i64, u64) = .{},
+    reclaimed_streams: @import("closed_streams.zig").ClosedStreams = .{},
     data_received: u64 = 0,
     data_consumed: u64 = 0,
     pending_stream_credit: InlineStreamSet(64) = .{},
@@ -416,6 +417,7 @@ pub const NativeConnection = struct {
     stream_tx_limits: std.AutoHashMapUnmanaged(i64, u64) = .{},
     pending_responses: PendingResponses = .{},
     pending_response_bytes: usize = 0,
+    response_producer_drained: bool = false,
     // 响应发完但尚未安全释放的流标记集合；在 ingestDatagram 入口统一 sweep，
     // 避免在 handleShortPacket 持有 st 指针途中释放造成 use-after-free。
     pending_stream_reclaim: InlineStreamSet(64) = .{},
@@ -587,6 +589,21 @@ pub const NativeConnection = struct {
         return true;
     }
 
+    fn takeApplicationLimitedSignal(self: *NativeConnection, pkt: *const PendingTxPacket, flight: usize) bool {
+        if (!self.response_producer_drained or !pkt.response_fin or pkt.pto_probe or !pkt.ack_eliciting or
+            self.gate.state != .established or self.gate.tx_count != 1 or
+            self.pending_responses.count() != 0 or
+            self.retransmit_ledger.ready_entry_counts[@intFromEnum(retransmit.Space.application)] != 0)
+            return false;
+        const cc = &self.congestion_ctrl;
+        if (!congestion.CongestionController.isBbrFamily(cc.algo) or
+            flight +| pkt.len +| cc.max_datagram_size > cc.congestion_window)
+            return false;
+        self.response_producer_drained = false;
+        _ = congestion.app_limited_signals.fetchAdd(1, .monotonic);
+        return true;
+    }
+
     /// 确认消费队首数据报，推进队列游标（内部核心，供单包或批量消费）
     pub fn consumePendingTxPacket(self: *NativeConnection, now_ts: u64) void {
         if (self.gate.tx_count == 0) return;
@@ -609,11 +626,10 @@ pub const NativeConnection = struct {
                 .handshake => &self.handshake_sent,
                 .app => &self.app_sent,
             };
+            const flight = self.initial_sent.bytes_in_flight + self.handshake_sent.bytes_in_flight + self.app_sent.bytes_in_flight;
+            const app_limited = self.takeApplicationLimitedSignal(pkt, flight);
             tracker.onPacketSent(.{
-                // Queue emptiness cannot prove application limitation: flow control,
-                // tracker capacity and pacing can also stop packet production. Until
-                // explicit producer state exists, keep production samples unmarked.
-                .delivery = if (pkt.ack_eliciting) self.congestion_ctrl.delivery.sent(now_ts, self.initial_sent.bytes_in_flight + self.handshake_sent.bytes_in_flight + self.app_sent.bytes_in_flight, pkt.len, false) else null,
+                .delivery = if (pkt.ack_eliciting) self.congestion_ctrl.delivery.sent(now_ts, flight, pkt.len, app_limited) else null,
                 .pto_probe = pkt.pto_probe,
                 .packet_number = pkt.pn,
                 .time_sent_ns = now_ts,
@@ -802,11 +818,8 @@ pub const NativeConnection = struct {
             .app => &self.app_sent,
         };
         const queued = self.countQueued(space);
-        if (needed > (recovery.MAX_TRACKED_PACKETS - @as(usize, if (probe) 0 else 1)) -| (tracker.count + queued)) return false;
-        for (0..needed) |i| {
-            if (tracker.slots[(tracker.tail + queued + i) % recovery.MAX_TRACKED_PACKETS] != null) return false;
-        }
-        return true;
+        const capacity = recovery.MAX_TRACKED_PACKETS - @as(usize, if (probe) 0 else 1);
+        return needed <= capacity -| (tracker.count + queued);
     }
 
     /// 入队一个待发数据报（保留作为兼容入口）
@@ -1076,7 +1089,7 @@ pub const NativeConnection = struct {
         var stream = self.streams.get(reset.stream_id);
         if (stream == null) {
             if (try self.validateReclaimedStream(reset.stream_id, reset.final_size, 0, true)) return;
-            if (self.streams.count() + self.reclaimed_streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+            if (self.streams.count() + self.reclaimed_streams.range_count >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
             const fresh = try self.acquireStream(reset.stream_id);
             errdefer self.releaseStream(fresh);
             try fresh.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
@@ -1223,6 +1236,9 @@ pub const NativeConnection = struct {
             }
         }
         self.pending_responses.len = w_idx;
+        // This producer explicitly handed all response bytes to the transport.
+        // A flow-controlled or otherwise blocked response remains in the queue.
+        self.response_producer_drained = w_idx == 0 and congestion.CongestionController.isBbrFamily(self.congestion_ctrl.algo);
     }
 
     fn tryQueueClose(self: *NativeConnection) void {
@@ -1818,6 +1834,10 @@ pub const NativeConnection = struct {
         slot.pn = pn;
         slot.tracked = true;
         slot.pto_probe = probe;
+        slot.response_fin = switch (snapshot.kind) {
+            .stream => |stream| stream.fin and (stream.id & 3) == 0,
+            else => false,
+        };
         slot.retransmit_reservation = reservation;
         self.app_space.next_tx_pn += 1;
         if (include_ack) {
@@ -2120,7 +2140,7 @@ pub const NativeConnection = struct {
                 .max_data => |limit| self.max_data_remote = @max(self.max_data_remote, limit),
                 .max_stream_data => |credit| {
                     try self.validatePeerStreamCredit(credit.stream_id);
-                    if (self.stream_tx_finished.contains(credit.stream_id)) continue;
+                    if (self.stream_tx_finished.contains(credit.stream_id) or self.reclaimed_streams.get(credit.stream_id) != null) continue;
                     const old = self.stream_tx_limits.get(credit.stream_id) orelse switch (stream_mod.StreamType.fromId(credit.stream_id)) {
                         .client_bidi => self.max_stream_data_remote_bidi_local,
                         .server_bidi => self.max_stream_data_remote_bidi_remote,
@@ -2142,7 +2162,7 @@ pub const NativeConnection = struct {
                     var st = self.streams.get(sf.stream_id);
                     if (st == null) {
                         if (try self.validateReclaimedStream(sf.stream_id, sf.offset, sf.data.len, sf.fin)) continue;
-                        if (self.streams.count() + self.reclaimed_streams.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+                        if (self.streams.count() + self.reclaimed_streams.range_count >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
                         const new_stream = try self.acquireStream(sf.stream_id);
                         errdefer self.releaseStream(new_stream);
                         try new_stream.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
@@ -3795,4 +3815,25 @@ test "connection: configured tracker sustains and releases more than 64 ledger p
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = count - 1, .ack_delay = 0, .first_ack_range = count - 1 });
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
     try testing.expectEqual(@as(usize, 0), conn.app_sent.bytes_in_flight);
+}
+
+test "connection: BBR application limit requires a completed response and spare transport capacity" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try NativeConnection.init(a, ConnectionId.init("server01"), ConnectionId.init("original"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, null, 1, .bbr);
+    defer conn.deinit();
+    conn.gate.state = .established;
+    conn.gate.tx_count = 1;
+    var pending = PendingTxPacket{ .len = 100, .tracked = true, .response_fin = true };
+    try std.testing.expect(!conn.takeApplicationLimitedSignal(&pending, 0));
+    conn.response_producer_drained = true;
+    try std.testing.expect(!conn.takeApplicationLimitedSignal(&pending, conn.congestion_ctrl.congestion_window - 100));
+    pending.pto_probe = true;
+    try std.testing.expect(!conn.takeApplicationLimitedSignal(&pending, 0));
+    pending.pto_probe = false;
+    conn.gate.tx_count = 2;
+    try std.testing.expect(!conn.takeApplicationLimitedSignal(&pending, 0));
+    conn.gate.tx_count = 1;
+    try std.testing.expect(conn.takeApplicationLimitedSignal(&pending, 0));
+    try std.testing.expect(!conn.takeApplicationLimitedSignal(&pending, 0));
 }

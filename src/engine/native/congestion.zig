@@ -69,6 +69,8 @@ const BbrConst = struct {
 };
 
 /// Connection-wide delivery snapshots use actual committed sends, across PN spaces.
+pub var app_limited_signals: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
 pub const DeliverySnapshot = struct {
     delivered: u64,
     delivered_time_ns: u64,
@@ -165,7 +167,7 @@ pub const CongestionController = struct {
     /// v2：recover 至少经历一个完整 RTT 轮
     bbr_recover_round_seen: bool = false,
 
-    fn isBbrFamily(algo: QuicConfig.CongestionControl) bool {
+    pub fn isBbrFamily(algo: QuicConfig.CongestionControl) bool {
         return switch (algo) {
             .bbr, .bbr2, .bbr3 => true,
             .cubic, .reno => false,

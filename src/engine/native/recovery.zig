@@ -183,9 +183,10 @@ pub const MAX_TRACKED_PACKETS: usize = @import("build_options").native_tracked_p
 
 pub const SentPacketTracker = struct {
     bytes_in_flight: usize = 0,
+    // count tracks occupied slots. span also includes holes from sparse ACKs.
     count: usize = 0,
+    span: usize = 0,
     head: usize = 0,
-    tail: usize = 0,
     largest_acked: ?u64 = null,
     loss_time: ?u64 = null,
     slots: [MAX_TRACKED_PACKETS]?SentPacket = [_]?SentPacket{null} ** MAX_TRACKED_PACKETS,
@@ -193,21 +194,47 @@ pub const SentPacketTracker = struct {
     retired_probes_count: usize = 0,
 
     pub fn onPacketSent(self: *SentPacketTracker, pkt: SentPacket) !void {
-        if (self.count == MAX_TRACKED_PACKETS or self.slots[self.tail] != null) return error.TrackerFull;
+        if (self.count == MAX_TRACKED_PACKETS) return error.TrackerFull;
+        if (self.span == MAX_TRACKED_PACKETS) self.compactSlots();
 
-        self.slots[self.tail] = pkt;
+        self.slots[self.slotIndex(self.span)] = pkt;
+        self.span += 1;
         if (pkt.in_flight) {
             self.bytes_in_flight += pkt.bytes_sent;
         }
-        self.tail = (self.tail + 1) % MAX_TRACKED_PACKETS;
         self.count += 1;
+    }
+
+    fn slotIndex(self: *const SentPacketTracker, offset: usize) usize {
+        return (self.head + offset) % MAX_TRACKED_PACKETS;
+    }
+
+    fn trimHead(self: *SentPacketTracker) void {
+        while (self.span > 0 and self.slots[self.head] == null) {
+            self.head = self.slotIndex(1);
+            self.span -= 1;
+        }
+    }
+
+    fn compactSlots(self: *SentPacketTracker) void {
+        var write: usize = 0;
+        for (0..self.span) |read| {
+            const src = self.slotIndex(read);
+            const packet = self.slots[src] orelse continue;
+            if (read != write) {
+                self.slots[self.slotIndex(write)] = packet;
+                self.slots[src] = null;
+            }
+            write += 1;
+        }
+        self.span = write;
     }
 
     /// Retire only redundant PTO metadata, never an original data packet.
     /// The sent-number history still validates late ACKs. This is not loss.
     pub fn retireProbe(self: *SentPacketTracker) ?u64 {
-        for (0..self.count) |i| {
-            const idx = (self.head + i) % MAX_TRACKED_PACKETS;
+        for (0..self.span) |i| {
+            const idx = self.slotIndex(i);
             const pkt = self.slots[idx] orelse continue;
             if (!pkt.pto_probe) continue;
             var retired: ?*?SentPacket = null;
@@ -218,11 +245,9 @@ pub const SentPacketTracker = struct {
             const target = retired orelse return null;
             target.* = pkt; // Still in flight; do not release congestion credit.
             self.retired_probes_count += 1;
-            var j = i;
-            while (j + 1 < self.count) : (j += 1) self.slots[(self.head + j) % MAX_TRACKED_PACKETS] = self.slots[(self.head + j + 1) % MAX_TRACKED_PACKETS];
-            self.tail = (self.tail + MAX_TRACKED_PACKETS - 1) % MAX_TRACKED_PACKETS;
-            self.slots[self.tail] = null;
+            self.slots[idx] = null;
             self.count -= 1;
+            self.trimHead();
             return pkt.packet_number;
         }
         return null;
@@ -247,10 +272,10 @@ pub const SentPacketTracker = struct {
 
     pub fn ackRttSample(self: *const SentPacketTracker, ack: frame.Frame.AckFrame, now_ns: u64) ?u64 {
         if (self.count == 0) return null;
-        var i: usize = self.count;
+        var i: usize = self.span;
         while (i > 0) {
             i -= 1;
-            const idx = (self.head + i) % MAX_TRACKED_PACKETS;
+            const idx = self.slotIndex(i);
             if (self.slots[idx]) |pkt| {
                 if (pkt.packet_number == ack.largest_acknowledged and pkt.ack_eliciting and now_ns >= pkt.time_sent_ns)
                     return now_ns - pkt.time_sent_ns;
@@ -274,7 +299,7 @@ pub const SentPacketTracker = struct {
     }
 
     pub fn onAckFrame(self: *SentPacketTracker, ack: frame.Frame.AckFrame, now_ns: u64, smoothed_rtt: u64, latest_rtt: u64) AckProcessResult {
-        if (self.count == 0) return .{};
+        if (self.count == 0 and self.retired_probes_count == 0) return .{};
         const intervals = decodeAckRanges(ack) catch return .{};
         return self.onAckFrameWithIntervals(ack, intervals.slice(), now_ns, smoothed_rtt, latest_rtt);
     }
@@ -288,7 +313,7 @@ pub const SentPacketTracker = struct {
         latest_rtt: u64,
     ) AckProcessResult {
         var res = AckProcessResult{};
-        if (self.count == 0) return res;
+        if (self.count == 0 and self.retired_probes_count == 0) return res;
 
         if (self.largest_acked == null or ack.largest_acknowledged > self.largest_acked.?) {
             self.largest_acked = ack.largest_acknowledged;
@@ -315,8 +340,8 @@ pub const SentPacketTracker = struct {
             }
         }
         var i: usize = 0;
-        while (i < self.count) : (i += 1) {
-            const idx = (self.head + i) % MAX_TRACKED_PACKETS;
+        while (i < self.span) : (i += 1) {
+            const idx = self.slotIndex(i);
             if (self.slots[idx]) |pkt| {
                 if (pkt.packet_number > ack.largest_acknowledged) break;
                 var acknowledged = false;
@@ -345,6 +370,7 @@ pub const SentPacketTracker = struct {
                         res.rtt_sample = now_ns - pkt.time_sent_ns;
                     }
                     self.slots[idx] = null;
+                    self.count -= 1;
                 }
                 // 若 pkt.packet_number > largest_acked_pn，仍在途发包，保持跟踪
             }
@@ -368,8 +394,8 @@ pub const SentPacketTracker = struct {
         const delay = @max(rtt +| (rtt / K_TIME_THRESHOLD_DENOMINATOR), std.time.ns_per_ms);
         if (self.largest_acked) |largest| {
             var i: usize = 0;
-            while (i < self.count) : (i += 1) {
-                const idx = (self.head + i) % MAX_TRACKED_PACKETS;
+            while (i < self.span) : (i += 1) {
+                const idx = self.slotIndex(i);
                 const pkt = self.slots[idx] orelse continue;
                 if (pkt.packet_number > largest) break;
                 const deadline = pkt.time_sent_ns +| delay;
@@ -381,6 +407,7 @@ pub const SentPacketTracker = struct {
                     res.largest_lost_sent_time_ns = @max(res.largest_lost_sent_time_ns orelse 0, pkt.time_sent_ns);
                     if (pkt.in_flight) self.bytes_in_flight -|= pkt.bytes_sent;
                     self.slots[idx] = null;
+                    self.count -= 1;
                 } else {
                     self.loss_time = @min(self.loss_time orelse std.math.maxInt(u64), deadline);
                 }
@@ -402,11 +429,7 @@ pub const SentPacketTracker = struct {
                 }
             }
         }
-        // 整理环头部的空槽
-        while (self.count > 0 and self.slots[self.head] == null) {
-            self.head = (self.head + 1) % MAX_TRACKED_PACKETS;
-            self.count -= 1;
-        }
+        self.trimHead();
     }
 };
 
@@ -652,4 +675,35 @@ test "recovery: tracker full preserves outstanding packets and permits reuse aft
     _ = tracker.onAckReceived(0, 0, 0, 1, 1, 1);
     try tracker.onPacketSent(.{ .packet_number = MAX_TRACKED_PACKETS, .bytes_sent = 1200 });
     try std.testing.expectEqual(@as(usize, MAX_TRACKED_PACKETS * 1200), tracker.bytes_in_flight);
+}
+
+test "recovery: sparse ACK reuses an interior slot with the older packet still in flight" {
+    var tracker = SentPacketTracker{};
+    for (0..MAX_TRACKED_PACKETS) |pn| {
+        try tracker.onPacketSent(.{ .packet_number = pn, .time_sent_ns = 1, .bytes_sent = 1200 });
+    }
+    const hole = MAX_TRACKED_PACKETS - 2;
+    const ack = frame.Frame.AckFrame{ .largest_acknowledged = hole, .ack_delay = 0, .first_ack_range = 0 };
+    // Keep the two preceding packet numbers in flight using the real loss rules.
+    const result = tracker.onAckFrame(ack, 2, std.time.ns_per_s, 0);
+    try std.testing.expectEqual(@as(u32, 1), result.acked_packets);
+    try std.testing.expectEqual(@as(usize, 3), tracker.count);
+
+    // Directly force a wrap while the oldest entry and interior gap remain.
+    // The previous loss decision advanced the head, so fill that space first.
+    for (MAX_TRACKED_PACKETS..2 * MAX_TRACKED_PACKETS - 3) |pn| {
+        try tracker.onPacketSent(.{ .packet_number = pn, .time_sent_ns = 2, .bytes_sent = 1200 });
+    }
+    try std.testing.expectEqual(@as(usize, MAX_TRACKED_PACKETS), tracker.count);
+    try std.testing.expectEqual(@as(u64, hole - 2), tracker.slots[tracker.head].?.packet_number);
+    try std.testing.expectEqual(@as(usize, MAX_TRACKED_PACKETS * 1200), tracker.bytes_in_flight);
+}
+
+test "recovery: late ACK credits a retired probe without live packets" {
+    var tracker = SentPacketTracker{};
+    try tracker.onPacketSent(.{ .packet_number = 7, .time_sent_ns = 1, .bytes_sent = 1200, .pto_probe = true });
+    try std.testing.expectEqual(@as(?u64, 7), tracker.retireProbe());
+    const result = tracker.onAckFrame(.{ .largest_acknowledged = 7, .ack_delay = 0, .first_ack_range = 0 }, 2, 1, 1);
+    try std.testing.expectEqual(@as(usize, 1200), result.acked_bytes);
+    try std.testing.expectEqual(@as(usize, 0), tracker.bytes_in_flight);
 }
