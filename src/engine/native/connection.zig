@@ -147,6 +147,54 @@ const CryptoMessage = struct {
         return null;
     }
 };
+
+/// Reassembles multi-message client handshake CRYPTO stream (EE + Cert + CV + Finished).
+const CryptoStreamBuffer = struct {
+    bytes: []u8 = &.{},
+    seen: []u8 = &.{},
+    contiguous: usize = 0,
+
+    fn deinit(self: *CryptoStreamBuffer, allocator: std.mem.Allocator) void {
+        if (self.bytes.len > 0) allocator.free(self.bytes);
+        if (self.seen.len > 0) allocator.free(self.seen);
+        self.* = .{};
+    }
+
+    fn append(self: *CryptoStreamBuffer, allocator: std.mem.Allocator, offset: u64, data: []const u8, max_len: usize) ![]const u8 {
+        if (offset > max_len or data.len > max_len - @as(usize, @intCast(offset))) return error.CryptoMessageTooLarge;
+        const start: usize = @intCast(offset);
+        if (self.bytes.len == 0) {
+            self.bytes = try allocator.alloc(u8, max_len);
+            errdefer {
+                allocator.free(self.bytes);
+                self.bytes = &.{};
+            }
+            self.seen = try allocator.alloc(u8, max_len);
+            @memset(self.seen, 0);
+        }
+        for (data, 0..) |byte, i| {
+            const pos = start + i;
+            if (self.seen[pos] != 0) {
+                if (self.bytes[pos] != byte) return error.CryptoDataConflict;
+            } else {
+                self.bytes[pos] = byte;
+                self.seen[pos] = 1;
+            }
+        }
+        while (self.contiguous < max_len and self.seen[self.contiguous] != 0) self.contiguous += 1;
+        return self.bytes[0..self.contiguous];
+    }
+};
+
+pub const CryptoLevel = enum { initial, handshake };
+
+pub const ClientCallbacks = struct {
+    ctx: ?*anyopaque = null,
+    on_crypto_data: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection, level: CryptoLevel, data: []const u8) anyerror!void = null,
+    on_stream_data: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) anyerror!void = null,
+    on_handshake_done: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection) void = null,
+    on_close: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection) void = null,
+};
 // Bound active streams and exact final-size intervals per connection.
 // Exhaustion closes inbound traffic explicitly.
 const MAX_RETAINED_STREAMS: usize = @intCast(transport_params.native_max_retained_streams);
@@ -463,6 +511,15 @@ pub const NativeConnection = struct {
 
     pto_count: u32 = 0,
 
+    // Client-side state (is_server = false)
+    is_server: bool = true,
+    next_client_bidi_id: i64 = 0,
+    next_client_uni_id: i64 = 2,
+    client_handshake_rx: CryptoStreamBuffer = .{},
+    client_callbacks: ?ClientCallbacks = null,
+    stream_rx_delivered: std.AutoHashMapUnmanaged(i64, usize) = .{},
+    handshake_confirmed: bool = false,
+
     pub fn init(
         allocator: std.mem.Allocator,
         scid: ConnectionId,
@@ -502,6 +559,152 @@ pub const NativeConnection = struct {
         return self;
     }
 
+    /// Initialize a client-side NativeConnection (RFC 9000/9001 client role).
+    pub fn initClient(
+        allocator: std.mem.Allocator,
+        scid: ConnectionId,
+        dcid: ConnectionId,
+        addr: RemoteAddr,
+        crypto_prov: cp.CryptoProvider,
+        callbacks: ?ClientCallbacks,
+        now_ts: u64,
+        cc_algo: QuicConfig.CongestionControl,
+    ) !*NativeConnection {
+        const self = try allocator.create(NativeConnection);
+        errdefer allocator.destroy(self);
+        var ledger = try retransmit.Ledger.init(allocator, recovery.MAX_TRACKED_PACKETS * 2, recovery.MAX_TRACKED_PACKETS * 4, recovery.MAX_TRACKED_PACKETS * 2048);
+        errdefer ledger.deinit();
+        self.* = .{
+            .allocator = allocator,
+            .retransmit_ledger = ledger,
+            .crypto_prov = crypto_prov,
+            .tls_prov = null,
+            .http3_dispatcher = null,
+            .scid = scid,
+            .dcid = dcid,
+            .original_dcid = dcid,
+            .remote_addr = addr,
+            .created_at_ts = now_ts,
+            .last_activity_ts = now_ts,
+            .congestion_ctrl = congestion.CongestionController.init(cc_algo, 1200),
+            .gate = .{},
+            .is_server = false,
+            .client_callbacks = callbacks,
+        };
+
+        var sec = try crypto.deriveInitialKeys(crypto_prov, dcid);
+        defer sec.secureClear();
+        self.initial_space.crypto_keys = try LevelCrypto.initClientInitial(crypto_prov, &sec);
+
+        return self;
+    }
+
+    /// Queue client CRYPTO data (e.g. ClientHello at .initial or ClientFinished at .handshake).
+    pub fn submitCryptoData(self: *NativeConnection, level: CryptoLevel, data: []const u8) !void {
+        const space: retransmit.Space = switch (level) {
+            .initial => .initial,
+            .handshake => .handshake,
+        };
+        const pn_space = switch (level) {
+            .initial => &self.initial_space,
+            .handshake => &self.handshake_space,
+        };
+        if (pn_space.crypto_keys.tx_aead == null) return error.KeyNotAvailable;
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const end = @min(offset + 1000, data.len);
+            _ = try self.retransmit_ledger.add(.{ .crypto = {} }, space, pn_space.crypto_tx_offset + offset, data[offset..end]);
+            offset = end;
+        }
+        pn_space.crypto_tx_offset += data.len;
+        if (self.gate.state == .initial) self.gate.state = .handshaking;
+        self.flushCrypto();
+    }
+
+    /// Install client-side Handshake encryption/decryption keys after ServerHello.
+    pub fn installHandshakeKeys(
+        self: *NativeConnection,
+        rx_key: [16]u8,
+        rx_iv: [12]u8,
+        rx_hp: [16]u8,
+        tx_key: [16]u8,
+        tx_iv: [12]u8,
+        tx_hp: [16]u8,
+    ) !void {
+        self.handshake_space.crypto_keys.deinit(self.crypto_prov);
+        var keys = LevelCrypto{};
+        errdefer keys.deinit(self.crypto_prov);
+        keys.rx_aead = try self.crypto_prov.aeadCreate(.aes_128_gcm, &rx_key, &rx_iv);
+        keys.tx_aead = try self.crypto_prov.aeadCreate(.aes_128_gcm, &tx_key, &tx_iv);
+        keys.rx_hp = try self.crypto_prov.hpCreate(&rx_hp);
+        keys.tx_hp = try self.crypto_prov.hpCreate(&tx_hp);
+        keys.rx_iv = rx_iv;
+        keys.tx_iv = tx_iv;
+        self.handshake_space.crypto_keys = keys;
+    }
+
+    /// Install client-side 1-RTT application keys and transition connection to established.
+    pub fn installAppKeys(
+        self: *NativeConnection,
+        rx_secret: [32]u8,
+        tx_secret: [32]u8,
+        rx_key: [16]u8,
+        rx_iv: [12]u8,
+        rx_hp: [16]u8,
+        tx_key: [16]u8,
+        tx_iv: [12]u8,
+        tx_hp: [16]u8,
+    ) !void {
+        var app_sec = tp.AppSecrets{ .cipher_suite = .aes_128_gcm };
+        @memcpy(app_sec.app_rx_secret[0..32], &rx_secret);
+        @memcpy(app_sec.app_tx_secret[0..32], &tx_secret);
+        @memcpy(app_sec.app_rx_key[0..16], &rx_key);
+        @memcpy(app_sec.app_tx_key[0..16], &tx_key);
+        app_sec.app_rx_iv = rx_iv;
+        app_sec.app_tx_iv = tx_iv;
+        @memcpy(app_sec.app_rx_hp[0..16], &rx_hp);
+        @memcpy(app_sec.app_tx_hp[0..16], &tx_hp);
+        if (self.app_key_update) |*ku| ku.deinit();
+        self.app_key_update = try key_update.KeyUpdate.init(self.crypto_prov, &app_sec);
+        self.gate.state = .established;
+        self.flushEarlyPackets();
+    }
+
+    /// Apply decoded peer transport parameters to flow-control and stream limits.
+    pub fn applyPeerTransportParams(self: *NativeConnection, params: transport_params.ClientParams) void {
+        self.peer_idle_timeout_ms = params.max_idle_timeout;
+        self.peer_ack_delay_exponent = @intCast(params.ack_delay_exponent);
+        self.peer_max_ack_delay_ns = params.max_ack_delay *% std.time.ns_per_ms;
+        self.max_data_remote = params.initial_max_data;
+        self.max_stream_data_remote_bidi_local = params.initial_max_stream_data_bidi_local;
+        self.max_stream_data_remote_bidi_remote = params.initial_max_stream_data_bidi_remote;
+        self.max_stream_data_remote_uni = params.initial_max_stream_data_uni;
+        self.max_streams_remote_bidi = params.initial_max_streams_bidi;
+        self.max_streams_remote_uni = params.initial_max_streams_uni;
+    }
+
+    /// Allocate the next client-initiated bidirectional stream ID (0, 4, 8, ...).
+    pub fn openBidiStream(self: *NativeConnection) !i64 {
+        if (self.is_server) return error.StreamDirectionViolation;
+        if (self.gate.state != .established) return error.KeyNotAvailable;
+        const idx: u64 = @intCast(@divTrunc(self.next_client_bidi_id, 4));
+        if (idx >= self.max_streams_remote_bidi) return error.StreamLimitReached;
+        const id = self.next_client_bidi_id;
+        self.next_client_bidi_id += 4;
+        return id;
+    }
+
+    /// Allocate the next client-initiated unidirectional stream ID (2, 6, 10, ...).
+    pub fn openUniStream(self: *NativeConnection) !i64 {
+        if (self.is_server) return error.StreamDirectionViolation;
+        if (self.gate.state != .established) return error.KeyNotAvailable;
+        const idx: u64 = @intCast(@divTrunc(self.next_client_uni_id, 4));
+        if (idx >= self.max_streams_remote_uni) return error.StreamLimitReached;
+        const id = self.next_client_uni_id;
+        self.next_client_uni_id += 4;
+        return id;
+    }
+
     pub fn deinit(self: *NativeConnection) void {
         self.retransmit_ledger.deinit();
         self.initial_space.deinit(self.crypto_prov);
@@ -516,6 +719,8 @@ pub const NativeConnection = struct {
         }
         self.initial_crypto_rx.deinit(self.allocator);
         self.handshake_crypto_rx.deinit(self.allocator);
+        self.client_handshake_rx.deinit(self.allocator);
+        self.stream_rx_delivered.deinit(self.allocator);
         self.peer_cids.deinit(self.allocator);
 
         self.peer_uni_types.deinit(self.allocator);
@@ -966,7 +1171,10 @@ pub const NativeConnection = struct {
     }
 
     fn onNewConnectionId(self: *NativeConnection, new_cid: Frame.NewConnectionIdFrame) !void {
-        const initial = self.first_client_scid orelse return error.InvalidPeerConnectionId;
+        const initial = if (self.is_server)
+            (self.first_client_scid orelse return error.InvalidPeerConnectionId)
+        else
+            self.dcid;
         if (initial.len == 0 or new_cid.sequence == 0 or new_cid.retire_prior_to > new_cid.sequence) return error.InvalidPeerConnectionId;
         const cid = ConnectionId.init(new_cid.connection_id);
         if (cid.eql(initial)) return error.InvalidPeerConnectionId;
@@ -1057,23 +1265,42 @@ pub const NativeConnection = struct {
     fn validatePeerSendStream(self: *const NativeConnection, id: i64) !void {
         if (id < 0) return error.InvalidStreamState;
         const n: u64 = @intCast(id);
-        switch (n & 3) {
-            0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
-            2 => if (n / 4 >= self.streamSentLimitUni()) return error.StreamLimitViolation,
-            1 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
-            3 => return error.InvalidStreamState,
-            else => unreachable,
+        if (self.is_server) {
+            switch (n & 3) {
+                0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
+                2 => if (n / 4 >= self.streamSentLimitUni()) return error.StreamLimitViolation,
+                1 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
+                3 => return error.InvalidStreamState,
+                else => unreachable,
+            }
+        } else {
+            switch (n & 3) {
+                1 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
+                3 => if (n / 4 >= self.streamSentLimitUni()) return error.StreamLimitViolation,
+                0 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
+                2 => return error.InvalidStreamState,
+                else => unreachable,
+            }
         }
     }
 
     fn validatePeerStreamCredit(self: *const NativeConnection, id: i64) !void {
         if (id < 0) return error.InvalidStreamState;
         const n: u64 = @intCast(id);
-        switch (n & 3) {
-            0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
-            2 => return error.InvalidStreamState,
-            1, 3 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
-            else => unreachable,
+        if (self.is_server) {
+            switch (n & 3) {
+                0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
+                2 => return error.InvalidStreamState,
+                1, 3 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
+                else => unreachable,
+            }
+        } else {
+            switch (n & 3) {
+                1 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
+                3 => return error.InvalidStreamState,
+                0, 2 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
+                else => unreachable,
+            }
         }
     }
 
@@ -1128,6 +1355,9 @@ pub const NativeConnection = struct {
         }
         self.pending_responses.clearRetainingCapacity();
         self.pending_response_bytes = 0;
+        if (self.client_callbacks) |cb| {
+            if (cb.on_close) |f| f(cb.ctx, self);
+        }
     }
 
     fn queueResponse(self: *NativeConnection, stream_id: i64, bytes: []const u8) !void {
@@ -1394,10 +1624,12 @@ pub const NativeConnection = struct {
         );
         self.last_activity_ts = self.rx_datagram_ts;
 
-        // 记下客户端 SCID（对端在此包后指定自己的 SCID 作为后续发包的 DCID）
-        if (self.first_client_scid) |first| {
-            if (!first.eql(lh.scid)) return error.InvalidInitialSourceConnectionId;
-        } else self.first_client_scid = lh.scid;
+        // 记下对端 SCID（对端在此包后指定自己的 SCID 作为后续发包的 DCID）
+        if (self.is_server) {
+            if (self.first_client_scid) |first| {
+                if (!first.eql(lh.scid)) return error.InvalidInitialSourceConnectionId;
+            } else self.first_client_scid = lh.scid;
+        }
         if (lh.scid.len > 0) self.dcid = lh.scid;
 
         const pn = unprotect_res.packet_number;
@@ -1409,6 +1641,7 @@ pub const NativeConnection = struct {
         self.initial_space.ack_needed = true;
 
         var client_hello_data: ?[]const u8 = null;
+        var server_hello_data: ?[]const u8 = null;
 
         // 遍历载荷帧
         var iter = FrameIterator.init(unprotect_res.payload);
@@ -1418,7 +1651,11 @@ pub const NativeConnection = struct {
                     try self.onAck(&self.initial_space, &self.initial_sent, af);
                 },
                 .crypto => |cf| {
-                    if (self.tls_prov != null) {
+                    if (!self.is_server) {
+                        if (try self.initial_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x02, MAX_CLIENT_HELLO_BYTES)) |complete| {
+                            server_hello_data = complete;
+                        }
+                    } else if (self.tls_prov != null) {
                         if (try self.initial_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x01, MAX_CLIENT_HELLO_BYTES)) |complete| {
                             client_hello_data = complete;
                         }
@@ -1435,6 +1672,15 @@ pub const NativeConnection = struct {
                 .new_connection_id, .retire_connection_id => return error.InvalidFrameForPacketType,
                 else => {},
             }
+        }
+
+        if (!self.is_server) {
+            if (server_hello_data) |sh| {
+                if (self.client_callbacks) |cb| {
+                    if (cb.on_crypto_data) |f| try f(cb.ctx, self, .initial, sh);
+                }
+            }
+            return unprotect_res.consumed_bytes;
         }
 
         // 若收到了 ClientHello，推进握手
@@ -1939,6 +2185,7 @@ pub const NativeConnection = struct {
         self.handshake_space.ack_needed = true;
 
         var client_finished_data: ?[]const u8 = null;
+        var server_flight_data: ?[]const u8 = null;
 
         var iter = FrameIterator.init(unprotect_res.payload);
         while (try iter.next()) |f| {
@@ -1947,7 +2194,9 @@ pub const NativeConnection = struct {
                     try self.onAck(&self.handshake_space, &self.handshake_sent, af);
                 },
                 .crypto => |cf| {
-                    if (self.tls_prov != null) {
+                    if (!self.is_server) {
+                        server_flight_data = try self.client_handshake_rx.append(self.allocator, cf.offset, cf.data, 16384);
+                    } else if (self.tls_prov != null) {
                         if (try self.handshake_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x14, MAX_CLIENT_FINISHED_BYTES)) |complete| {
                             client_finished_data = complete;
                         }
@@ -1962,6 +2211,17 @@ pub const NativeConnection = struct {
                 .new_connection_id, .retire_connection_id => return error.InvalidFrameForPacketType,
                 else => {},
             }
+        }
+
+        if (!self.is_server) {
+            if (server_flight_data) |flight| {
+                if (flight.len > 0 and self.gate.state != .established) {
+                    if (self.client_callbacks) |cb| {
+                        if (cb.on_crypto_data) |f| try f(cb.ctx, self, .handshake, flight);
+                    }
+                }
+            }
+            return unprotect_res.consumed_bytes;
         }
 
         // 处理客户端 Finished
@@ -2012,13 +2272,18 @@ pub const NativeConnection = struct {
         if (needed > (MAX_PENDING_TX - 1) -| self.gate.tx_count or !self.trackerHasCapacity(.app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
         if (data.len > self.max_data_remote -| self.data_sent) return error.StreamLimitReached;
         const stream_type = stream_mod.StreamType.fromId(stream_id);
-        if (stream_type == .server_bidi and @as(u64, @intCast(@divTrunc(stream_id, 4))) >= self.max_streams_remote_bidi) return error.StreamLimitReached;
-        if (stream_type == .server_uni and @as(u64, @intCast(@divTrunc(stream_id, 4))) >= self.max_streams_remote_uni) return error.StreamLimitReached;
+        if (self.is_server) {
+            if (stream_type == .server_bidi and @as(u64, @intCast(@divTrunc(stream_id, 4))) >= self.max_streams_remote_bidi) return error.StreamLimitReached;
+            if (stream_type == .server_uni and @as(u64, @intCast(@divTrunc(stream_id, 4))) >= self.max_streams_remote_uni) return error.StreamLimitReached;
+        } else {
+            if (stream_type == .client_bidi and @as(u64, @intCast(@divTrunc(stream_id, 4))) >= self.max_streams_remote_bidi) return error.StreamLimitReached;
+            if (stream_type == .client_uni and @as(u64, @intCast(@divTrunc(stream_id, 4))) >= self.max_streams_remote_uni) return error.StreamLimitReached;
+        }
         const initial_limit = switch (stream_type) {
-            .client_bidi => self.max_stream_data_remote_bidi_local,
-            .server_bidi => self.max_stream_data_remote_bidi_remote,
-            .server_uni => self.max_stream_data_remote_uni,
-            .client_uni => return error.StreamDirectionViolation,
+            .client_bidi => if (self.is_server) self.max_stream_data_remote_bidi_local else self.max_stream_data_remote_bidi_remote,
+            .server_bidi => if (self.is_server) self.max_stream_data_remote_bidi_remote else self.max_stream_data_remote_bidi_local,
+            .server_uni => if (self.is_server) self.max_stream_data_remote_uni else return error.StreamDirectionViolation,
+            .client_uni => if (self.is_server) return error.StreamDirectionViolation else self.max_stream_data_remote_uni,
         };
         const stream_limit = if (self.stream_tx_limits.count() > 0) (self.stream_tx_limits.get(stream_id) orelse initial_limit) else initial_limit;
 
@@ -2113,9 +2378,19 @@ pub const NativeConnection = struct {
             var immediate_ack = false;
             switch (f) {
                 .ack, .padding, .connection_close => {},
-                .ping, .handshake_done => {
+                .ping => {
                     is_ack_eliciting = true;
                     immediate_ack = true;
+                },
+                .handshake_done => {
+                    is_ack_eliciting = true;
+                    immediate_ack = true;
+                    if (!self.is_server and !self.handshake_confirmed) {
+                        self.handshake_confirmed = true;
+                        if (self.client_callbacks) |cb| {
+                            if (cb.on_handshake_done) |cb_fn| cb_fn(cb.ctx, self);
+                        }
+                    }
                 },
                 .stream => |sf| {
                     is_ack_eliciting = true;
@@ -2176,6 +2451,20 @@ pub const NativeConnection = struct {
                     self.data_received += delta;
 
                     // 流类型分派 (RFC 9000 §2.1 & RFC 9114 §6.2)
+                    if (!self.is_server) {
+                        const rx_all = st.?.getRxData();
+                        const prev_delivered = self.stream_rx_delivered.get(sf.stream_id) orelse 0;
+                        const new_bytes = if (rx_all.len > prev_delivered) rx_all[prev_delivered..] else &.{};
+                        if (new_bytes.len > 0 or sf.fin) {
+                            if (new_bytes.len > 0) {
+                                try self.stream_rx_delivered.put(self.allocator, sf.stream_id, rx_all.len);
+                            }
+                            if (self.client_callbacks) |cb| {
+                                if (cb.on_stream_data) |cb_fn| try cb_fn(cb.ctx, self, sf.stream_id, new_bytes, sf.fin);
+                            }
+                        }
+                        continue;
+                    }
                     const is_uni = (sf.stream_id & 0x02) != 0;
                     if (is_uni) {
                         try self.processPeerUniStream(sf.stream_id, st.?);
@@ -3836,4 +4125,30 @@ test "connection: BBR application limit requires a completed response and spare 
     conn.gate.tx_count = 1;
     try std.testing.expect(conn.takeApplicationLimitedSignal(&pending, 0));
     try std.testing.expect(!conn.takeApplicationLimitedSignal(&pending, 0));
+}
+
+test "connection: initClient submits padded Initial and opens bidi/uni streams" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try NativeConnection.initClient(a, ConnectionId.init("client01"), ConnectionId.init("origdcid"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, 1, .cubic);
+    defer conn.deinit();
+
+    try conn.submitCryptoData(.initial, "CHLO_TEST");
+    try std.testing.expectEqual(ConnectionState.handshaking, conn.gate.state);
+    const pkt = conn.popPendingTx() orelse return error.MissingInitialPacket;
+    try std.testing.expect(pkt.len >= 1200);
+
+    try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
+    try std.testing.expectEqual(ConnectionState.established, conn.gate.state);
+
+    const s0 = try conn.openBidiStream();
+    const s4 = try conn.openBidiStream();
+    const s2 = try conn.openUniStream();
+    try std.testing.expectEqual(@as(i64, 0), s0);
+    try std.testing.expectEqual(@as(i64, 4), s4);
+    try std.testing.expectEqual(@as(i64, 2), s2);
+
+    try conn.sendStreamData(s2, "h3ctrl", false);
+    try conn.sendStreamData(s0, "h3req", true);
+    try std.testing.expect(conn.peekPendingTx() != null);
 }

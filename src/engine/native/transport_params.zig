@@ -100,6 +100,29 @@ pub fn encodeServer(out: []u8, cfg: QuicConfig, original_dcid: ConnectionId, ini
     return out[0..pos];
 }
 
+/// Encode client-side QUIC transport parameters (RFC 9000 §18.2).
+pub fn encodeClient(out: []u8, cfg: QuicConfig, initial_scid: ConnectionId) ![]const u8 {
+    try cfg.validate();
+    if (initial_scid.len > 20) return error.InvalidConnectionId;
+    if (cfg.max_ack_delay_ms > 16383 or cfg.max_streams_bidi > (1 << 60) or cfg.max_streams_uni > (1 << 60)) return error.InvalidConfig;
+    var pos: usize = 0;
+    try appendInt(out, &pos, .max_idle_timeout, cfg.idle_timeout_ms);
+    try appendInt(out, &pos, .max_udp_payload_size, cfg.max_ptu);
+    try appendInt(out, &pos, .initial_max_data, native_initial_max_data);
+    try appendInt(out, &pos, .initial_max_stream_data_bidi_local, native_initial_max_stream_data);
+    try appendInt(out, &pos, .initial_max_stream_data_bidi_remote, native_initial_max_stream_data);
+    try appendInt(out, &pos, .initial_max_stream_data_uni, native_initial_max_stream_data);
+    const stream_limits = nativeStreamLimits(cfg);
+    try appendInt(out, &pos, .initial_max_streams_bidi, stream_limits.bidi);
+    try appendInt(out, &pos, .initial_max_streams_uni, stream_limits.uni);
+    try appendInt(out, &pos, .ack_delay_exponent, cfg.ack_delay_exponent);
+    try appendInt(out, &pos, .max_ack_delay, cfg.max_ack_delay_ms);
+    try appendRaw(out, &pos, @intFromEnum(Id.disable_active_migration), &.{});
+    try appendInt(out, &pos, .active_connection_id_limit, cfg.active_connection_id_limit);
+    try appendRaw(out, &pos, @intFromEnum(Id.initial_scid), initial_scid.slice());
+    return out[0..pos];
+}
+
 fn readVar(bytes: []const u8, pos: *usize) !u64 {
     const decoded = try VarInt.decode(bytes[pos.*..]);
     pos.* += decoded.len;
@@ -159,6 +182,68 @@ pub fn decodeClient(allocator: std.mem.Allocator, bytes: []const u8, expected_in
     if (!have_scid or !result.initial_source_connection_id.eql(expected_initial_scid)) return error.InvalidInitialSourceConnectionId;
     if (result.max_udp_payload_size < 1200 or result.ack_delay_exponent > 20 or result.max_ack_delay > 16383 or result.active_connection_id_limit < 2 or result.initial_max_streams_bidi > (1 << 60) or result.initial_max_streams_uni > (1 << 60)) return error.InvalidTransportParameter;
     return result;
+}
+
+/// Decode server-side QUIC transport parameters received in EncryptedExtensions.
+pub fn decodeServer(allocator: std.mem.Allocator, bytes: []const u8) !ClientParams {
+    var seen = std.AutoHashMap(u64, void).init(allocator);
+    defer seen.deinit();
+    var result = ClientParams{ .initial_source_connection_id = .{} };
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const id_num = try readVar(bytes, &pos);
+        const len = try readVar(bytes, &pos);
+        if (len > bytes.len - pos) return error.InvalidTransportParameter;
+        const value = bytes[pos..][0..@intCast(len)];
+        pos += @intCast(len);
+        const gop = try seen.getOrPut(id_num);
+        if (gop.found_existing) return error.DuplicateTransportParameter;
+        const id: Id = @enumFromInt(id_num);
+        switch (id) {
+            .original_dcid, .retry_scid => {
+                if (value.len > 20) return error.InvalidTransportParameter;
+            },
+            .stateless_reset_token => {
+                if (value.len != 16) return error.InvalidTransportParameter;
+            },
+            .preferred_address => {},
+            .initial_scid => {
+                if (value.len > 20) return error.InvalidTransportParameter;
+                result.initial_source_connection_id = ConnectionId.init(value);
+            },
+            .max_idle_timeout => result.max_idle_timeout = try readInt(value),
+            .max_udp_payload_size => result.max_udp_payload_size = try readInt(value),
+            .initial_max_data => result.initial_max_data = try readInt(value),
+            .initial_max_stream_data_bidi_local => result.initial_max_stream_data_bidi_local = try readInt(value),
+            .initial_max_stream_data_bidi_remote => result.initial_max_stream_data_bidi_remote = try readInt(value),
+            .initial_max_stream_data_uni => result.initial_max_stream_data_uni = try readInt(value),
+            .initial_max_streams_bidi => result.initial_max_streams_bidi = try readInt(value),
+            .initial_max_streams_uni => result.initial_max_streams_uni = try readInt(value),
+            .ack_delay_exponent => result.ack_delay_exponent = try readInt(value),
+            .max_ack_delay => result.max_ack_delay = try readInt(value),
+            .disable_active_migration => {
+                if (value.len != 0) return error.InvalidTransportParameter;
+                result.disable_active_migration = true;
+            },
+            .active_connection_id_limit => result.active_connection_id_limit = try readInt(value),
+            else => {},
+        }
+    }
+    if (result.max_udp_payload_size < 1200 or result.ack_delay_exponent > 20 or result.max_ack_delay > 16383 or result.active_connection_id_limit < 2 or result.initial_max_streams_bidi > (1 << 60) or result.initial_max_streams_uni > (1 << 60)) return error.InvalidTransportParameter;
+    return result;
+}
+
+test "transport_params: encodeClient and decodeServer roundtrip" {
+    var buf: [256]u8 = undefined;
+    const scid = ConnectionId.init("client01");
+    const encoded = try encodeClient(&buf, .{}, scid);
+    const decoded = try decodeClient(std.testing.allocator, encoded, scid);
+    try std.testing.expect(decoded.initial_source_connection_id.eql(scid));
+
+    const server_encoded = try encodeServer(&buf, .{}, ConnectionId.init("origdcid"), ConnectionId.init("serv01"), null);
+    const server_decoded = try decodeServer(std.testing.allocator, server_encoded);
+    try std.testing.expect(server_decoded.initial_source_connection_id.eql(ConnectionId.init("serv01")));
+    try std.testing.expectEqual(native_initial_max_data, server_decoded.initial_max_data);
 }
 
 test "transport_params: advertised stream limits fit retained stream capacity" {
