@@ -105,6 +105,7 @@ pub const NativeQuicEngine = struct {
     crypto_prov: cp.CryptoProvider,
     tls_prov: ?tp.TlsHandshakeProvider = null,
     http3_dispatcher: ?Http3Dispatcher = null,
+    raw_stream_sink: ?connection.RawStreamSink = null,
     h3_tpl: http3_server.PortTemplates,
 
     // 连接表（支持 ConnectionIdWyhash）
@@ -284,6 +285,7 @@ pub const NativeQuicEngine = struct {
                     );
                     new_conn.config = self.config;
                     new_conn.h3_tpl = &self.h3_tpl;
+                    new_conn.raw_stream_sink = self.raw_stream_sink;
                     // Seed RFC 9000 §4.6 runtime stream credit from the advertised
                     // transport params so completed streams can re-open the window.
                     const h3_limits = transport_params.nativeStreamLimits(self.config);
@@ -640,6 +642,10 @@ pub const NativeQuicEngine = struct {
 
     pub fn setHttp3Dispatcher(self: *NativeQuicEngine, dispatcher: Http3Dispatcher) void {
         self.http3_dispatcher = dispatcher;
+    }
+
+    pub fn setRawStreamSink(self: *NativeQuicEngine, sink: connection.RawStreamSink) void {
+        self.raw_stream_sink = sink;
     }
 
     pub fn getTimestamp(self: *NativeQuicEngine) u64 {

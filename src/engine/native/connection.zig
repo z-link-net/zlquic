@@ -195,6 +195,15 @@ pub const ClientCallbacks = struct {
     on_handshake_done: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection) void = null,
     on_close: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection) void = null,
 };
+
+/// Server-side raw bidirectional stream sink. When configured, client-initiated
+/// bidi streams are delivered verbatim instead of being parsed as HTTP/3.
+pub const RawStreamSink = struct {
+    ctx: ?*anyopaque = null,
+    on_bidi_data: *const fn (ctx: ?*anyopaque, conn: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) anyerror!void,
+    on_reset: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection, stream_id: i64, error_code: u64) void = null,
+    on_close: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection) void = null,
+};
 // Bound active streams and exact final-size intervals per connection.
 // Exhaustion closes inbound traffic explicitly.
 const MAX_RETAINED_STREAMS: usize = @intCast(transport_params.native_max_retained_streams);
@@ -517,6 +526,8 @@ pub const NativeConnection = struct {
     next_client_uni_id: i64 = 2,
     client_handshake_rx: CryptoStreamBuffer = .{},
     client_callbacks: ?ClientCallbacks = null,
+    raw_stream_sink: ?RawStreamSink = null,
+    raw_close_notified: bool = false,
     stream_rx_delivered: std.AutoHashMapUnmanaged(i64, usize) = .{},
     handshake_confirmed: bool = false,
 
@@ -706,6 +717,12 @@ pub const NativeConnection = struct {
     }
 
     pub fn deinit(self: *NativeConnection) void {
+        if (!self.raw_close_notified) {
+            self.raw_close_notified = true;
+            if (self.raw_stream_sink) |sink| {
+                if (sink.on_close) |cb| cb(sink.ctx, self);
+            }
+        }
         self.retransmit_ledger.deinit();
         self.initial_space.deinit(self.crypto_prov);
         self.handshake_space.deinit(self.crypto_prov);
@@ -2253,6 +2270,10 @@ pub const NativeConnection = struct {
     }
 
     /// 发送 1-RTT 流数据报文（支持自动分块 Packetization 与流控校验）
+    pub fn setRawStreamSink(self: *NativeConnection, sink: RawStreamSink) void {
+        self.raw_stream_sink = sink;
+    }
+
     pub fn sendStreamData(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) !void {
         return self.sendStreamDataWithStatic(stream_id, data, fin, false);
     }
@@ -2470,6 +2491,22 @@ pub const NativeConnection = struct {
                         try self.processPeerUniStream(sf.stream_id, st.?);
                         if (self.gate.state == .closing) return unprotect_res.consumed_bytes;
                     } else {
+                        if (self.raw_stream_sink) |sink| {
+                            const rx_all = st.?.getRxData();
+                            const prev_delivered = self.stream_rx_delivered.get(sf.stream_id) orelse 0;
+                            const new_bytes = if (rx_all.len > prev_delivered) rx_all[prev_delivered..] else &.{};
+                            if (new_bytes.len > 0 or sf.fin) {
+                                if (new_bytes.len > 0) {
+                                    try self.stream_rx_delivered.put(self.allocator, sf.stream_id, rx_all.len);
+                                }
+                                try sink.on_bidi_data(sink.ctx, self, sf.stream_id, new_bytes, sf.fin);
+                            }
+                            if (sf.fin) {
+                                _ = self.stream_rx_delivered.remove(sf.stream_id);
+                                try self.consumeStreamData(sf.stream_id, rx_all.len);
+                            }
+                            continue;
+                        }
                         // 客户端发起的双向业务请求流 (stream_id = 0, 4, 8...)
                         if (!st.?.response_sent and (st.?.fin_received or st.?.getRxData().len > 0)) {
                             var fba = std.heap.FixedBufferAllocator.init(&self.h3_scratch);
@@ -2572,6 +2609,9 @@ pub const NativeConnection = struct {
                     {
                         self.closeWithKind(true, 0x104, "control stream reset");
                         return unprotect_res.consumed_bytes;
+                    }
+                    if (self.raw_stream_sink) |sink| {
+                        if (sink.on_reset) |cb| cb(sink.ctx, self, reset.stream_id, reset.app_error_code);
                     }
                     try self.onResetStream(reset);
                 },
