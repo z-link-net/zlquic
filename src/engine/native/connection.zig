@@ -2230,6 +2230,8 @@ pub const NativeConnection = struct {
             }
         }
 
+        if (self.handshake_space.ack_needed) try self.queueHandshakeAck();
+
         if (!self.is_server) {
             if (server_flight_data) |flight| {
                 if (flight.len > 0 and self.gate.state != .established) {

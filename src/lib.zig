@@ -38,6 +38,7 @@ pub const http3 = struct {
 pub const transport = @import("transport.zig");
 pub const client_tls = @import("client_tls.zig");
 pub const client_peer_verify = @import("client_peer_verify.zig");
+pub const mldsa_cert = @import("mldsa_cert.zig");
 pub const config = @import("config.zig");
 pub const errors = @import("errors.zig");
 pub const QuicError = errors.QuicError;
@@ -51,6 +52,7 @@ pub const logging = @import("logging.zig");
 test {
     std.testing.refAllDecls(@This());
     _ = @import("config.zig");
+    _ = @import("mldsa_cert.zig");
     _ = @import("crypto_provider.zig");
     _ = @import("engine/trait.zig");
     _ = @import("engine/native/engine.zig");

@@ -1,6 +1,16 @@
 const std = @import("std");
 const Certificate = std.crypto.Certificate;
+const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
+const mldsa_cert = @import("mldsa_cert.zig");
 const tls_context = " " ** 64 ++ "TLS 1.3, server CertificateVerify\x00";
+
+pub const Policy = struct {
+    min_rsa_bits: u16 = 2048,
+    allow_rsa: bool = true,
+    allow_ecdsa: bool = true,
+    allow_ed25519: bool = true,
+    allow_mldsa: bool = false,
+};
 
 fn readU24(bytes: []const u8) usize {
     return (@as(usize, bytes[0]) << 16) | (@as(usize, bytes[1]) << 8) | bytes[2];
@@ -14,6 +24,7 @@ pub fn verify(
     certificate_verify: []const u8,
     host: []const u8,
     transcript_hash: [32]u8,
+    policy: Policy,
 ) !void {
     if (host.len == 0 or host.len > 253) return error.InvalidPeerName;
     if (certificate_msg.len < 4) return error.InvalidCertificateMessage;
@@ -42,6 +53,10 @@ pub fn verify(
     }
     if (count == 0) return error.InvalidCertificateMessage;
 
+    if (mldsa_cert.parse(certs[0])) |ml| {
+        return verifyMlDsa(io, allocator, ca_file, certs[0], ml, certificate_verify, host, transcript_hash, policy);
+    } else |_| {}
+
     const now = std.Io.Clock.real.now(io);
     const now_sec: i64 = @intCast(@divTrunc(now.nanoseconds, 1_000_000_000));
     var bundle: Certificate.Bundle = .empty;
@@ -55,6 +70,7 @@ pub fn verify(
     const leaf_cert: Certificate = .{ .buffer = certs[0], .index = 0 };
     const leaf = try leaf_cert.parse();
     try leaf.verifyHostName(host);
+    try enforcePolicy(leaf, policy);
     var index: usize = 0;
     while (index + 1 < count) : (index += 1) {
         try Certificate.verify(
@@ -73,6 +89,58 @@ pub fn verify(
     const signature = certificate_verify[4..];
     var key = CertificatePublicKey.init(leaf.pub_key_algo, leaf.pubKey()) catch return error.InvalidPublicKey;
     try key.verify(scheme, signature, &.{ tls_context, &transcript_hash });
+}
+
+fn enforcePolicy(leaf: Certificate.Parsed, policy: Policy) !void {
+    switch (leaf.pub_key_algo) {
+        .X9_62_id_ecPublicKey => {
+            if (!policy.allow_ecdsa) return error.DisallowedSignatureAlgorithm;
+        },
+        .rsaEncryption, .rsassa_pss => {
+            if (!policy.allow_rsa) return error.DisallowedSignatureAlgorithm;
+            const components = try Certificate.rsa.PublicKey.parseDer(leaf.pubKey());
+            const bits = components.modulus.len * 8;
+            if (bits < policy.min_rsa_bits) return error.RsaKeyTooSmall;
+        },
+        .curveEd25519 => {
+            if (!policy.allow_ed25519) return error.DisallowedSignatureAlgorithm;
+        },
+    }
+}
+
+fn verifyMlDsa(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    ca_file: ?[]const u8,
+    leaf_der: []const u8,
+    parsed: mldsa_cert.Parsed,
+    certificate_verify: []const u8,
+    host: []const u8,
+    transcript_hash: [32]u8,
+    policy: Policy,
+) !void {
+    if (!policy.allow_mldsa) return error.DisallowedSignatureAlgorithm;
+    try mldsa_cert.verifySelfSigned(parsed);
+    if (!std.ascii.eqlIgnoreCase(parsed.common_name, host)) return error.CertificateHostMismatch;
+
+    const path = ca_file orelse return error.MldsaRequiresCaFile;
+    const pem = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
+    defer allocator.free(pem);
+    const ca_der = try mldsa_cert.decodePem(allocator, "CERTIFICATE", pem);
+    defer allocator.free(ca_der);
+    if (!std.mem.eql(u8, ca_der, leaf_der)) return error.UnknownIssuer;
+
+    if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
+    const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
+    const sig_len = std.mem.readInt(u16, certificate_verify[2..4], .big);
+    if (scheme != 0x0905 or certificate_verify.len != 4 + sig_len) return error.InvalidCertificateVerify;
+
+    var message: [tls_context.len + 32]u8 = undefined;
+    @memcpy(message[0..tls_context.len], tls_context);
+    @memcpy(message[tls_context.len..], &transcript_hash);
+    const public_key = try MLDSA65.PublicKey.fromBytes(parsed.public_key[0..MLDSA65.PublicKey.encoded_length].*);
+    const signature = try MLDSA65.Signature.fromBytes(certificate_verify[4..][0..MLDSA65.Signature.encoded_length].*);
+    try signature.verify(&message, public_key);
 }
 
 const CertificatePublicKey = struct {
@@ -142,4 +210,42 @@ fn verifyEd25519(pub_key: []const u8, signature: []const u8, msg: []const []cons
     var verifier = try sig.verifier(key);
     for (msg) |part| verifier.update(part);
     try verifier.verify();
+}
+
+test "client_peer_verify: ML-DSA certificates are rejected unless explicitly allowed" {
+    const allocator = std.testing.allocator;
+    const generated = try mldsa_cert.generate(allocator, [_]u8{0x11} ** 32, "localhost", "260101000000Z", "300101000000Z");
+    defer allocator.free(generated.cert_der);
+
+    const entry_len = generated.cert_der.len;
+    const list_len = 3 + entry_len + 2;
+    var message = try allocator.alloc(u8, 1 + 3 + list_len);
+    defer allocator.free(message);
+    message[0] = 0;
+    message[1] = @intCast((list_len >> 16) & 0xff);
+    message[2] = @intCast((list_len >> 8) & 0xff);
+    message[3] = @intCast(list_len & 0xff);
+    var pos: usize = 4;
+    message[pos] = @intCast((entry_len >> 16) & 0xff);
+    message[pos + 1] = @intCast((entry_len >> 8) & 0xff);
+    message[pos + 2] = @intCast(entry_len & 0xff);
+    pos += 3;
+    @memcpy(message[pos..][0..entry_len], generated.cert_der);
+    pos += entry_len;
+    message[pos] = 0;
+    message[pos + 1] = 0;
+
+    try std.testing.expectError(
+        error.DisallowedSignatureAlgorithm,
+        verify(
+            std.testing.io,
+            allocator,
+            null,
+            message,
+            &.{ 0x09, 0x05, 0x00, 0x00 },
+            "localhost",
+            [_]u8{0} ** 32,
+            .{},
+        ),
+    );
 }
