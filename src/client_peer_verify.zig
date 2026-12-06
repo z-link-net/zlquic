@@ -10,6 +10,10 @@ pub const Policy = struct {
     allow_ecdsa: bool = true,
     allow_ed25519: bool = true,
     allow_mldsa: bool = false,
+    /// 要求 ML-DSA 叶证书携带有效 OCSP staple。
+    require_ocsp: bool = false,
+    /// 可选 CRL 文件（PEM 或 DER）；设置后校验叶证书是否被吊销。
+    crl_file: ?[]const u8 = null,
 };
 
 fn readU24(bytes: []const u8) usize {
@@ -36,12 +40,14 @@ pub fn verify(
     if (pos + list_len != certificate_msg.len) return error.InvalidCertificateMessage;
 
     var certs: [16][]const u8 = undefined;
+    var leaf_extensions: ?[]const u8 = null;
     var count: usize = 0;
     while (pos < certificate_msg.len) {
         if (count == certs.len or certificate_msg.len - pos < 3) return error.InvalidCertificateMessage;
         const size = readU24(certificate_msg[pos..][0..3]);
         pos += 3;
         if (size == 0 or size > certificate_msg.len - pos) return error.InvalidCertificateMessage;
+        const is_leaf = count == 0;
         certs[count] = certificate_msg[pos..][0..size];
         count += 1;
         pos += size;
@@ -49,12 +55,13 @@ pub fn verify(
         const ext_len = std.mem.readInt(u16, certificate_msg[pos..][0..2], .big);
         pos += 2;
         if (ext_len > certificate_msg.len - pos) return error.InvalidCertificateMessage;
+        if (is_leaf) leaf_extensions = certificate_msg[pos..][0..ext_len];
         pos += ext_len;
     }
     if (count == 0) return error.InvalidCertificateMessage;
 
     if (mldsa_cert.parse(certs[0])) |ml| {
-        return verifyMlDsa(io, allocator, ca_file, certs[0], ml, certificate_verify, host, transcript_hash, policy);
+        return verifyMlDsa(io, allocator, ca_file, certs[0..count], leaf_extensions, ml, certificate_verify, host, transcript_hash, policy);
     } else |_| {}
 
     const now = std.Io.Clock.real.now(io);
@@ -112,7 +119,8 @@ fn verifyMlDsa(
     io: std.Io,
     allocator: std.mem.Allocator,
     ca_file: ?[]const u8,
-    leaf_der: []const u8,
+    certs: []const []const u8,
+    leaf_extensions: ?[]const u8,
     parsed: mldsa_cert.Parsed,
     certificate_verify: []const u8,
     host: []const u8,
@@ -120,15 +128,69 @@ fn verifyMlDsa(
     policy: Policy,
 ) !void {
     if (!policy.allow_mldsa) return error.DisallowedSignatureAlgorithm;
-    try mldsa_cert.verifySelfSigned(parsed);
+    const now = std.Io.Clock.real.now(io);
+    const now_sec: i64 = @intCast(@divTrunc(now.nanoseconds, 1_000_000_000));
     if (!std.ascii.eqlIgnoreCase(parsed.common_name, host)) return error.CertificateHostMismatch;
 
     const path = ca_file orelse return error.MldsaRequiresCaFile;
     const pem = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
     defer allocator.free(pem);
-    const ca_der = try mldsa_cert.decodePem(allocator, "CERTIFICATE", pem);
-    defer allocator.free(ca_der);
-    if (!std.mem.eql(u8, ca_der, leaf_der)) return error.UnknownIssuer;
+    const anchor_ders = try mldsa_cert.decodeAllPem(allocator, "CERTIFICATE", pem);
+    defer {
+        for (anchor_ders) |der| allocator.free(der);
+        allocator.free(anchor_ders);
+    }
+    if (anchor_ders.len == 0 or anchor_ders.len > 16) return error.InvalidCertificateMessage;
+
+    if (certs.len == 0 or certs.len > 16) return error.InvalidCertificateMessage;
+    var parsed_certs: [16]mldsa_cert.Parsed = undefined;
+    for (certs, 0..) |der, i| {
+        parsed_certs[i] = mldsa_cert.parse(der) catch return error.InvalidCertificate;
+        try mldsa_cert.verifyValidity(parsed_certs[i], now_sec);
+    }
+    var anchors: [16]mldsa_cert.Parsed = undefined;
+    for (anchor_ders, 0..) |der, i| {
+        anchors[i] = mldsa_cert.parse(der) catch return error.InvalidCertificate;
+        try mldsa_cert.verifyValidity(anchors[i], now_sec);
+    }
+
+    if (anchor_ders.len == 1 and std.mem.eql(u8, anchor_ders[0], certs[0])) {
+        try mldsa_cert.verifySelfSigned(parsed);
+    } else {
+        try mldsa_cert.verifyChainToAnchor(parsed_certs[0..certs.len], anchors[0..anchor_ders.len]);
+    }
+
+    var issuer: ?mldsa_cert.Parsed = null;
+    if (certs.len >= 2) {
+        issuer = parsed_certs[1];
+    } else {
+        for (anchors[0..anchor_ders.len]) |anchor| {
+            mldsa_cert.verifyIssuedBy(parsed, anchor) catch continue;
+            issuer = anchor;
+            break;
+        }
+    }
+    if (try findOcspStaple(leaf_extensions)) |response| {
+        if (issuer) |issuer_cert| {
+            try mldsa_cert.verifyOcspResponse(parsed, issuer_cert, response, now_sec);
+        } else if (policy.require_ocsp) {
+            return error.OcspStapleMissing;
+        }
+    } else if (policy.require_ocsp) {
+        return error.OcspStapleMissing;
+    }
+
+    if (policy.crl_file) |crl_path| {
+        const issuer_cert = issuer orelse return error.CrlIssuerNotFound;
+        const crl_pem = try std.Io.Dir.cwd().readFileAlloc(io, crl_path, allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(crl_pem);
+        const crl_der = if (std.mem.indexOf(u8, crl_pem, "-----BEGIN X509 CRL-----") != null)
+            try mldsa_cert.decodePem(allocator, "X509 CRL", crl_pem)
+        else
+            try allocator.dupe(u8, crl_pem);
+        defer allocator.free(crl_der);
+        try mldsa_cert.verifyCrl(parsed, issuer_cert, crl_der, now_sec);
+    }
 
     if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
     const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
@@ -141,6 +203,26 @@ fn verifyMlDsa(
     const public_key = try MLDSA65.PublicKey.fromBytes(parsed.public_key[0..MLDSA65.PublicKey.encoded_length].*);
     const signature = try MLDSA65.Signature.fromBytes(certificate_verify[4..][0..MLDSA65.Signature.encoded_length].*);
     try signature.verify(&message, public_key);
+}
+
+fn findOcspStaple(extensions: ?[]const u8) !?[]const u8 {
+    const bytes = extensions orelse return null;
+    var pos: usize = 0;
+    while (pos + 4 <= bytes.len) {
+        const ext_type = std.mem.readInt(u16, bytes[pos..][0..2], .big);
+        const ext_len = std.mem.readInt(u16, bytes[pos + 2 ..][0..2], .big);
+        pos += 4;
+        if (ext_len > bytes.len - pos) return error.InvalidCertificateMessage;
+        if (ext_type == 0x0005) {
+            const value = bytes[pos..][0..ext_len];
+            if (value.len < 4 or value[0] != 1) return error.InvalidOcspResponse;
+            const response_len = readU24(value[1..4]);
+            if (response_len == 0 or response_len > value.len - 4) return error.InvalidOcspResponse;
+            return value[4..][0..response_len];
+        }
+        pos += ext_len;
+    }
+    return null;
 }
 
 const CertificatePublicKey = struct {
@@ -247,5 +329,145 @@ test "client_peer_verify: ML-DSA certificates are rejected unless explicitly all
             [_]u8{0} ** 32,
             .{},
         ),
+    );
+}
+
+fn appendCertEntry(buf: []u8, start: usize, der: []const u8) usize {
+    var pos = start;
+    buf[pos] = @intCast((der.len >> 16) & 0xff);
+    buf[pos + 1] = @intCast((der.len >> 8) & 0xff);
+    buf[pos + 2] = @intCast(der.len & 0xff);
+    pos += 3;
+    @memcpy(buf[pos..][0..der.len], der);
+    pos += der.len;
+    buf[pos] = 0;
+    buf[pos + 1] = 0;
+    return pos + 2;
+}
+
+test "client_peer_verify: accepts an ML-DSA leaf signed by a trusted CA" {
+    const allocator = std.testing.allocator;
+    const chain = try mldsa_cert.generateChain(
+        allocator,
+        [_]u8{0x71} ** 32,
+        [_]u8{0x72} ** 32,
+        "localhost-ca",
+        "localhost",
+        "260101000000Z",
+        "300101000000Z",
+    );
+    defer allocator.free(chain.leaf_cert_der);
+    defer allocator.free(chain.ca_cert_der);
+
+    const ca_pem = try mldsa_cert.encodePem(allocator, "CERTIFICATE", chain.ca_cert_der);
+    defer allocator.free(ca_pem);
+    const ca_path: [*:0]const u8 = "/tmp/zlquic-mldsa-chain-ca.pem";
+    defer _ = std.os.linux.unlink(ca_path);
+    const rc = std.os.linux.open(ca_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    {
+        const fd: i32 = @intCast(rc);
+        defer _ = std.os.linux.close(fd);
+        _ = std.os.linux.write(fd, ca_pem.ptr, ca_pem.len);
+    }
+
+    const list_len = 3 + chain.leaf_cert_der.len + 2 + 3 + chain.ca_cert_der.len + 2;
+    const message = try allocator.alloc(u8, 1 + 3 + list_len);
+    defer allocator.free(message);
+    message[0] = 0;
+    message[1] = @intCast((list_len >> 16) & 0xff);
+    message[2] = @intCast((list_len >> 8) & 0xff);
+    message[3] = @intCast(list_len & 0xff);
+    var pos = appendCertEntry(message, 4, chain.leaf_cert_der);
+    pos = appendCertEntry(message, pos, chain.ca_cert_der);
+    try std.testing.expectEqual(message.len, pos);
+
+    var transcript: [32]u8 = undefined;
+    for (&transcript, 0..) |*byte, i| byte.* = @intCast(i);
+    const kp = try MLDSA65.KeyPair.generateDeterministic(chain.leaf_key_seed);
+    var signed: [tls_context.len + 32]u8 = undefined;
+    @memcpy(signed[0..tls_context.len], tls_context);
+    @memcpy(signed[tls_context.len..], &transcript);
+    const signature = try kp.sign(&signed, null);
+    const signature_bytes = signature.toBytes();
+    var certificate_verify: [4 + MLDSA65.Signature.encoded_length]u8 = undefined;
+    std.mem.writeInt(u16, certificate_verify[0..2], 0x0905, .big);
+    std.mem.writeInt(u16, certificate_verify[2..4], @intCast(signature_bytes.len), .big);
+    @memcpy(certificate_verify[4..][0..signature_bytes.len], &signature_bytes);
+
+    try verify(
+        std.testing.io,
+        allocator,
+        std.mem.span(ca_path),
+        message,
+        &certificate_verify,
+        "localhost",
+        transcript,
+        .{ .allow_mldsa = true },
+    );
+}
+
+test "client_peer_verify: accepts leaf + intermediate with root CA file" {
+    const allocator = std.testing.allocator;
+    const hierarchy = try mldsa_cert.generateHierarchy(
+        allocator,
+        [_]u8{0x73} ** 32,
+        [_]u8{0x74} ** 32,
+        [_]u8{0x75} ** 32,
+        "root-ca",
+        "intermediate-ca",
+        "localhost",
+        "260101000000Z",
+        "300101000000Z",
+    );
+    defer allocator.free(hierarchy.leaf_cert_der);
+    defer allocator.free(hierarchy.intermediate_cert_der);
+    defer allocator.free(hierarchy.root_cert_der);
+
+    const root_pem = try mldsa_cert.encodePem(allocator, "CERTIFICATE", hierarchy.root_cert_der);
+    defer allocator.free(root_pem);
+    const root_path: [*:0]const u8 = "/tmp/zlquic-mldsa-hierarchy-root.pem";
+    defer _ = std.os.linux.unlink(root_path);
+    const rc = std.os.linux.open(root_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    {
+        const fd: i32 = @intCast(rc);
+        defer _ = std.os.linux.close(fd);
+        _ = std.os.linux.write(fd, root_pem.ptr, root_pem.len);
+    }
+
+    const list_len = 3 + hierarchy.leaf_cert_der.len + 2 + 3 + hierarchy.intermediate_cert_der.len + 2;
+    const message = try allocator.alloc(u8, 1 + 3 + list_len);
+    defer allocator.free(message);
+    message[0] = 0;
+    message[1] = @intCast((list_len >> 16) & 0xff);
+    message[2] = @intCast((list_len >> 8) & 0xff);
+    message[3] = @intCast(list_len & 0xff);
+    var pos = appendCertEntry(message, 4, hierarchy.leaf_cert_der);
+    pos = appendCertEntry(message, pos, hierarchy.intermediate_cert_der);
+    try std.testing.expectEqual(message.len, pos);
+
+    var transcript: [32]u8 = undefined;
+    for (&transcript, 0..) |*byte, i| byte.* = @intCast(i);
+    const kp = try MLDSA65.KeyPair.generateDeterministic(hierarchy.leaf_key_seed);
+    var signed: [tls_context.len + 32]u8 = undefined;
+    @memcpy(signed[0..tls_context.len], tls_context);
+    @memcpy(signed[tls_context.len..], &transcript);
+    const signature = try kp.sign(&signed, null);
+    const signature_bytes = signature.toBytes();
+    var certificate_verify: [4 + MLDSA65.Signature.encoded_length]u8 = undefined;
+    std.mem.writeInt(u16, certificate_verify[0..2], 0x0905, .big);
+    std.mem.writeInt(u16, certificate_verify[2..4], @intCast(signature_bytes.len), .big);
+    @memcpy(certificate_verify[4..][0..signature_bytes.len], &signature_bytes);
+
+    try verify(
+        std.testing.io,
+        allocator,
+        std.mem.span(root_path),
+        message,
+        &certificate_verify,
+        "localhost",
+        transcript,
+        .{ .allow_mldsa = true },
     );
 }

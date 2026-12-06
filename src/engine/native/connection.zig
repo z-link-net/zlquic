@@ -96,6 +96,8 @@ pub const PendingTxPacket = struct {
 pub const MAX_PENDING_TX: usize = 8;
 const MAX_CLIENT_HELLO_BYTES: usize = 16 * 1024;
 const MAX_CLIENT_FINISHED_BYTES: usize = 4 * 1024;
+/// 服务端握手飞行可能包含 ML-DSA 叶+CA 链与 OCSP staple，允许 64 KiB。
+const MAX_SERVER_HANDSHAKE_FLIGHT_BYTES: usize = 64 * 1024;
 
 const CryptoMessage = struct {
     bytes: []u8 = &.{},
@@ -2212,7 +2214,7 @@ pub const NativeConnection = struct {
                 },
                 .crypto => |cf| {
                     if (!self.is_server) {
-                        server_flight_data = try self.client_handshake_rx.append(self.allocator, cf.offset, cf.data, 16384);
+                        server_flight_data = try self.client_handshake_rx.append(self.allocator, cf.offset, cf.data, MAX_SERVER_HANDSHAKE_FLIGHT_BYTES);
                     } else if (self.tls_prov != null) {
                         if (try self.handshake_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x14, MAX_CLIENT_FINISHED_BYTES)) |complete| {
                             client_finished_data = complete;
