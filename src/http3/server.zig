@@ -4,144 +4,42 @@ const std = @import("std");
 const qpack = @import("qpack.zig");
 pub const Header = qpack.Header;
 
-pub const FrameType = struct {
-    pub const DATA: u64 = 0x00;
-    pub const HEADERS: u64 = 0x01;
-    pub const CANCEL_PUSH: u64 = 0x03;
-    pub const SETTINGS: u64 = 0x04;
-    pub const PUSH_PROMISE: u64 = 0x05;
-    pub const GOAWAY: u64 = 0x07;
-    pub const MAX_PUSH_ID: u64 = 0x0d;
-    pub const PRIORITY_UPDATE_REQUEST: u64 = 0x0700;
-    pub const PRIORITY_UPDATE_PUSH: u64 = 0x0701;
-};
+// 低层帧/varint/SETTINGS 编解码统一由 server_frames.zig 提供并在此重新导出。
+pub const FrameType = @import("server_frames.zig").FrameType;
+pub const StreamType = @import("server_frames.zig").StreamType;
+pub const SettingId = @import("server_frames.zig").SettingId;
+pub const Setting = @import("server_frames.zig").Setting;
+pub const SETTINGS_MAX_HEADER_LIST_SIZE = @import("server_frames.zig").SETTINGS_MAX_HEADER_LIST_SIZE;
+pub const MAX_FRAME_PAYLOAD = @import("server_frames.zig").MAX_FRAME_PAYLOAD;
+pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY = @import("server_frames.zig").SETTINGS_QPACK_MAX_TABLE_CAPACITY;
+pub const SETTINGS_QPACK_BLOCKED_STREAMS = @import("server_frames.zig").SETTINGS_QPACK_BLOCKED_STREAMS;
+pub const encodeVarInt = @import("server_frames.zig").encodeVarInt;
+pub const varIntEncodedLen = @import("server_frames.zig").varIntEncodedLen;
+pub const DecodedVarInt = @import("server_frames.zig").DecodedVarInt;
+pub const decodeVarInt = @import("server_frames.zig").decodeVarInt;
+pub const DecodedFrame = @import("server_frames.zig").DecodedFrame;
+pub const decodeFrame = @import("server_frames.zig").decodeFrame;
+pub const encodeFrame = @import("server_frames.zig").encodeFrame;
+pub const encodeSettingsFrame = @import("server_frames.zig").encodeSettingsFrame;
+pub const decodeSettingsFrame = @import("server_frames.zig").decodeSettingsFrame;
+pub const PeerSettings = @import("server_frames.zig").PeerSettings;
 
-/// RFC 9114 §5.2: GOAWAY 帧解析结果
-pub const GoAwayInfo = struct {
-    /// 最大 stream/push ID（客户端收到后不应再发起新请求）
-    max_id: u64,
-};
-
-/// 解析 GOAWAY 帧 payload
-pub fn parseGoAway(payload: []const u8) !GoAwayInfo {
-    if (payload.len == 0) return error.IncompleteFrame;
-    const id_res = try decodeVarInt(payload);
-    return .{ .max_id = id_res.val };
-}
-
-/// RFC 9218 §2: 优先级帧字段
-pub const PriorityField = struct {
-    /// 0 = request, 1 = push
-    element_type: u8 = 0,
-    /// 请求/推送流 ID
-    element_id: u64,
-    /// 优先级值（urgency: 0-7, incremental: bool）
-    urgency: u8 = 3,
-    incremental: bool = false,
-};
-
-/// 解析 PRIORITY_UPDATE 帧 payload（RFC 9218 §2.2 & §7.1）
-pub fn parsePriorityUpdate(payload: []const u8) !PriorityField {
-    if (payload.len == 0) return error.IncompleteFrame;
-    var pos: usize = 0;
-    const id_res = try decodeVarInt(payload[pos..]);
-    pos += id_res.len;
-    var pf = PriorityField{ .element_id = id_res.val };
-    // 剩余字节为 Priority Field Value（RFC 9218 §2.2 / §7.1: ASCII 结构化字典）
-    if (pos < payload.len) {
-        parsePriorityFieldValue(payload[pos..], &pf);
-    }
-    return pf;
-}
-
-/// 解析 RFC 9218 §2 结构化字段字典（Structured Field Dictionary, RFC 8941）
-/// 支持 "u=5, i", "u=0", "i=?1", "i=?0", "u=3", 以及兼容历史二进制格式
-pub fn parsePriorityFieldValue(text: []const u8, pf: *PriorityField) void {
-    if (text.len == 0) return;
-
-    // 兼容历史遗留的纯数字格式（如果首字节 < 8 且无 '=' 或 'i'，当做旧二进制 urgency 读）
-    if (text[0] < 8 and std.mem.indexOfScalar(u8, text, '=') == null and std.mem.indexOfScalar(u8, text, 'i') == null) {
-        pf.urgency = text[0];
-        return;
-    }
-
-    var it = std.mem.tokenizeScalar(u8, text, ',');
-    while (it.next()) |raw_member| {
-        const member = std.mem.trim(u8, raw_member, " \t\r\n");
-        if (member.len == 0) continue;
-
-        if (std.mem.startsWith(u8, member, "u=")) {
-            const val_str = std.mem.trim(u8, member[2..], " \t");
-            if (val_str.len > 0 and val_str[0] >= '0' and val_str[0] <= '7') {
-                pf.urgency = @intCast(val_str[0] - '0');
-            }
-        } else if (std.mem.eql(u8, member, "i") or std.mem.eql(u8, member, "i=?1")) {
-            pf.incremental = true;
-        } else if (std.mem.eql(u8, member, "i=?0")) {
-            pf.incremental = false;
-        }
-    }
-}
-
-/// 编码 PRIORITY_UPDATE 帧（RFC 9218 §7.1）
-pub fn encodePriorityUpdate(
-    pf: PriorityField,
-    out: *std.ArrayListUnmanaged(u8),
-    allocator: std.mem.Allocator,
-) !void {
-    const frame_type = if (pf.element_type == 0)
-        FrameType.PRIORITY_UPDATE_REQUEST
-    else
-        FrameType.PRIORITY_UPDATE_PUSH;
-
-    var payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer payload.deinit(allocator);
-
-    try encodeVarInt(pf.element_id, &payload, allocator);
-
-    // ASCII 格式 Dictionary: "u={d}" / "u={d}, i" / "i"
-    var dict_buf: [16]u8 = undefined;
-    var dict_len: usize = 0;
-    if (pf.urgency != 3 and pf.incremental) {
-        const s = try std.fmt.bufPrint(&dict_buf, "u={d}, i", .{pf.urgency});
-        dict_len = s.len;
-    } else if (pf.urgency != 3) {
-        const s = try std.fmt.bufPrint(&dict_buf, "u={d}", .{pf.urgency});
-        dict_len = s.len;
-    } else if (pf.incremental) {
-        const s = try std.fmt.bufPrint(&dict_buf, "i", .{});
-        dict_len = s.len;
-    }
-    if (dict_len > 0) {
-        try payload.appendSlice(allocator, dict_buf[0..dict_len]);
-    }
-
-    try encodeFrame(frame_type, payload.items, out, allocator);
-}
-pub const StreamType = struct {
-    pub const CONTROL: u64 = 0x00;
-    pub const PUSH: u64 = 0x01;
-    pub const QPACK_ENCODER: u64 = 0x02;
-    pub const QPACK_DECODER: u64 = 0x03;
-};
-
-/// RFC 9114 §7.2.4.1: HTTP/3 设置标识符
-pub const SettingId = struct {
-    pub const QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
-    /// RFC 9204 §4.2.2：对端可接收的压缩字段块上限
-    pub const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
-    pub const QPACK_BLOCKED_STREAMS: u64 = 0x07;
-};
-
-pub const Setting = struct {
-    id: u64,
-    value: u64,
-};
+// 控制流与优先级帧编解码由 server_control.zig 提供并在此重新导出。
+pub const GoAwayInfo = @import("server_control.zig").GoAwayInfo;
+pub const parseGoAway = @import("server_control.zig").parseGoAway;
+pub const PriorityField = @import("server_control.zig").PriorityField;
+pub const parsePriorityUpdate = @import("server_control.zig").parsePriorityUpdate;
+pub const parsePriorityFieldValue = @import("server_control.zig").parsePriorityFieldValue;
+pub const encodePriorityUpdate = @import("server_control.zig").encodePriorityUpdate;
+pub const ControlParseResult = @import("server_control.zig").ControlParseResult;
+pub const parsePeerControlStream = @import("server_control.zig").parsePeerControlStream;
+pub const QPACK_ENCODER_STREAM_INIT = @import("server_control.zig").QPACK_ENCODER_STREAM_INIT;
+pub const QPACK_DECODER_STREAM_INIT = @import("server_control.zig").QPACK_DECODER_STREAM_INIT;
+pub const encodeControlStreamInit = @import("server_control.zig").encodeControlStreamInit;
+pub const encodeControlStreamInitWithDyn = @import("server_control.zig").encodeControlStreamInitWithDyn;
+pub const encodeGoaway = @import("server_control.zig").encodeGoaway;
 
 pub const DEFAULT_ALT_SVC: []const u8 = "h3=\":8443\"; ma=86400";
-pub const SETTINGS_MAX_HEADER_LIST_SIZE: u64 = 65536;
-/// 单个 HTTP/3 帧 payload 的硬上限（防御畸形 varint 长度；远大于 64KB 头部总限）
-pub const MAX_FRAME_PAYLOAD: u64 = 1 << 20;
 /// 整请求体的显式上限：跨帧累计在此收口，不再只依赖流控兜底。超限立即判畸形
 /// 回 400（属"已经太多"而非"还没收完"，绝不能再等后续帧攒得更多）。
 pub const MAX_REQUEST_BODY: usize = 1 << 20;
@@ -150,14 +48,6 @@ pub const MAX_REQUEST_BODY: usize = 1 << 20;
 /// 2 字节头部，逐条 append 会让单个请求的解析成本与内存放大失控；真实客户端
 /// （含 gRPC / mTLS 场景）远低于此值。
 pub const MAX_HEADER_COUNT: usize = 256;
-/// QPACK 动态表能力宣告。
-///
-/// 必须与解码实现一致：`parseRequest` 走静态表路径（`decodeHeaders` 不接
-/// DynTable），一旦宣告非 0，对端就会合法地使用动态表插入，而本端解不出来
-/// （fail-closed 报 InvalidQpackInstruction）——即"宣告能力 > 实现能力"的互操作硬伤。
-/// 动态表完整实现（Section Prefix Base 计算 + decoder stream 反馈）落地后再调回 4096。
-pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0;
-pub const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0;
 
 pub const Request = struct {
     method: []const u8 = "GET",
@@ -377,304 +267,6 @@ pub fn getResponseTemplate(status: u16, headers: []const Header, body: []const u
         if (std.mem.eql(u8, body, "Not Found")) return ResponseTemplate.NOT_FOUND_404_FINAL;
     }
     return null;
-}
-
-/// RFC 9000 规范可变长整数编码（Variable-Length Integer）
-pub fn encodeVarInt(val: u64, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
-    if (val <= 0x3f) {
-        try out.append(allocator, @as(u8, @intCast(val)));
-    } else if (val <= 0x3fff) {
-        var buf: [2]u8 = undefined;
-        std.mem.writeInt(u16, &buf, @as(u16, @intCast(val)) | 0x4000, .big);
-        try out.appendSlice(allocator, &buf);
-    } else if (val <= 0x3fffffff) {
-        var buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &buf, @as(u32, @intCast(val)) | 0x80000000, .big);
-        try out.appendSlice(allocator, &buf);
-    } else {
-        var buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &buf, val | 0xc000000000000000, .big);
-        try out.appendSlice(allocator, &buf);
-    }
-}
-
-pub const DecodedVarInt = struct {
-    val: u64,
-    len: usize,
-};
-
-pub fn decodeVarInt(data: []const u8) !DecodedVarInt {
-    if (data.len == 0) return error.UnexpectedEof;
-    const first = data[0];
-    const prefix = first >> 6;
-    switch (prefix) {
-        0 => return .{ .val = first & 0x3f, .len = 1 },
-        1 => {
-            if (data.len < 2) return error.UnexpectedEof;
-            const raw = std.mem.readInt(u16, data[0..2], .big);
-            return .{ .val = raw & 0x3fff, .len = 2 };
-        },
-        2 => {
-            if (data.len < 4) return error.UnexpectedEof;
-            const raw = std.mem.readInt(u32, data[0..4], .big);
-            return .{ .val = raw & 0x3fffffff, .len = 4 };
-        },
-        3 => {
-            if (data.len < 8) return error.UnexpectedEof;
-            const raw = std.mem.readInt(u64, data[0..8], .big);
-            return .{ .val = raw & 0x3fffffffffffffff, .len = 8 };
-        },
-        else => unreachable,
-    }
-}
-
-pub const DecodedFrame = struct {
-    frame_type: u64,
-    payload: []const u8,
-    read_len: usize,
-};
-
-/// 解码单个 HTTP/3 帧
-pub fn decodeFrame(data: []const u8) !DecodedFrame {
-    var offset: usize = 0;
-    const type_res = try decodeVarInt(data[offset..]);
-    offset += type_res.len;
-
-    const len_res = try decodeVarInt(data[offset..]);
-    offset += len_res.len;
-
-    const payload_len = len_res.val;
-    // P0-7: 用减法比较，避免 offset + payload_len 在畸形长度（varint 可达 2^62-1）下溢出；
-    // 同时给出单帧硬上限，拒绝超大声明长度（总头部上限另由 MAX_HEADER_LIST_SIZE 把关）。
-    if (payload_len > MAX_FRAME_PAYLOAD) return error.FrameTooLarge;
-    if (payload_len > data.len - offset) return error.IncompleteFrame;
-
-    const payload = data[offset .. offset + payload_len];
-    offset += @intCast(payload_len);
-
-    return .{
-        .frame_type = type_res.val,
-        .payload = payload,
-        .read_len = offset,
-    };
-}
-
-/// 编码单个 HTTP/3 帧
-pub fn encodeFrame(
-    frame_type: u64,
-    payload: []const u8,
-    out: *std.ArrayListUnmanaged(u8),
-    allocator: std.mem.Allocator,
-) !void {
-    try encodeVarInt(frame_type, out, allocator);
-    try encodeVarInt(payload.len, out, allocator);
-    try out.appendSlice(allocator, payload);
-}
-
-/// 编码 HTTP/3 SETTINGS 帧
-pub fn encodeSettingsFrame(
-    settings: []const Setting,
-    out: *std.ArrayListUnmanaged(u8),
-    allocator: std.mem.Allocator,
-) !void {
-    var buf: [256]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    var payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    var used_fba = true;
-    for (settings) |s| {
-        encodeVarInt(s.id, &payload, fba.allocator()) catch {
-            used_fba = false;
-            break;
-        };
-        encodeVarInt(s.value, &payload, fba.allocator()) catch {
-            used_fba = false;
-            break;
-        };
-    }
-    if (used_fba) {
-        try encodeFrame(FrameType.SETTINGS, payload.items, out, allocator);
-        return;
-    }
-
-    // 极大 settings 集合回退路径
-    var heap_payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer heap_payload.deinit(allocator);
-    for (settings) |s| {
-        try encodeVarInt(s.id, &heap_payload, allocator);
-        try encodeVarInt(s.value, &heap_payload, allocator);
-    }
-    try encodeFrame(FrameType.SETTINGS, heap_payload.items, out, allocator);
-}
-
-/// 解码 HTTP/3 SETTINGS 帧负载
-pub fn decodeSettingsFrame(
-    payload: []const u8,
-    out: *std.ArrayListUnmanaged(Setting),
-    allocator: std.mem.Allocator,
-) !void {
-    var offset: usize = 0;
-    while (offset < payload.len) {
-        const id_res = try decodeVarInt(payload[offset..]);
-        offset += id_res.len;
-        const val_res = try decodeVarInt(payload[offset..]);
-        offset += val_res.len;
-        try out.append(allocator, .{ .id = id_res.val, .value = val_res.val });
-    }
-}
-
-/// 对端 HTTP/3 控制流 SETTINGS 的已解析视图（RFC 9114 §7.2.4.1 + RFC 9204 §4.2.2）。
-pub const PeerSettings = struct {
-    /// 对端可接收的字段节大小上限；未宣告时没有协议限制。
-    max_field_section_size: u64 = std.math.maxInt(u64),
-    max_header_list_size: u64 = SETTINGS_MAX_HEADER_LIST_SIZE,
-    /// 对端自身愿意维护的动态表容量；本端解码走静态表，故只记录不据此发指令。
-    qpack_max_table_capacity: u64 = 0,
-    qpack_blocked_streams: u64 = 0,
-    /// 已完整解析到 SETTINGS 帧。RFC 9114 §7.2.4.1：控制流首帧必须是 SETTINGS。
-    parsed: bool = false,
-
-    pub fn apply(self: *PeerSettings, s: Setting) void {
-        switch (s.id) {
-            SettingId.MAX_FIELD_SECTION_SIZE => self.max_field_section_size = s.value,
-            SettingId.QPACK_MAX_TABLE_CAPACITY => self.qpack_max_table_capacity = s.value,
-            SettingId.QPACK_BLOCKED_STREAMS => self.qpack_blocked_streams = s.value,
-            // RFC 9114 §7.2.4.2：未知设置标识符必须忽略
-            else => {},
-        }
-    }
-
-    /// 本端准备发出的响应头部是否落在对端宣告的额度内
-    /// （RFC 9114 §4.2.2 + RFC 9204 §5.2）。两个限额语义不同，都要判：
-    ///   - max_field_section_size：QPACK 字段块大小 = 每条 (32 开销 + 名字 + 值)；
-    ///   - max_header_list_size：未压缩的头部列表字节数 = 名字 + 值之和。
-    /// 超限还硬发，严格对端会判 H3_EXCESSIVE_LOAD 直接断掉整条连接 —— 为一个响应
-    /// 牺牲所有连接。`headers` 只传业务头部：`:status` 伪头部由编码路径自己补，
-    /// 其开销在这里一并计入（名字 7 + 值 3）。
-    pub fn acceptsFieldSection(self: PeerSettings, headers: []const Header) bool {
-        var section: u64 = 42; // :status 的字段块开销（32 + 7 + 3）
-        var list: u64 = 10; // :status 的未压缩开销（7 + 3）
-        for (headers) |h| {
-            const line: u64 = @as(u64, h.name.len) + @as(u64, h.value.len);
-            section +|= 32;
-            section +|= line;
-            list +|= line;
-        }
-        return section <= self.max_field_section_size and list <= self.max_header_list_size;
-    }
-};
-
-pub const ControlParseResult = enum {
-    /// SETTINGS 已完整解析，调用方可停止缓存并释放该流缓冲
-    parsed,
-    /// 数据尚不完整，等后续重组
-    incomplete,
-    /// 帧序列非法（非控制流类型 / HEADERS 出现在控制流 / 设置编码残缺）
-    malformed,
-    missing_settings,
-    settings_error,
-    excessive_load,
-};
-
-/// 增量解析对端控制流（uni stream type 0x00）字节流并抽取 SETTINGS。
-/// `data` 为已重组的连续字节（含首字节流类型）。解析成功后控制流其余帧
-/// （GOAWAY/MAX_PUSH_ID/PRIORITY_UPDATE）合法但本端不消费，调用方可停止缓存。
-pub fn parsePeerControlStream(data: []const u8, settings: *PeerSettings) ControlParseResult {
-    if (settings.parsed) return .parsed;
-    if (data.len == 0) return .incomplete;
-
-    const ty_res = decodeVarInt(data) catch return .incomplete;
-    if (ty_res.val != StreamType.CONTROL) return .malformed;
-
-    var pos: usize = ty_res.len;
-    while (pos < data.len) {
-        const fr = decodeFrame(data[pos..]) catch |err| switch (err) {
-            error.IncompleteFrame, error.UnexpectedEof => return .incomplete,
-            else => return .malformed,
-        };
-        pos += fr.read_len;
-        if (fr.frame_type != FrameType.SETTINGS) return .missing_settings;
-
-        // Validate the entire payload before publishing any peer settings.
-        var candidate = settings.*;
-        var off: usize = 0;
-        var identifiers: [256]u64 = undefined;
-        var count: usize = 0;
-        while (off < fr.payload.len) {
-            if (count == identifiers.len) return .excessive_load;
-            const id_res = decodeVarInt(fr.payload[off..]) catch return .malformed;
-            const after_id = off + id_res.len;
-            if (after_id >= fr.payload.len) return .malformed;
-            const val_res = decodeVarInt(fr.payload[after_id..]) catch return .malformed;
-            // Reserved HTTP/2 settings are forbidden; every identifier must be unique,
-            // including unknown extensions.
-            if (id_res.val >= 0x02 and id_res.val <= 0x05) return .settings_error;
-            identifiers[count] = id_res.val;
-            count += 1;
-            candidate.apply(.{ .id = id_res.val, .value = val_res.val });
-            off = after_id + val_res.len;
-        }
-        std.mem.sort(u64, identifiers[0..count], {}, std.sort.asc(u64));
-        for (identifiers[@min(count, 1)..count], 1..) |id, i| {
-            if (id == identifiers[i - 1]) return .settings_error;
-        }
-        settings.* = candidate;
-        settings.parsed = true;
-        return .parsed;
-    }
-    return .incomplete;
-}
-
-/// RFC 9204 §4.2/§4.3：每个端点都必须各自发起 QPACK 编码器流与解码器流。
-/// 本端宣告 capacity=0，两条流只写类型字节、不发任何指令，但严格对端会校验其存在性。
-pub const QPACK_ENCODER_STREAM_INIT = [_]u8{@intCast(StreamType.QPACK_ENCODER)};
-pub const QPACK_DECODER_STREAM_INIT = [_]u8{@intCast(StreamType.QPACK_DECODER)};
-
-/// 编码控制流初始序列（Stream Type + SETTINGS 帧）
-/// 支持可配置 QPACK 动态表容量
-pub fn encodeControlStreamInit(
-    out: *std.ArrayListUnmanaged(u8),
-    allocator: std.mem.Allocator,
-) !void {
-    try encodeControlStreamInitWithDyn(out, allocator, SETTINGS_QPACK_MAX_TABLE_CAPACITY, SETTINGS_QPACK_BLOCKED_STREAMS);
-}
-
-/// 编码控制流初始序列（可配置 QPACK 动态表容量）
-/// qpack_max_table_capacity > 0 时宣告动态表支持
-pub fn encodeControlStreamInitWithDyn(
-    out: *std.ArrayListUnmanaged(u8),
-    allocator: std.mem.Allocator,
-    qpack_max_table_capacity: u64,
-    qpack_blocked_streams: u64,
-) !void {
-    // 1. 写入 Stream Type = 0x00 (Control Stream)
-    try encodeVarInt(StreamType.CONTROL, out, allocator);
-
-    // 2. 写入 SETTINGS 帧
-    const default_settings = [_]Setting{
-        .{ .id = SettingId.MAX_FIELD_SECTION_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE },
-        .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = qpack_max_table_capacity },
-        .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = qpack_blocked_streams },
-    };
-    try encodeSettingsFrame(&default_settings, out, allocator);
-}
-
-/// 编码 HTTP/3 GOAWAY 帧（RFC 9114 §7.2.6：type=0x07，负载为单个 varint 标识符）。
-/// 该帧只能落在控制流上（§7.2.6 "always sent on the control stream"），调用方负责
-/// 追加到本端控制流的待发字节序列末尾（SETTINGS 之后，帧与帧天然顺序拼接）。
-pub fn encodeGoaway(id: u64, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !void {
-    // 帧结构 = varint(type) + varint(length) + varint(id)：负载就那一个 varint，
-    // 长度按编码规则直接算出来，不必先编进临时缓冲再量长度（也就不必为它分配内存）。
-    try encodeVarInt(FrameType.GOAWAY, out, allocator);
-    try encodeVarInt(varIntEncodedLen(id), out, allocator);
-    try encodeVarInt(id, out, allocator);
-}
-
-/// QUIC varint 编码后的字节数（RFC 9000 §16：2-bit 前缀决定 1/2/4/8 字节）。
-pub fn varIntEncodedLen(val: u64) u64 {
-    if (val <= 0x3f) return 1;
-    if (val <= 0x3fff) return 2;
-    if (val <= 0x3fffffff) return 4;
-    return 8;
 }
 
 /// 将 HTTP/3 响应编码为完整的 Stream 字节序列（HEADERS 帧 + DATA 帧）
@@ -1109,6 +701,7 @@ test "server: request rejects malformed field sections and conflicting lengths" 
         try encodeFrame(FrameType.HEADERS, block.items, &request, a);
         try std.testing.expectError(error.InvalidMessage, parseRequest(request.items, a));
     }
+
     var headers = common ++ [_]Header{ .{ .name = "content-length", .value = "0" }, .{ .name = "content-length", .value = "1" } };
     var block = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
     defer block.deinit(a);
@@ -1117,66 +710,6 @@ test "server: request rejects malformed field sections and conflicting lengths" 
     defer request.deinit(a);
     try encodeFrame(FrameType.HEADERS, block.items, &request, a);
     try std.testing.expectError(error.ContentLengthMismatch, parseRequest(request.items, a));
-}
-
-test "server: parsePeerControlStream 抽取对端 SETTINGS 并对残缺/违例分级" {
-    const allocator = std.testing.allocator;
-
-    // 1. 完整序列：type 0x00 + SETTINGS
-    var ctrl: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer ctrl.deinit(allocator);
-    try encodeControlStreamInit(&ctrl, allocator);
-    var ps = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.parsed, parsePeerControlStream(ctrl.items, &ps));
-    try std.testing.expect(ps.parsed);
-    try std.testing.expectEqual(SETTINGS_QPACK_MAX_TABLE_CAPACITY, ps.qpack_max_table_capacity);
-    try std.testing.expectEqual(SETTINGS_MAX_HEADER_LIST_SIZE, ps.max_header_list_size);
-    try std.testing.expectEqual(@as(u64, SETTINGS_MAX_HEADER_LIST_SIZE), ps.max_field_section_size);
-
-    // 2. 截断：只给类型字节 → incomplete（不得误判为已解析）
-    var ps2 = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.incomplete, parsePeerControlStream(&[_]u8{@intCast(StreamType.CONTROL)}, &ps2));
-    try std.testing.expect(!ps2.parsed);
-
-    // 3. 非控制流类型 → malformed
-    var ps3 = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.malformed, parsePeerControlStream(&[_]u8{ 0x02, 0x00 }, &ps3));
-
-    // 4. 控制流上出现 HEADERS 帧 → malformed
-    var bad: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer bad.deinit(allocator);
-    try encodeVarInt(StreamType.CONTROL, &bad, allocator);
-    try encodeFrame(FrameType.HEADERS, &[_]u8{0x01}, &bad, allocator);
-    var ps4 = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.missing_settings, parsePeerControlStream(bad.items, &ps4));
-
-    // 5. 未知设置标识符被忽略而非报错（RFC 9114 §7.2.4.2）
-    var unk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer unk.deinit(allocator);
-    try encodeVarInt(StreamType.CONTROL, &unk, allocator);
-    var payload: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer payload.deinit(allocator);
-    try encodeVarInt(0x0909, &payload, allocator);
-    try encodeVarInt(7, &payload, allocator);
-    try encodeFrame(FrameType.SETTINGS, payload.items, &unk, allocator);
-    var ps5 = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.parsed, parsePeerControlStream(unk.items, &ps5));
-    try std.testing.expectEqual(std.math.maxInt(u64), ps5.max_field_section_size);
-}
-
-test "server: HTTP/3 VarInt roundtrip" {
-    const allocator = std.testing.allocator;
-    const test_values = [_]u64{ 0, 1, 63, 64, 16383, 16384, 1073741823, 1073741824, 4611686018427387903 };
-
-    for (test_values) |expected| {
-        var buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-        defer buf.deinit(allocator);
-
-        try encodeVarInt(expected, &buf, allocator);
-        const decoded = try decodeVarInt(buf.items);
-        try std.testing.expectEqual(expected, decoded.val);
-        try std.testing.expectEqual(buf.items.len, decoded.len);
-    }
 }
 
 test "server: HTTP/3 Response encoding and Request parsing roundtrip" {
@@ -1226,66 +759,6 @@ test "server: HTTP/3 Response encoding and Request parsing roundtrip" {
     try std.testing.expect(resp_buf.items.len > 0);
 }
 
-test "server: HTTP/3 Control Stream and Settings Frame encode/decode" {
-    const allocator = std.testing.allocator;
-    var ctrl_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer ctrl_buf.deinit(allocator);
-
-    try encodeControlStreamInit(&ctrl_buf, allocator);
-    try std.testing.expect(ctrl_buf.items.len > 0);
-
-    // 验证 Stream Type
-    const stream_type_res = try decodeVarInt(ctrl_buf.items);
-    try std.testing.expectEqual(StreamType.CONTROL, stream_type_res.val);
-
-    // 验证 SETTINGS 帧
-    const frame = try decodeFrame(ctrl_buf.items[stream_type_res.len..]);
-    try std.testing.expectEqual(FrameType.SETTINGS, frame.frame_type);
-
-    var settings: std.ArrayListUnmanaged(Setting) = .{ .items = &.{}, .capacity = 0 };
-    defer settings.deinit(allocator);
-    try decodeSettingsFrame(frame.payload, &settings, allocator);
-    try std.testing.expectEqual(@as(usize, 3), settings.items.len);
-    try std.testing.expectEqual(SettingId.MAX_FIELD_SECTION_SIZE, settings.items[0].id);
-    try std.testing.expectEqual(@as(u64, 65536), settings.items[0].value);
-    try std.testing.expectEqual(SettingId.QPACK_MAX_TABLE_CAPACITY, settings.items[1].id);
-    try std.testing.expectEqual(SETTINGS_QPACK_MAX_TABLE_CAPACITY, settings.items[1].value);
-}
-
-test "server: PeerSettings 头部额度：字段块与未压缩列表分别裁决" {
-    const h = [_]Header{.{ .name = "content-type", .value = "text/plain" }};
-    var ps = PeerSettings{};
-    // 默认额度放行。字节账：:status = 10 未压缩 / 42 字段块；
-    // content-type+text/plain = 22 未压缩 / 54 字段块 → 合计 32 / 96。
-    try std.testing.expect(ps.acceptsFieldSection(&h));
-    ps.max_field_section_size = 95;
-    try std.testing.expect(!ps.acceptsFieldSection(&h));
-    ps.max_field_section_size = 96;
-    try std.testing.expect(ps.acceptsFieldSection(&h));
-    ps.max_header_list_size = 31;
-    try std.testing.expect(!ps.acceptsFieldSection(&h));
-    ps.max_header_list_size = 32;
-    try std.testing.expect(ps.acceptsFieldSection(&h));
-    // 额度为 0 的对端：连裸 :status 都装不下
-    ps.max_field_section_size = 0;
-    ps.max_header_list_size = 0;
-    try std.testing.expect(!ps.acceptsFieldSection(&h));
-    try std.testing.expect(!ps.acceptsFieldSection(&.{}));
-}
-
-test "server: encodeGoaway 产出 RFC 9114 §7.2.6 的帧字节" {
-    var out = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-    defer out.deinit(std.testing.allocator);
-
-    try encodeGoaway(0, &out, std.testing.allocator);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x07, 0x01, 0x00 }, out.items);
-
-    out.clearRetainingCapacity();
-    // 1020 落在双字节 varint 区间：(1020|0x4000) 大端 = 0x43FC
-    try encodeGoaway(1020, &out, std.testing.allocator);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x07, 0x02, 0x43, 0xfc }, out.items);
-}
-
 test "server: HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
     const allocator = std.testing.allocator;
     const default_headers = [_]Header{
@@ -1319,63 +792,6 @@ test "server: HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
     try std.testing.expectEqualSlices(u8, ResponseTemplate.ROOT_200_FINAL, wire.items);
 }
 
-test "server: GOAWAY frame parse" {
-    // GOAWAY 帧 payload: varint stream ID
-    const payload = [_]u8{0x00}; // stream ID = 0
-    const info = try parseGoAway(&payload);
-    try std.testing.expectEqual(@as(u64, 0), info.max_id);
-}
-
-test "server: GOAWAY frame parse large ID" {
-    // stream ID = 100 encoded as QUIC varint (RFC 9000 §16)
-    // 100 = 0x64, prefix=00 (1 byte), so byte = 0b00_1100100 = 0x64
-    // But 100 > 63, so needs 2 bytes: 0b01_000000 0b0_1100100 = 0x40 0x64
-    const payload = [_]u8{ 0x40, 0x64 };
-    const info = try parseGoAway(&payload);
-    try std.testing.expectEqual(@as(u64, 100), info.max_id);
-}
-
-test "server: PRIORITY_UPDATE frame parse" {
-    // 1. 兼容旧二进制格式
-    const payload = [_]u8{ 0x00, 0x03 };
-    const pf = try parsePriorityUpdate(&payload);
-    try std.testing.expectEqual(@as(u64, 0), pf.element_id);
-    try std.testing.expectEqual(@as(u8, 3), pf.urgency);
-    try std.testing.expect(!pf.incremental);
-
-    // 2. RFC 9218 §2 标准 ASCII 字典: "u=5, i"
-    const p2 = "\x04u=5, i";
-    const pf2 = try parsePriorityUpdate(p2);
-    try std.testing.expectEqual(@as(u64, 4), pf2.element_id);
-    try std.testing.expectEqual(@as(u8, 5), pf2.urgency);
-    try std.testing.expect(pf2.incremental);
-
-    // 3. RFC 9218 §2 标准 ASCII 字典: "u=0"
-    const p3 = "\x08u=0";
-    const pf3 = try parsePriorityUpdate(p3);
-    try std.testing.expectEqual(@as(u64, 8), pf3.element_id);
-    try std.testing.expectEqual(@as(u8, 0), pf3.urgency);
-    try std.testing.expect(!pf3.incremental);
-
-    // 4. RFC 9218 §2 标准 ASCII 字典: "i=?1"
-    const p4 = "\x00i=?1";
-    const pf4 = try parsePriorityUpdate(p4);
-    try std.testing.expectEqual(@as(u64, 0), pf4.element_id);
-    try std.testing.expectEqual(@as(u8, 3), pf4.urgency); // 默认 3
-    try std.testing.expect(pf4.incremental);
-
-    // 5. 往返编解码验证
-    var out: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer out.deinit(std.testing.allocator);
-    try encodePriorityUpdate(.{ .element_id = 12, .urgency = 2, .incremental = true }, &out, std.testing.allocator);
-    const decoded_fr = try decodeFrame(out.items);
-    try std.testing.expectEqual(FrameType.PRIORITY_UPDATE_REQUEST, decoded_fr.frame_type);
-    const pf_rt = try parsePriorityUpdate(decoded_fr.payload);
-    try std.testing.expectEqual(@as(u64, 12), pf_rt.element_id);
-    try std.testing.expectEqual(@as(u8, 2), pf_rt.urgency);
-    try std.testing.expect(pf_rt.incremental);
-}
-
 test "server: parseRequest 拒绝在双向请求流上出现控制帧 (RFC 9114 §7.2.4.1 / H3_FRAME_UNEXPECTED)" {
     const allocator = std.testing.allocator;
     // 构造合法的 HEADERS 帧，后面非法插入 SETTINGS 帧
@@ -1399,32 +815,6 @@ test "server: parseRequest 拒绝在双向请求流上出现控制帧 (RFC 9114 
     try std.testing.expectError(error.FrameUnexpected, parseRequest(req_buf.items, allocator));
 }
 
-test "server: SETTINGS frame with dynamic table capacity" {
-    const allocator = std.testing.allocator;
-    var ctrl_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-    defer ctrl_buf.deinit(allocator);
-    try encodeControlStreamInitWithDyn(&ctrl_buf, allocator, 4096, 100);
-    try std.testing.expect(ctrl_buf.items.len > 0);
-
-    const stream_type_res = try decodeVarInt(ctrl_buf.items);
-    try std.testing.expectEqual(StreamType.CONTROL, stream_type_res.val);
-
-    const frame = try decodeFrame(ctrl_buf.items[stream_type_res.len..]);
-    try std.testing.expectEqual(FrameType.SETTINGS, frame.frame_type);
-
-    var settings: std.ArrayListUnmanaged(Setting) = .{ .items = &.{}, .capacity = 0 };
-    defer settings.deinit(allocator);
-    try decodeSettingsFrame(frame.payload, &settings, allocator);
-    try std.testing.expectEqual(@as(usize, 3), settings.items.len);
-
-    var has_dyn_cap = false;
-    for (settings.items) |s| {
-        if (s.id == SettingId.QPACK_MAX_TABLE_CAPACITY and s.value == 4096) {
-            has_dyn_cap = true;
-        }
-    }
-    try std.testing.expect(has_dyn_cap);
-}
 test "server: 恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界、泄漏或谎报成功" {
     // 确定性语料 + 固定种子位翻转：不吃随机数、不吃环境，任何一次失败都能原样复现。
     // 被测的不是"报什么错"，而是三条底线：不越界、不泄漏（testing.allocator 兜底）、
@@ -1521,55 +911,7 @@ test "server: 恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界
     }
 }
 
-test "server: peer settings reject duplicates and reserved identifiers atomically" {
-    const invalid = [_][]const u8{
-        &.{ 0x00, 0x04, 0x04, 0x01, 0x01, 0x01, 0x02 },
-        &.{ 0x00, 0x04, 0x02, 0x02, 0x00 },
-        &.{ 0x00, 0x04, 0x02, 0x05, 0x00 },
-        &.{ 0x00, 0x21, 0x00 },
-        &.{ 0x00, 0x04, 0x01, 0x01 },
-    };
-    for (invalid) |bytes| {
-        var settings = PeerSettings{};
-        const expected: ControlParseResult = if (bytes[1] == 0x21) .missing_settings else if (bytes.len == 4) .malformed else .settings_error;
-        try std.testing.expectEqual(expected, parsePeerControlStream(bytes, &settings));
-        try std.testing.expect(!settings.parsed);
-        try std.testing.expectEqual(@as(u64, 0), settings.qpack_max_table_capacity);
-    }
-}
-
-test "server: peer settings bound unique identifiers and detect duplicate unknown identifiers" {
-    const a = std.testing.allocator;
-    var payload: std.ArrayListUnmanaged(u8) = .empty;
-    defer payload.deinit(a);
-    var wire: std.ArrayListUnmanaged(u8) = .empty;
-    defer wire.deinit(a);
-    for (0..256) |i| {
-        try encodeVarInt(0x100 + i, &payload, a);
-        try encodeVarInt(0, &payload, a);
-    }
-    try encodeVarInt(StreamType.CONTROL, &wire, a);
-    try encodeFrame(FrameType.SETTINGS, payload.items, &wire, a);
-    var ok = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.parsed, parsePeerControlStream(wire.items, &ok));
-
-    try encodeVarInt(0x100, &payload, a);
-    try encodeVarInt(0, &payload, a);
-    wire.clearRetainingCapacity();
-    try encodeVarInt(StreamType.CONTROL, &wire, a);
-    try encodeFrame(FrameType.SETTINGS, payload.items, &wire, a);
-    var excessive = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.excessive_load, parsePeerControlStream(wire.items, &excessive));
-    try std.testing.expect(!excessive.parsed);
-
-    payload.clearRetainingCapacity();
-    try encodeVarInt(0x100, &payload, a);
-    try encodeVarInt(0, &payload, a);
-    try encodeVarInt(0x100, &payload, a);
-    try encodeVarInt(1, &payload, a);
-    wire.clearRetainingCapacity();
-    try encodeVarInt(StreamType.CONTROL, &wire, a);
-    try encodeFrame(FrameType.SETTINGS, payload.items, &wire, a);
-    var duplicate = PeerSettings{};
-    try std.testing.expectEqual(ControlParseResult.settings_error, parsePeerControlStream(wire.items, &duplicate));
+test {
+    _ = @import("server_frames.zig");
+    _ = @import("server_control.zig");
 }

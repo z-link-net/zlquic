@@ -463,103 +463,23 @@ pub const NativeConnection = struct {
         };
     }
 
-    /// 查看队首待发送数据报（零拷贝只读借用指针）
-    pub fn peekPendingTx(self: *NativeConnection) ?*const PendingTxPacket {
-        if (self.gate.tx_count == 0) return null;
-        return &self.pending_tx[self.gate.tx_head];
-    }
-
-    /// Preflight the complete prefix because several packets may be offered in
-    /// one batch before any are committed to the transport.
-    pub fn canOfferPending(self: *const NativeConnection, index: usize) bool {
-        var initial = recovery.SentNumberHistory.Preflight.init(&self.initial_space.sent_numbers);
-        var handshake = recovery.SentNumberHistory.Preflight.init(&self.handshake_space.sent_numbers);
-        var app = recovery.SentNumberHistory.Preflight.init(&self.app_space.sent_numbers);
-        for (0..index + 1) |i| {
-            const pkt = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
-            const history = switch (pkt.space) {
-                .initial => &initial,
-                .handshake => &handshake,
-                .app => &app,
-            };
-            history.record(pkt.pn) catch return false;
-        }
-        return true;
-    }
-
-    pub fn takeApplicationLimitedSignal(self: *NativeConnection, pkt: *const PendingTxPacket, flight: usize) bool {
-        if (!self.response_producer_drained or !pkt.response_fin or pkt.pto_probe or !pkt.ack_eliciting or
-            self.gate.state != .established or self.gate.tx_count != 1 or
-            self.pending_responses.count() != 0 or
-            self.retransmit_ledger.ready_entry_counts[@intFromEnum(retransmit.Space.application)] != 0)
-            return false;
-        const cc = &self.congestion_ctrl;
-        if (!congestion.CongestionController.isBbrFamily(cc.algo) or
-            flight +| pkt.len +| cc.max_datagram_size > cc.congestion_window)
-            return false;
-        self.response_producer_drained = false;
-        _ = congestion.app_limited_signals.fetchAdd(1, .monotonic);
-        return true;
-    }
-
-    /// 确认消费队首数据报，推进队列游标（内部核心，供单包或批量消费）
-    pub fn consumePendingTxPacket(self: *NativeConnection, now_ts: u64) void {
-        short_packet.consumePendingTxPacket(self, now_ts);
-    }
-
-    /// 批量消费后按需刷新重传队列、关闭请求与待回响应
-    pub fn postTxFlush(self: *NativeConnection) void {
-        if (self.gate.state == .handshaking or self.gate.state == .established) self.flushRetransmissions();
-        if (self.close_pending) self.tryQueueClose();
-        if (self.gate.state == .established) self.flushResponses();
-        if (self.gate.state == .established) self.queueAppAck() catch {
-            swallowed.note(.ack_queue);
-        };
-    }
-
-    /// 确认消费队首数据报并立即冲刷（单包调用语义，兼容单包驱动与测试）
-    pub fn consumePendingTxAt(self: *NativeConnection, now_ts: u64) void {
-        self.consumePendingTxPacket(now_ts);
-        self.postTxFlush();
-    }
-
-    pub fn consumePendingTx(self: *NativeConnection) void {
-        self.consumePendingTxAt(self.last_activity_ts);
-    }
-
-    /// 弹出一个就绪待发送数据报（兼容旧测试按值调用）
-    pub fn popPendingTx(self: *NativeConnection) ?PendingTxPacket {
-        if (self.peekPendingTx()) |pkt| {
-            const copy = pkt.*;
-            self.consumePendingTx();
-            return copy;
-        }
-        return null;
-    }
-
-    /// 获取下一个待发槽位（原地构建，彻底避免 1508 字节栈拷贝）
-    pub fn reservePendingTxSlot(self: *NativeConnection) !*PendingTxPacket {
-        if (self.gate.tx_count == MAX_PENDING_TX) return error.WouldBlock;
-        const slot = &self.pending_tx[self.gate.tx_tail];
-        slot.* = .{};
-        slot.retransmit_reservation = null;
-        slot.ack_eliciting = true;
-        self.gate.tx_tail = (self.gate.tx_tail + 1) % MAX_PENDING_TX;
-        self.gate.tx_count += 1;
-        return slot;
-    }
-
-    /// 回滚最近一次 `reservePendingTxSlot`：仅用于尚未写入任何账本预留、也尚未
-    /// 分配包号的失败分支（例如加密本身报错），把环形队列尾部指针还原。
-    pub fn rollbackPendingTxSlot(self: *NativeConnection) void {
-        if (self.gate.tx_count == 0) return;
-        self.gate.tx_tail = (self.gate.tx_tail + MAX_PENDING_TX - 1) % MAX_PENDING_TX;
-        self.gate.tx_count -= 1;
-    }
-
-    pub fn appKeysReady(self: *const NativeConnection) bool {
-        return self.app_key_update != null or self.app_space.crypto_keys.tx_aead != null;
-    }
+    pub const peekPendingTx = @import("connection_tx.zig").peekPendingTx;
+    pub const canOfferPending = @import("connection_tx.zig").canOfferPending;
+    pub const takeApplicationLimitedSignal = @import("connection_tx.zig").takeApplicationLimitedSignal;
+    pub const consumePendingTxPacket = @import("connection_tx.zig").consumePendingTxPacket;
+    pub const postTxFlush = @import("connection_tx.zig").postTxFlush;
+    pub const consumePendingTxAt = @import("connection_tx.zig").consumePendingTxAt;
+    pub const consumePendingTx = @import("connection_tx.zig").consumePendingTx;
+    pub const popPendingTx = @import("connection_tx.zig").popPendingTx;
+    pub const reservePendingTxSlot = @import("connection_tx.zig").reservePendingTxSlot;
+    pub const rollbackPendingTxSlot = @import("connection_tx.zig").rollbackPendingTxSlot;
+    pub const appKeysReady = @import("connection_tx.zig").appKeysReady;
+    pub const countQueued = @import("connection_tx.zig").countQueued;
+    pub const reserveSpace = @import("connection_tx.zig").reserveSpace;
+    pub const reserveSpaceFor = @import("connection_tx.zig").reserveSpaceFor;
+    pub const trackerHasCapacity = @import("connection_tx.zig").trackerHasCapacity;
+    pub const trackerHasCapacityFor = @import("connection_tx.zig").trackerHasCapacityFor;
+    pub const pushPendingTx = @import("connection_tx.zig").pushPendingTx;
 
     pub fn bufferEarlyPacket(self: *NativeConnection, pkt: []const u8) !void {
         if (self.early_packet_count >= 2) return error.BufferFull;
@@ -646,48 +566,6 @@ pub const NativeConnection = struct {
         self.app_space.next_tx_pn += 1;
         self.app_space.ack_needed = false;
         self.app_space.ack_eliciting_rx_count = 0;
-    }
-
-    pub fn countQueued(self: *const NativeConnection, space: TxSpace) usize {
-        var count: usize = 0;
-        for (0..self.gate.tx_count) |i| {
-            const pkt = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
-            if (pkt.tracked and pkt.space == space) count += 1;
-        }
-        return count;
-    }
-
-    pub fn reserveSpace(self: *NativeConnection, space: TxSpace) !*PendingTxPacket {
-        return self.reserveSpaceFor(space, false);
-    }
-
-    pub fn reserveSpaceFor(self: *NativeConnection, space: TxSpace, probe: bool) !*PendingTxPacket {
-        if (!self.trackerHasCapacityFor(space, 1, probe) or (!probe and self.gate.tx_count >= MAX_PENDING_TX - 1)) return error.WouldBlock;
-        const slot = try self.reservePendingTxSlot();
-        slot.space = space;
-        return slot;
-    }
-
-    pub fn trackerHasCapacity(self: *const NativeConnection, space: TxSpace, needed: usize) bool {
-        return self.trackerHasCapacityFor(space, needed, false);
-    }
-
-    pub fn trackerHasCapacityFor(self: *const NativeConnection, space: TxSpace, needed: usize, probe: bool) bool {
-        const tracker = switch (space) {
-            .initial => &self.initial_sent,
-            .handshake => &self.handshake_sent,
-            .app => &self.app_sent,
-        };
-        const queued = self.countQueued(space);
-        const capacity = recovery.MAX_TRACKED_PACKETS - @as(usize, if (probe) 0 else 1);
-        return needed <= capacity -| (tracker.count + queued);
-    }
-
-    /// 入队一个待发数据报（保留作为兼容入口）
-    pub fn pushPendingTx(self: *NativeConnection, pkt: PendingTxPacket) !void {
-        if (self.gate.tx_count >= MAX_PENDING_TX - 1 or (pkt.tracked and !self.trackerHasCapacity(pkt.space, 1))) return error.WouldBlock;
-        const slot = try self.reservePendingTxSlot();
-        slot.* = pkt;
     }
 
     /// RFC 9002 §5.3/A.2.2：握手确认前 in-flight 的是 Initial/Handshake 空间的
@@ -847,88 +725,18 @@ pub const NativeConnection = struct {
         self.onPeerClose();
     }
 
-    /// Effective cumulative bidi stream credit we have advertised. Falls back
-    /// to the transport-param baseline when no runtime credit is tracked.
-    pub fn streamSentLimitBidi(self: *const NativeConnection) u64 {
-        return if (self.max_streams_sent_bidi != 0) self.max_streams_sent_bidi else transport_params.nativeStreamLimits(self.config).bidi;
-    }
-
-    pub fn streamSentLimitUni(self: *const NativeConnection) u64 {
-        return if (self.max_streams_sent_uni != 0) self.max_streams_sent_uni else transport_params.nativeStreamLimits(self.config).uni;
-    }
-
-    pub fn validatePeerSendStream(self: *const NativeConnection, id: i64) !void {
-        if (id < 0) return error.InvalidStreamState;
-        const n: u64 = @intCast(id);
-        if (self.is_server) {
-            switch (n & 3) {
-                0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
-                2 => if (n / 4 >= self.streamSentLimitUni()) return error.StreamLimitViolation,
-                1 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
-                3 => return error.InvalidStreamState,
-                else => unreachable,
-            }
-        } else {
-            switch (n & 3) {
-                1 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
-                3 => if (n / 4 >= self.streamSentLimitUni()) return error.StreamLimitViolation,
-                0 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
-                2 => return error.InvalidStreamState,
-                else => unreachable,
-            }
-        }
-    }
-
-    pub fn validatePeerStreamCredit(self: *const NativeConnection, id: i64) !void {
-        if (id < 0) return error.InvalidStreamState;
-        const n: u64 = @intCast(id);
-        if (self.is_server) {
-            switch (n & 3) {
-                0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
-                2 => return error.InvalidStreamState,
-                1, 3 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
-                else => unreachable,
-            }
-        } else {
-            switch (n & 3) {
-                1 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
-                3 => return error.InvalidStreamState,
-                0, 2 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
-                else => unreachable,
-            }
-        }
-    }
-
-    pub fn validateReclaimedStream(self: *const NativeConnection, id: i64, offset: u64, len: usize, fin: bool) !bool {
-        const final_size = self.reclaimed_streams.get(id) orelse return false;
-        const end = std.math.add(u64, offset, @intCast(len)) catch return error.FinalSizeViolation;
-        if (end > final_size or (fin and end != final_size)) return error.FinalSizeViolation;
-        return true;
-    }
-
-    pub fn onResetStream(self: *NativeConnection, reset: Frame.ResetStreamFrame) !void {
-        try self.validatePeerSendStream(reset.stream_id);
-        var stream = self.streams.get(reset.stream_id);
-        if (stream == null) {
-            if (try self.validateReclaimedStream(reset.stream_id, reset.final_size, 0, true)) return;
-            if (self.streams.count() + self.reclaimed_streams.range_count >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
-            const fresh = try self.acquireStream(reset.stream_id);
-            errdefer self.releaseStream(fresh);
-            try fresh.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
-            const delta = try fresh.previewRxFlowControlDelta(reset.final_size, 0, true);
-            if (delta > self.max_data_local -| self.data_received) return error.FlowControlViolation;
-            try self.streams.put(self.allocator, reset.stream_id, fresh);
-            stream = fresh;
-        }
-        const st = stream.?;
-        const delta = try st.previewRxFlowControlDelta(reset.final_size, 0, true);
-        if (delta > self.max_data_local -| self.data_received) return error.FlowControlViolation;
-        st.rx_final_size = reset.final_size;
-        st.rx_highest_offset = reset.final_size;
-        st.reset_received = true;
-        st.discardRxBuffers();
-        self.data_received += delta;
-    }
+    pub const streamSentLimitBidi = @import("connection_flow.zig").streamSentLimitBidi;
+    pub const streamSentLimitUni = @import("connection_flow.zig").streamSentLimitUni;
+    pub const validatePeerSendStream = @import("connection_flow.zig").validatePeerSendStream;
+    pub const validatePeerStreamCredit = @import("connection_flow.zig").validatePeerStreamCredit;
+    pub const validateReclaimedStream = @import("connection_flow.zig").validateReclaimedStream;
+    pub const onResetStream = @import("connection_flow.zig").onResetStream;
+    pub const queueMessageResets = @import("connection_flow.zig").queueMessageResets;
+    pub const queueConnectionCredit = @import("connection_flow.zig").queueConnectionCredit;
+    pub const queueStreamLimits = @import("connection_flow.zig").queueStreamLimits;
+    pub const queueStreamCredits = @import("connection_flow.zig").queueStreamCredits;
+    pub const processPeerUniStream = @import("connection_flow.zig").processPeerUniStream;
+    pub const consumeStreamData = @import("connection_flow.zig").consumeStreamData;
 
     pub fn onPeerClose(self: *NativeConnection) void {
         self.gate.state = .draining;
@@ -955,202 +763,14 @@ pub const NativeConnection = struct {
         }
     }
 
-    pub fn queueResponse(self: *NativeConnection, stream_id: i64, bytes: []const u8) !void {
-        if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
-        const gop = try self.pending_responses.getOrPut(self.allocator, stream_id);
-        if (gop.found_existing) return error.ResponseAlreadyQueued;
-        const owned = self.allocator.dupe(u8, bytes) catch |err| {
-            _ = self.pending_responses.remove(stream_id);
-            return err;
-        };
-        gop.value_ptr.* = .{ .bytes = owned, .cursor = 0, .owned = true };
-        self.pending_response_bytes += owned.len;
-        // 不在此处同步 flush：调用点（handleShortPacket 帧处理）仍持有 Stream 指针，
-        // 提前发完会标记回收并在包末 sweep 后造成悬挂引用；由 ingestDatagram 包末统一 flush。
-    }
-
-    /// P1-opt: 接管「已拥有」的响应字节并入队（调用方经 ArrayList.toOwnedSlice 取得，
-    /// 恰好 len 尺寸、由 self.allocator 分配），省去对整段响应的一次 dupe 拷贝。
-    /// 无论成功或失败都接管 `owned`：失败路径就地释放，成功路径交由 pending_responses 回收。
-    pub fn queueResponseOwned(self: *NativeConnection, stream_id: i64, owned: []u8) !void {
-        if (owned.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) {
-            self.allocator.free(owned);
-            return error.ResponseTooLarge;
-        }
-        const gop = self.pending_responses.getOrPut(self.allocator, stream_id) catch |err| {
-            self.allocator.free(owned);
-            return err;
-        };
-        if (gop.found_existing) {
-            self.allocator.free(owned);
-            return error.ResponseAlreadyQueued;
-        }
-        gop.value_ptr.* = .{ .bytes = owned, .cursor = 0, .owned = true };
-        self.pending_response_bytes += owned.len;
-    }
-
-    /// P0-opt: 静态预编码模板零拷贝入队（直接借用静态切片，零分配、零拷贝）
-    pub fn queueResponseStatic(self: *NativeConnection, stream_id: i64, bytes: []const u8) !void {
-        if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
-        const gop = try self.pending_responses.getOrPut(self.allocator, stream_id);
-        if (gop.found_existing) return error.ResponseAlreadyQueued;
-        gop.value_ptr.* = .{ .bytes = bytes, .cursor = 0, .owned = false };
-        self.pending_response_bytes += bytes.len;
-    }
-
-    pub fn flushResponses(self: *NativeConnection) void {
-        if (self.gate.state != .established or self.pending_responses.count() == 0) return;
-        var r_idx: usize = 0;
-        var w_idx: usize = 0;
-        const total = self.pending_responses.len;
-        var send_blocked = false;
-
-        while (r_idx < total) : (r_idx += 1) {
-            if (send_blocked or self.gate.tx_count + 1 >= MAX_PENDING_TX) {
-                // 不能再发后续响应，将剩余未处理的响应保留并前移
-                if (w_idx != r_idx) {
-                    self.pending_responses.items[w_idx] = self.pending_responses.items[r_idx];
-                }
-                w_idx += 1;
-                continue;
-            }
-
-            const stream_id = self.pending_responses.items[r_idx].key;
-            const pending = &self.pending_responses.items[r_idx].value;
-
-            while (self.gate.tx_count + 1 < MAX_PENDING_TX and pending.cursor < pending.bytes.len) {
-                const remaining = pending.bytes.len - pending.cursor;
-                const chunk_len = @min(remaining, 1200);
-                const is_static = !pending.owned;
-                const send_res = if (is_static)
-                    self.sendStreamDataStatic(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len)
-                else
-                    self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len);
-                send_res catch |err| {
-                    if (err != error.WouldBlock) {
-                        std.log.warn("[NATIVE_CONN_TX] sendStreamData failed: {}", .{err});
-                    }
-                    send_blocked = true;
-                    break;
-                };
-                pending.cursor += chunk_len;
-            }
-
-            if (pending.cursor == pending.bytes.len) {
-                // 该响应已全部发完：就地释放资源，不复制到 w_idx（即从队列剔除）
-                self.pending_response_bytes -= pending.bytes.len;
-                if (pending.owned) {
-                    self.allocator.free(pending.bytes);
-                }
-                if ((stream_id & 3) == 0) self.peer_bidi_streams_closed +|= 1;
-                if (self.streams.get(stream_id)) |rs| {
-                    if (rs.fin_received) {
-                        if (self.pending_stream_reclaim.count() < MAX_RETAINED_STREAMS or self.pending_stream_reclaim.contains(stream_id)) {
-                            self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch {
-                                swallowed.note(.stream_reclaim);
-                            };
-                        }
-                    }
-                }
-            } else {
-                // 尚未完全发完（如受 tx_count 或 WouldBlock 限制），保留该响应
-                if (w_idx != r_idx) {
-                    self.pending_responses.items[w_idx] = self.pending_responses.items[r_idx];
-                }
-                w_idx += 1;
-            }
-        }
-        self.pending_responses.len = w_idx;
-        // This producer explicitly handed all response bytes to the transport.
-        // A flow-controlled or otherwise blocked response remains in the queue.
-        self.response_producer_drained = w_idx == 0 and congestion.CongestionController.isBbrFamily(self.congestion_ctrl.algo);
-    }
-
-    pub fn tryQueueClose(self: *NativeConnection) void {
-        if (!self.close_pending) return;
-        if (self.appKeysReady()) {
-            const slot = self.reserveSpaceFor(.app, true) catch return;
-            const pn = self.app_space.next_tx_pn;
-            slot.len = self.protectApp(pn, self.close_payload[0..self.close_payload_len], &slot.data) catch {
-                rollbackPendingTxSlot(self);
-                return;
-            };
-            self.app_space.next_tx_pn += 1;
-            slot.pn = pn;
-            slot.tracked = true;
-        } else if (self.initial_space.crypto_keys.tx_aead != null) {
-            const slot = self.reserveSpaceFor(.initial, true) catch return;
-            const pn = self.initial_space.next_tx_pn;
-            slot.len = crypto.protectLongPacket(self.crypto_prov, &self.initial_space.crypto_keys, .initial, packet.QUIC_VERSION_V1, self.dcid, self.scid, &.{}, pn, 2, self.close_payload[0..self.close_payload_len], &slot.data) catch {
-                rollbackPendingTxSlot(self);
-                return;
-            };
-            self.initial_space.next_tx_pn += 1;
-            slot.pn = pn;
-            slot.tracked = true;
-        } else return;
-        self.close_pending = false;
-    }
-
-    /// 本地发送 CONNECTION_CLOSE 后进入 closing，直到 3 PTO 截止。
-    pub fn close(self: *NativeConnection, error_code: u64, reason: []const u8) void {
-        self.closeWithKind(false, error_code, reason);
-    }
-
-    pub fn closeWithKind(self: *NativeConnection, is_app: bool, error_code: u64, reason: []const u8) void {
-        if (self.gate.state == .closing or self.gate.state == .draining or self.gate.state == .closed) return;
-        self.gate.state = .closing;
-        self.pto_deadline = null;
-        self.initial_sent.loss_time = null;
-        self.handshake_sent.loss_time = null;
-        self.app_sent.loss_time = null;
-        for (0..self.gate.tx_count) |i| {
-            const queued = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
-            queued.retransmit_reservation = null;
-        }
-        self.retransmit_ledger.discardSpace(.initial);
-        self.retransmit_ledger.discardSpace(.handshake);
-        self.retransmit_ledger.discardSpace(.application);
-        self.draining_deadline = self.last_activity_ts +| (3 *| self.rtt.computePto(0, true));
-
-        self.close_payload_len = FrameWriter.writeConnectionClose(&self.close_payload, is_app, error_code, if (is_app) null else 0, reason) catch return;
-        self.close_pending = true;
-        self.tryQueueClose();
-    }
-
-    /// 统一释放已标记完成且对端已 FIN 的流表项（marks-then-sweep 的 sweep 点）。
-    /// 在未处理入站包帧时调用，此时不存在指向 Stream 的悬挂局部指针。
-    pub fn sweepReclaimableStreams(self: *NativeConnection) void {
-        if (self.pending_stream_reclaim.count() == 0) return;
-        var swept: [64]i64 = undefined;
-        var swept_count: usize = 0;
-        var iter = self.pending_stream_reclaim.keyIterator();
-        while (iter.next()) |key_ptr| {
-            if (swept_count >= swept.len) break;
-            const stream_id = key_ptr.*;
-            const st = self.streams.get(stream_id) orelse {
-                swept[swept_count] = stream_id;
-                swept_count += 1;
-                continue;
-            };
-            // 对端 FIN 晚于响应发完的流，留待后续 sweep 再检查。
-            if (!st.fin_received) continue;
-            const final_size = st.rx_final_size orelse continue;
-            // If allocation fails, retain the original stream and retry later.
-            self.reclaimed_streams.put(self.allocator, stream_id, final_size) catch continue;
-            _ = self.streams.fetchRemove(stream_id);
-            // Stream.deinit 内部已自行 allocator.destroy(self)，通过 releaseStream 归还对象池或释放。
-            self.releaseStream(st);
-            _ = self.stream_tx_offsets.remove(stream_id);
-            _ = self.stream_tx_finished.remove(stream_id);
-            _ = self.stream_tx_limits.remove(stream_id);
-            swept[swept_count] = stream_id;
-            swept_count += 1;
-        }
-        for (swept[0..swept_count]) |sid| {
-            _ = self.pending_stream_reclaim.remove(sid);
-        }
-    }
+    pub const queueResponse = @import("connection_response.zig").queueResponse;
+    pub const queueResponseOwned = @import("connection_response.zig").queueResponseOwned;
+    pub const queueResponseStatic = @import("connection_response.zig").queueResponseStatic;
+    pub const flushResponses = @import("connection_response.zig").flushResponses;
+    pub const tryQueueClose = @import("connection_response.zig").tryQueueClose;
+    pub const close = @import("connection_response.zig").close;
+    pub const closeWithKind = @import("connection_response.zig").closeWithKind;
+    pub const sweepReclaimableStreams = @import("connection_response.zig").sweepReclaimableStreams;
 
     /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包，零拷贝入站）
     pub fn ingestDatagram(self: *NativeConnection, raw_pkt: []const u8, now_ts: u64) !void {
@@ -1418,90 +1038,6 @@ pub const NativeConnection = struct {
                 return;
             }) {}
         }
-    }
-
-    pub fn queueMessageResets(self: *NativeConnection) !void {
-        while (self.pending_message_resets.count() != 0) {
-            var keys = self.pending_message_resets.keyIterator();
-            const stream_id = (keys.next() orelse break).*;
-            if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
-            const final_size = self.stream_tx_offsets.get(stream_id) orelse 0;
-            _ = try self.retransmit_ledger.add(.{ .reset_stream = .{ .id = @intCast(stream_id), .code = 0x10e, .final_size = final_size } }, .application, 0, &.{});
-            _ = self.pending_message_resets.remove(stream_id);
-        }
-    }
-
-    pub fn queueConnectionCredit(self: *NativeConnection) !void {
-        const window = transport_params.native_initial_max_data;
-        if (self.data_consumed +| (window / 2) < self.max_data_local) return;
-        const limit = @min(self.data_consumed +| window, (1 << 62) - 1);
-        if (limit <= self.max_data_local) return;
-        // If the ledger is full, leave the old limit and retry on ACK or TX
-        // completion; consumption is retained in data_consumed.
-        if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
-        _ = try self.retransmit_ledger.add(.{ .max_data = .{ .maximum = limit } }, .application, 0, &.{});
-        self.max_data_local = limit;
-    }
-
-    /// RFC 9000 §4.6: as peer-initiated bidi streams complete, slide the
-    /// cumulative MAX_STREAMS window forward so long-lived connections can keep
-    /// opening streams beyond the initial transport-param credit. Only active on
-    /// server connections with injected runtime credit (max_streams_sent_*!=0).
-    pub fn queueStreamLimits(self: *NativeConnection) !void {
-        if (self.max_streams_sent_bidi == 0) return;
-        const window = transport_params.nativeStreamLimits(self.config).bidi;
-        if (self.peer_bidi_streams_closed +| (window / 2) < self.max_streams_sent_bidi) return;
-        const desired = @min(self.peer_bidi_streams_closed +| window, (1 << 60));
-        if (desired <= self.max_streams_sent_bidi) return;
-        // Ledger full: keep the old limit and retry on the next flush/ACK.
-        if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
-        _ = try self.retransmit_ledger.add(.{ .max_streams = .{ .is_bidi = true, .maximum = desired } }, .application, 0, &.{});
-        self.max_streams_sent_bidi = desired;
-    }
-
-    pub fn queueStreamCredits(self: *NativeConnection) !void {
-        while (self.pending_stream_credit.count() != 0) {
-            var keys = self.pending_stream_credit.keyIterator();
-            const stream_id = (keys.next() orelse break).*;
-            const stream = self.streams.get(stream_id) orelse {
-                _ = self.pending_stream_credit.remove(stream_id);
-                continue;
-            };
-            if (stream.rx_final_size != null) {
-                _ = self.pending_stream_credit.remove(stream_id);
-                continue;
-            }
-            const limit = @min(stream.rx_bytes_consumed +| stream.rx_window_size, (1 << 62) - 1);
-            if (limit <= stream.last_advertised_rx_offset) {
-                _ = self.pending_stream_credit.remove(stream_id);
-                continue;
-            }
-            if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
-            _ = try self.retransmit_ledger.add(.{ .max_stream_data = .{ .id = @intCast(stream_id), .maximum = limit } }, .application, 0, &.{});
-            stream.max_rx_data = limit;
-            stream.last_advertised_rx_offset = limit;
-            _ = self.pending_stream_credit.remove(stream_id);
-        }
-    }
-
-    /// Consume a contiguous prefix only after the application releases all
-    /// borrowed views. Credits remain pending until they can be queued.
-    pub fn processPeerUniStream(self: *NativeConnection, id: i64, stream: *Stream) !void {
-        return short_packet.processPeerUniStream(self, id, stream);
-    }
-
-    pub fn consumeStreamData(self: *NativeConnection, stream_id: i64, count: usize) !void {
-        const stream = self.streams.get(stream_id) orelse return error.StreamNotFound;
-        if (count > stream.getRxData().len) return error.InvalidConsume;
-        const consumed = stream.rx_bytes_consumed +| count;
-        if (stream.rx_final_size == null and consumed +| (stream.rx_window_size / 2) >= stream.last_advertised_rx_offset and
-            consumed +| stream.rx_window_size > stream.last_advertised_rx_offset)
-        {
-            try self.pending_stream_credit.put(self.allocator, stream_id, {});
-        }
-        try stream.consumeRx(count);
-        self.data_consumed += count;
-        self.flushRetransmissions();
     }
 
     pub fn queueStream(self: *NativeConnection, probe: bool) !bool {
@@ -1789,4 +1325,5 @@ pub const NativeConnection = struct {
 
 test {
     _ = @import("connection_test.zig");
+    _ = @import("connection_test_part2.zig");
 }
