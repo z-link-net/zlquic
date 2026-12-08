@@ -5,7 +5,7 @@
 - 🏠 [首页](00-Home.md)
 - 🏗 [01 架构](01-Architecture.md)
 - 🔌 [02 Provider 接口](02-Provider-Interfaces.md)
-- ⚙️ [03 Ngtcp2 引擎](03-Ngtcp2-Engine.md)
+- ⚙️ [03 Ngtcp2 引擎（hybrid 回退）](03-Ngtcp2-Engine.md)
 - 🔗 [04 连接与流](04-Connection-and-Stream.md)
 - 📡 [05 UDP 传输](05-Transport.md)
 - 🌐 [06 HTTP/3](06-HTTP3.md)
@@ -20,7 +20,7 @@
 
 ## 外部资源
 
-- [README](../README.md)
+- [README](../../README.md)
 - [源码目录](../../src/)
 - [构建脚本](../../build.zig)
 - [CI 门禁](../../scripts/ci_gate.sh)

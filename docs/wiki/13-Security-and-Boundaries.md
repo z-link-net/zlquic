@@ -1,5 +1,7 @@
 # 13 · 安全边界与 Fail-Closed 策略
 
+> 默认引擎为 native（纯 Zig，`@cImport` 为零）；本页涉及 ngtcp2 回调的段落描述的是 hybrid 回退路径。native 侧的密钥材料在 `engine/native/crypto.zig` / `key_update.zig` 中管理，同样遵循"密钥用毕清零、认证失败 fail-closed"的约束。
+
 ## 1. 加密边界
 
 zlquic 在加密方面遵循严格的设计原则：**不实现任何加密原语，全部通过 provider 接口注入**。
@@ -10,7 +12,7 @@ CI 门禁第 5 阶段（`audit_boundary`）静态扫描源码：
 
 - `grep -r "openssl/" src/` —— 零匹配（不引入 OpenSSL 头文件）；
 - `grep -r '@import("zlcore")' src/` —— 零匹配（不反向依赖 zlcore）；
-- `grep -r '@cImport' src/` —— 仅 [binding.zig](../../src/engine/ngtcp2/binding.zig) 的 ngtcp2.h。
+- `grep -r '@cImport' src/` —— 默认 native 构建为零；仅 hybrid 回退的 [binding.zig](../../src/engine/ngtcp2/binding.zig) 引入 ngtcp2.h。
 
 ### 1.2 密钥材料生命周期
 

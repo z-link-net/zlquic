@@ -1,6 +1,6 @@
 # zlquic Wiki
 
-> 高性能 QUIC / HTTP-3 协议库，基于 Zig 0.16 开发，支持 ngtcp2 混合引擎和自研原生引擎双模式。
+> 高性能 QUIC / HTTP-3 协议库，基于 Zig 0.16 开发；默认自研原生引擎（纯 Zig、零 C 依赖），ngtcp2 混合引擎作为回退路径保留。
 
 ## 📚 文档导航
 
@@ -9,7 +9,7 @@
 | — | [Home](00-Home.md) | 文档导航、快速开始、架构概览、项目状态 | 全部 |
 | 01 | [Architecture](01-Architecture.md) | 总体架构、模块分层、依赖方向、数据流 | 架构师、新成员 |
 | 02 | [Provider Interfaces](02-Provider-Interfaces.md) | CryptoProvider / TransportProvider / TlsHandshakeProvider VTable 契约 | 集成开发者 |
-| 03 | [Ngtcp2 Engine](03-Ngtcp2-Engine.md) | ngtcp2 引擎：回调、收包、握手、TX 驱动、超时、GOAWAY | 引擎开发者 |
+| 03 | [Ngtcp2 Engine (Hybrid Fallback)](03-Ngtcp2-Engine.md) | ngtcp2 引擎：回调、收包、握手、TX 驱动、超时、GOAWAY（仅 hybrid 回退） | 引擎开发者 |
 | 04 | [Connection & Stream](04-Connection-and-Stream.md) | 连接六态状态机、流乱序重组、流控 | 协议开发者 |
 | 05 | [Transport](05-Transport.md) | UDP 双栈 socket、sendmmsg/recvmmsg 批量收发 | 传输层开发者 |
 | 06 | [HTTP/3](06-HTTP3.md) | HTTP/3 帧编解码、服务端/客户端、响应模板 | HTTP/3 开发者 |
@@ -25,16 +25,16 @@
 ## 🚀 快速开始
 
 ```bash
-# 1. 安装 ngtcp2 1.25.0（CI 与本地统一入口）
-./scripts/install_ngtcp2.sh
-
-# 2. 构建（默认 native 自研引擎，零 C 依赖；回退 ngtcp2 用 -Dengine=hybrid）
+# 1. 构建（默认 native 自研引擎，零 C 依赖；回退 ngtcp2 用 -Dengine=hybrid）
 zig build
 
-# 3. 运行全量测试（native 默认 191 个；hybrid/both 为 201 个）
+#    （仅 hybrid/both 需要）安装 ngtcp2 1.25.0
+# ./scripts/install_ngtcp2.sh
+
+# 2. 运行全量测试（native 默认 191 个；hybrid/both 为 201 个）
 zig build test
 
-# 4. 本地 CI 门禁（9 阶段全量验证）
+# 3. 本地 CI 门禁（9 阶段全量验证）
 ./scripts/ci_gate.sh
 ```
 
@@ -48,7 +48,8 @@ zig build test
 ├──────────────────────────────────────────────┤
 │  QUIC     connection.zig / stream.zig         │  src/quic/
 │  语义层    engine/trait.zig（引擎抽象 VTable）  │  src/engine/
-│           engine/ngtcp2/（ngtcp2 集成）         │
+│           engine/native/（默认，自研纯 Zig）    │
+│           engine/ngtcp2/（hybrid 回退）         │
 ├──────────────────────────────────────────────┤
 │  接口层   crypto_provider.zig                 │
 │           transport_provider.zig              │  src/
@@ -64,8 +65,8 @@ zig build test
 
 1. **加密边界不越界** — zlquic 不实现任何加密原语，全部通过 `CryptoProvider` 接口由 zlcore 注入
 2. **传输边界不越界** — zlquic 不直接依赖任何网络后端，通过 `TransportProvider` 接口由 zlcore 注入
-3. **引擎抽象** — 通过 VTable 模式支持多引擎（ngtcp2 / native），上层代码无感知
-4. **零依赖** — zlquic 不依赖 zlcore，不依赖 OpenSSL，仅依赖 ngtcp2 C 库
+3. **引擎抽象** — 通过 VTable 模式支持多引擎（native / ngtcp2），上层代码无感知；native 为默认主路径
+4. **默认零 C 依赖** — native 引擎为纯 Zig；仅 hybrid 回退链接 ngtcp2 C 库，不依赖 OpenSSL
 5. **P2 收敛** — zlcore 作为唯一外部契约面，app 应用通过 zlcore 间接使用 zlquic
 
 ## 🔗 相关项目

@@ -4,16 +4,16 @@
 
 ## 1. 协议版本
 
-- **仅 QUIC v1**（`NGTCP2_PROTO_VER_V1`）。版本协商回调收到非 v1 请求时记 `[QUIC_VERSION_NEGOTIATION_UNSUPPORTED]` 并终止该连接——**不支持 QUIC v2 / 任何 draft**。落地点：[engine.zig](../../src/engine/ngtcp2/engine.zig)（`versionNegotiationCallback`）。
+- **仅 QUIC v1**（native: `packet.QUIC_VERSION_V1`；hybrid: `NGTCP2_PROTO_VER_V1`）。native 只处理 v1 报文；hybrid 的版本协商回调收到非 v1 请求时记 `[QUIC_VERSION_NEGOTIATION_UNSUPPORTED]` 并终止该连接——**不支持 QUIC v2 / 任何 draft**。落地点：[native/connection.zig](../../src/engine/native/connection.zig) / [ngtcp2/engine.zig](../../src/engine/ngtcp2/engine.zig)。
 - TLS 1.3（RFC 8446）本身**不由 zlquic 实现**：握手交 `TlsHandshakeProvider`，加密原语交 `CryptoProvider`（见 [02-Provider-Interfaces.md](02-Provider-Interfaces.md)）。
 
 ## 2. RFC 覆盖矩阵
 
 | RFC | 主题 | 实现程度 | 落地点 |
 |-----|------|----------|--------|
-| RFC 9000 | QUIC 传输 | ✅ 经 ngtcp2 完整承担：连接 ID、流、流控、路径校验、连接迁移(§9, 可关)、无状态复位(§10.3)、空闲超时、版本协商 | [engine.zig](../../src/engine/ngtcp2/engine.zig) / [connection.zig](../../src/quic/connection.zig) |
-| RFC 9001 | TLS 与密钥 | ✅ Initial Secrets 本端派生；1-RTT 密钥轮换(§6) 经 `updateKeyCallback`；AEAD/HKDF/HP 委托 provider | [crypto_provider.zig](../../src/crypto_provider.zig) / [tls_provider.zig](../../src/tls_provider.zig) |
-| RFC 9002 | 丢包与拥塞 | ✅ 由 ngtcp2 承担（PTO、拥塞控制算法选择） | ngtcp2 |
+| RFC 9000 | QUIC 传输 | ✅ 默认 native 引擎承担：连接 ID、流、流控、路径校验、连接迁移(§9, 可关)、空闲超时；hybrid 经 ngtcp2 承担（含无状态复位/版本协商） | [native/connection.zig](../../src/engine/native/connection.zig) / [quic/connection.zig](../../src/quic/connection.zig) |
+| RFC 9001 | TLS 与密钥 | ✅ Initial Secrets 本端派生；1-RTT 密钥轮换(§6) 由 native `key_update.zig` / hybrid `updateKeyCallback` 承担；AEAD/HKDF/HP 委托 provider | [key_update.zig](../../src/engine/native/key_update.zig) / [crypto_provider.zig](../../src/crypto_provider.zig) |
+| RFC 9002 | 丢包与拥塞 | ✅ 默认 native `recovery`/`congestion`/`retransmit` 承担；hybrid 由 ngtcp2 承担（PTO、拥塞控制算法选择） | [native/recovery.zig](../../src/engine/native/recovery.zig) / ngtcp2 |
 | RFC 9114 | HTTP/3 | ✅ 服务端 + 客户端：帧编解码、SETTINGS、控制流、GOAWAY(§5.2)；**不实现 Push** | [server.zig](../../src/http3/server.zig) / [client.zig](../../src/http3/client.zig) |
 | RFC 9204 | QPACK | ⚠️ **仅静态表**（99 项）；动态表已实现但未接主路径，宣告 capacity=0 | [qpack.zig](../../src/http3/qpack.zig) / [qpack_dyn.zig](../../src/http3/qpack_dyn.zig) |
 | RFC 7541 | HPACK Huffman | ✅ 头部字符串的 Huffman 编解码 + 填充校验 | [huffman.zig](../../src/http3/huffman.zig) |
@@ -27,22 +27,22 @@
 |------|------|
 | 无状态复位（RFC 9000 §10.3） | `ResetRegistry`（对端地址→token）+ 墓碑环缓存 + `buildStatelessReset`；`config.enable_stateless_reset`（默认 true） |
 | 连接迁移（RFC 9000 §9） | `params.disable_active_migration = enable_connection_migration ? 0 : 1`（默认允许）；路径迁移时 reset token 重绑定 |
-| 密钥轮换（RFC 9001 §6） | `updateKeyCallback` 安装新 1-RTT 密钥 |
-| PMTUD | `config.enable_pmtud`（默认 false）→ `settings.no_pmtud` 取反 + `PMTUD_PROBE_SIZES={1252,1452,1972,4096,8192}` |
-| 版本协商 | `versionNegotiationCallback` 为新版本装 Initial 密钥，非 v1 拒绝 |
+| 密钥轮换（RFC 9001 §6） | native `key_update.zig` 安装新 1-RTT 密钥；hybrid 经 `updateKeyCallback` |
+| PMTUD | hybrid：`config.enable_pmtud`（默认 false）→ `settings.no_pmtud` 取反 + `PMTUD_PROBE_SIZES={1252,1452,1972,4096,8192}`；native 当前不主动探测 |
+| 版本协商 | hybrid：`versionNegotiationCallback` 为新版本装 Initial 密钥，非 v1 拒绝；native 仅处理 v1 |
 | HTTP/3 GOAWAY 优雅停机 | `beginDrain`（幂等）+ `drain_floor_id` 冻结受理下界，`stream.id >= floor` 的新请求拒答 |
 | CONNECT 方法 | `parseRequest` 允许省略 `:path`/`:scheme`（RFC 9114 §4.3.1） |
-| Retry | 由 ngtcp2 内部处理；本端 `RetryTracker` 按连接存储 |
+| Retry | hybrid 由 ngtcp2 内部处理；native 在 `connection`/`packet` 中处理 |
 
 ## 4. 明确未实现 / 降级项
 
 | 项 | 状态 | 原因 / 影响 | 位置 |
 |----|------|-------------|------|
-| **DATAGRAM（RFC 9221）** | 未实现 | 缺 `recv_datagram/send_datagram` 回调与写接口；**绝不宣告** `max_datagram_frame_size`（宣告能力 > 实现能力是互操作硬伤）。测试断言该值为 0 | [engine.zig](../../src/engine/ngtcp2/engine.zig) `applyConfig` |
+| **DATAGRAM（RFC 9221）** | 未实现 | 缺 `recv_datagram/send_datagram` 回调与写接口；**绝不宣告** `max_datagram_frame_size`（宣告能力 > 实现能力是互操作硬伤）。测试断言该值为 0 | [ngtcp2/engine.zig](../../src/engine/ngtcp2/engine.zig) `applyConfig` |
 | **0-RTT / early data** | 删除 | 无 early data 路径，ngtcp2 侧未开启；`zero_rtt.zig` 已作为死模块移除 | [lib.zig](../../src/lib.zig) |
 | **HTTP/3 Push** | 不实现 | 仅定义 `PUSH_PROMISE`/`MAX_PUSH_ID` 帧类型与 Push 流类型常量；控制帧可被识别但不消费 | [server.zig](../../src/http3/server.zig) |
 | **QPACK 动态表** | 部分 | 数据结构+指令解析已落地，未接请求解码主路径；宣告 `qpack_max_table_capacity=0`、`QPACK_BLOCKED_STREAMS=0`。对端若发 `10xxxxxx`/`0100xxxx` 本端 fail-closed | [06](06-HTTP3.md) §1 / [07](07-QPACK-Huffman.md) §5 |
-| **QUIC v2 / draft** | 不支持 | 仅 `NGTCP2_PROTO_VER_V1` | §1 |
+| **QUIC v2 / draft** | 不支持 | 两个引擎都只处理 QUIC v1 | §1 |
 | **原生纯 Zig 引擎** | 已落地（默认） | `-Dengine=native`（默认）使用自研纯 Zig 引擎（`lib_native.zig`）；`-Dengine=hybrid` 回退 ngtcp2 | [09](09-Building-and-Testing.md) §1 |
 
 ## 5. "如实宣告"原则
@@ -106,7 +106,7 @@
 
 | 对端行为 | 本端反应 |
 |----------|----------|
-| 请求非 v1 版本 | `version_negotiation` 回调拒绝并终止连接，限流 warn `[QUIC_VERSION_NEGOTIATION_UNSUPPORTED]` |
+| 请求非 v1 版本 | native 仅处理 v1；hybrid `version_negotiation` 回调拒绝并终止连接，限流 warn `[QUIC_VERSION_NEGOTIATION_UNSUPPORTED]` |
 | 发来 Stateless Reset | 计 `stateless_reset_recv` +1，限流 warn `[QUIC_RECV_STATELESS_RESET]`（本连接被对端复位） |
 | 发 DATAGRAM 帧（RFC 9221） | 本端未宣告 `max_datagram_frame_size`，正常对端不会发；能力未实现，见 §4 |
 

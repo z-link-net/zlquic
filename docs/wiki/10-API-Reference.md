@@ -1,13 +1,13 @@
 # 10 · API 参考
 
-顶层入口是 [src/lib.zig](../../src/lib.zig)，按命名空间 re-export 全部模块。上游（zlcore）通过 `@import("zlquic")` 后访问 `zlquic.engine`、`zlquic.quic`、`zlquic.http3`、`zlquic.transport`、`zlquic.config`、`zlquic.crypto_provider` 等。下面是各模块的公共 API 清单（按源码核查）。
+顶层入口按引擎切换：默认 native 为 [src/lib_native.zig](../../src/lib_native.zig)，hybrid/both 为 [src/lib.zig](../../src/lib.zig)，二者导出同一命名空间。上游（zlcore）通过 `@import("zlquic")` 后访问 `zlquic.engine`、`zlquic.quic`、`zlquic.http3`、`zlquic.transport`、`zlquic.config`、`zlquic.crypto_provider` 等。下面是各模块的公共 API 清单（按源码核查）。
 
-## 1. 命名空间（[src/lib.zig](../../src/lib.zig)）
+## 1. 命名空间（[src/lib_native.zig](../../src/lib_native.zig) / [src/lib.zig](../../src/lib.zig)）
 
 | 导出 | 指向 |
 |------|------|
 | `crypto_provider` / `transport_provider` / `tls_provider` | 三个 provider 接口（见 [02-Provider-Interfaces.md](02-Provider-Interfaces.md)） |
-| `engine.trait` / `engine.ngtcp2` / `engine.crypto` | 引擎抽象与 ngtcp2 实现（见 [03-Ngtcp2-Engine.md](03-Ngtcp2-Engine.md)） |
+| `engine.trait` / `engine.native` | 引擎抽象与默认 native 实现（hybrid 下另有 `engine.ngtcp2` / `engine.crypto`，见 [03-Ngtcp2-Engine.md](03-Ngtcp2-Engine.md)） |
 | `quic.connection` / `quic.stream` | 连接状态机与流（见 [04-Connection-and-Stream.md](04-Connection-and-Stream.md)） |
 | `http3.server` / `client` / `qpack` / `qpack_dyn` / `huffman` | HTTP/3 与头部压缩（见 [06](06-HTTP3.md) / [07](07-QPACK-Huffman.md)） |
 | `transport` / `config` / `errors` / `logging` | UDP 传输、配置、错误码、日志 |
@@ -40,7 +40,15 @@
 - `ConnectionId`（20B 定长，`init/hash/eql/copy/slice` + `ConnectionIdContext` 供 HashMap）、`AddrFamily`、`RemoteAddr`（`ipv4Host/ipv4NetOrder/eql`）、`Stats`；
 - `QuicEngine` VTable：`deinit / createConnection(conn_id) / closeConnection / onUdpPacket(data, addr) / getConnectionStats`。
 
-### Ngtcp2Engine（[src/engine/ngtcp2/engine.zig](../../src/engine/ngtcp2/engine.zig)）
+### NativeQuicEngine（默认，[src/engine/native/engine.zig](../../src/engine/native/engine.zig)）
+
+- 构造：`init(allocator, config)` / `initWithProviders(allocator, config, ...)`；`setTlsHandshakeProvider(provider)`；
+- 统一句柄：`quicEngineV2()`；
+- 协议细节按文件拆分在 `engine/native/`：`connection` / `packet` / `frame` / `crypto` / `recovery` / `retransmit` / `congestion` / `key_update` / `h3_adapter`（见 [12](12-Source-Code-Map.md) §1.2）。
+
+### Ngtcp2Engine（hybrid 回退，[src/engine/ngtcp2/engine.zig](../../src/engine/ngtcp2/engine.zig)）
+
+> 仅在 `-Dengine=hybrid|both` 时编入；冻结维护，不再扩展。
 
 - `KeyMaterial`（`init()`）、`ConnectionContext`（rx/tx AEAD·HP 上下文、`initPath`）、`SockRaw`；
 - 构造：`initWithCrypto(...)`（注册 18 个 ngtcp2 回调）/ `init(...)`；`initNgtcp2Path(...)`；

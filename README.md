@@ -1,10 +1,10 @@
 # zlquic
 
-高性能 QUIC 协议库，基于 Zig 开发，当前使用 ngtcp2 混合引擎；自研原生引擎尚未实现。
+高性能 QUIC 协议库，基于 Zig 开发；默认使用自研原生引擎（纯 Zig、零 C 依赖），ngtcp2 仅作为 hybrid 回退/兼容路径保留。
 
 > 📖 完整技术文档见 Repo Wiki：[docs/wiki/00-Home.md](docs/wiki/00-Home.md)（架构、Provider 接口、引擎、连接与流、传输、HTTP/3、QPACK、配置、构建门禁、API 参考、集成指南、源码地图、安全审计、协议合规共 15 篇）。
 >
-> 📋 自研引擎计划：[docs/native-quic-implementation-plan.md](docs/native-quic-implementation-plan.md)（TARGET，待实施与验证）。
+> ℹ️ native 引擎已落地并作为默认；ngtcp2 相关文档（[03-Ngtcp2-Engine.md](docs/wiki/03-Ngtcp2-Engine.md) 等）描述的是 **hybrid 回退路径**，不再是主维护面。
 
 ## 架构
 
@@ -17,10 +17,17 @@ zlquic/
 │   ├── crypto_provider.zig        # 加密提供者接口（CryptoProvider VTable）
 │   ├── transport_provider.zig     # 传输提供者接口（TransportProvider VTable）
 │   ├── tls_provider.zig           # TLS 握手提供者接口（TlsHandshakeProvider VTable）
+│   ├── lib_native.zig             # 默认根模块（native 引擎）
 │   ├── transport.zig              # UDP 传输层（基于 TransportProvider 接口）
 │   ├── engine/
 │   │   ├── trait.zig              # QUIC 引擎抽象（VTable 模式）
-│   │   └── ngtcp2/
+│   │   ├── native/                # 默认：自研纯 Zig QUIC 引擎（零 C 依赖）
+│   │   │   ├── engine.zig         # 引擎主体与生命周期编排
+│   │   │   ├── connection.zig     # 连接状态机
+│   │   │   ├── packet.zig/frame.zig/crypto.zig
+│   │   │   ├── recovery.zig/retransmit.zig/congestion.zig
+│   │   │   └── h3_adapter.zig     # HTTP/3 适配
+│   │   └── ngtcp2/                # 仅 hybrid 回退：ngtcp2 C 集成
 │   │       ├── engine.zig         # ngtcp2 引擎实现
 │   │       ├── binding.zig        # ngtcp2 C 绑定（@cImport，不含 OpenSSL）
 │   │       └── crypto.zig         # ngtcp2 加密回调适配（通过 CryptoProvider 委托）
@@ -66,7 +73,8 @@ zlquic/
                     │  │ (open/close/sendTo/recv)    │ │
                     │  └─────────────────────────────┘ │
                     │  ┌─────────────────────────────┐ │
-                    │  │ ngtcp2 engine                │ │
+                    │  │ native engine (default)      │ │
+                    │  │ ngtcp2 (hybrid fallback)     │ │
                     │  │ (QUIC 协议状态机)            │ │
                     │  └─────────────────────────────┘ │
                     └──────────────────────────────────┘
@@ -101,16 +109,17 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 
 | 模块 | 状态 | 说明 |
 |------|------|------|
-| `config.zig` | ✅ 完成 | 24 个配置参数，含 validate() 校验；`handshake_timeout_ms` / `initial_rtt_ms` / `congestion_control` 已接线到 ngtcp2 settings |
+| `config.zig` | ✅ 完成 | 24 个配置参数，含 validate() 校验；native 引擎消费全部字段，hybrid 下 `handshake_timeout_ms` / `initial_rtt_ms` / `congestion_control` 等接线到 ngtcp2 settings |
 | `errors.zig` | ✅ 完成 | QuicError 枚举，37 个错误码（传输/CRYPTO/HTTP3/QPACK 四分区） |
 | `crypto_provider.zig` | ✅ 完成 | CryptoProvider VTable 接口 |
 | `transport_provider.zig` | ✅ 完成 | TransportProvider VTable 接口 |
 | `tls_provider.zig` | ✅ 完成 | TlsHandshakeProvider VTable 接口（processClientHello/Finished） |
 | `transport.zig` | ✅ 完成 | 基于 TransportProvider 的 UDP 传输 |
 | `engine/trait.zig` | ✅ 完成 | VTable 接口（create/close/onUdpPacket/stats） |
-| `engine/ngtcp2/engine.zig` | ✅ 完成 | ngtcp2 集成，18 个回调已注册 |
-| `engine/ngtcp2/binding.zig` | ✅ 完成 | @cImport ngtcp2.h（不含 OpenSSL） |
-| `engine/ngtcp2/crypto.zig` | ✅ 完成 | ngtcp2 加密回调通过 CryptoProvider 委托 |
+| `engine/native/` | ✅ 完成（默认） | 自研纯 Zig QUIC 引擎：连接/丢包恢复/重传/拥塞控制/密钥更新/H3 适配，约 11.5k 行、135 个引擎测试 |
+| `engine/ngtcp2/engine.zig` | ✅ 完成（hybrid 回退） | ngtcp2 集成，18 个回调已注册；仅 `-Dengine=hybrid\|both` 编入 |
+| `engine/ngtcp2/binding.zig` | ✅ 完成（hybrid 回退） | @cImport ngtcp2.h（不含 OpenSSL） |
+| `engine/ngtcp2/crypto.zig` | ✅ 完成（hybrid 回退） | ngtcp2 加密回调通过 CryptoProvider 委托 |
 | `quic/connection.zig` | ✅ 完成 | QUIC 连接状态机 |
 | `quic/stream.zig` | ✅ 完成 | QUIC 流管理 |
 | `http3/server.zig` | ✅ 完成 | HTTP/3 服务器（帧编解码 + 响应模板） |
@@ -125,14 +134,14 @@ zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
 | AEAD 数据面 | AES-128-GCM | `createAeadCtx` 当前按 16 字节密钥建 AES-128；AES-256/ChaCha20-Poly1305 需要 zlcore TLS 层先协商并派生 32B key 才能端到端生效 |
 | 传输地址族 | 双栈监听 | `transport.zig` 用 AF_INET6 + IPV6_V6ONLY=0 单 socket 同时收 v4/v6（内核无 IPv6 时回退 AF_INET）；RemoteAddr 带 ipv6 字段，v4 以 v4-mapped 呈现 |
 | QPACK 动态表 | 未实现 | 宣告 `qpack_max_table_capacity=0`；`decodeHeaders` 收到 0x80~0xbf 直接 fail-closed |
-| 精确重传计数 | ngtcp2 conn_info 未暴露 | `Stats.retransmissions` 为 `bytes_in_flight / MTU` 上界近似 |
+| 精确重传计数 | native 精确统计；hybrid 为近似 | native 侧按实际重传跟踪；hybrid 下 `Stats.retransmissions` 仍为 `bytes_in_flight / MTU` 上界近似（ngtcp2 conn_info 未暴露） |
 
 ## 设计原则
 
 1. **加密边界不越界**：zlquic 不实现任何加密原语，全部通过 CryptoProvider 接口由 zlcore 注入
 2. **传输边界不越界**：zlquic 不直接依赖任何网络后端，通过 TransportProvider 接口由 zlcore 注入
-3. **引擎抽象**：通过 VTable 模式支持多引擎（ngtcp2 / native），上层代码无感知
-4. **零依赖**：zlquic 不依赖 zlcore，不依赖 OpenSSL，仅依赖 ngtcp2 C 库
+3. **引擎抽象**：通过 VTable 模式支持多引擎（native / ngtcp2），上层代码无感知；native 为默认主路径，ngtcp2 仅 hybrid 回退
+4. **默认零 C 依赖**：native 引擎为纯 Zig；仅 hybrid 回退路径链接 ngtcp2 C 库，不依赖 OpenSSL
 5. **P2 收敛**：zlcore 作为唯一外部契约面，app 应用通过 zlcore 间接使用 zlquic
 
 ## 依赖
@@ -186,7 +195,8 @@ zig build -Doptimize=ReleaseFast
 ├──────────────────────────────┤
 │     QUIC                     │
 │   connection / stream        │
-│   ngtcp2 engine / native     │
+│   native engine (default)    │
+│   ngtcp2 engine (hybrid)     │
 ├──────────────────────────────┤
 │     CryptoProvider 接口      │
 │   (AEAD/HKDF/HP — 由 zlcore) │

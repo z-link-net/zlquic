@@ -4,7 +4,7 @@
 
 ## 1. QuicConfig（[src/config.zig](../../src/config.zig)）
 
-`QuicConfig` 共 **24 个配置字段**：其中 **18 个经 `engine.applyConfig` 写入 `ngtcp2_settings` / `ngtcp2_transport_params`**，1 个（`max_connection_id_length`）经 `get_new_connection_id` 回调生效，其余 5 个由引擎内部消费（逐字段去向见下节全表；分组概览见 [03-Ngtcp2-Engine.md](03-Ngtcp2-Engine.md) §4.11）。CI 用 [scripts/check_config_wiring.py](../../scripts/check_config_wiring.py) 做**哑火配置审计**：每个字段必须在 config.zig 之外被读取，否则门禁红。原则：**无旋钮可接的字段应当删除，而不是留着假装可配**（历史上曾有 15 个此类字段：拥塞窗口/pacing/证书路径/DATAGRAM 尺寸等）。
+`QuicConfig` 共 **24 个配置字段**，默认由 native 引擎消费；下表"去向"列描述 hybrid 路径（`engine/ngtcp2` 的 `applyConfig`）的接线细节，native 在 `engine/native/` 内读取同一组字段（流控 → transport params、拥塞/MTU → `congestion`/`packet`、超时 → `recovery` 等）。hybrid 下 **18 个经 `applyConfig` 写入 `ngtcp2_settings` / `ngtcp2_transport_params`**，1 个（`max_connection_id_length`）经 `get_new_connection_id` 回调生效，其余 5 个由引擎内部消费（分组概览见 [03-Ngtcp2-Engine.md](03-Ngtcp2-Engine.md) §4.11）。CI 用 [scripts/check_config_wiring.py](../../scripts/check_config_wiring.py) 做**哑火配置审计**：每个字段必须在 config.zig 之外被读取，否则门禁红。原则：**无旋钮可接的字段应当删除，而不是留着假装可配**（历史上曾有 15 个此类字段：拥塞窗口/pacing/证书路径/DATAGRAM 尺寸等）。
 
 | 分组 | 字段（默认值） | 说明 |
 |------|----------------|------|

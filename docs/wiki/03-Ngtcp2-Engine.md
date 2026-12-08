@@ -1,5 +1,7 @@
 # 03 · QUIC 引擎：trait 抽象与 ngtcp2 实现
 
+> ⚠️ **状态：hybrid 回退路径。** 默认引擎是自研 native（[src/engine/native/](../../src/engine/native/)，见 [00-Home](00-Home.md)）；本文描述 ngtcp2 引擎，仅在 `-Dengine=hybrid|both` 时编入。ngtcp2 进入冻结维护：只修兼容性缺陷，不再扩展功能。
+
 ## 1. 引擎抽象 `QuicEngine`
 
 定义：[src/engine/trait.zig](../../src/engine/trait.zig)。zlcore 通过这一统一句柄驱动 QUIC，与具体引擎实现解耦。
@@ -37,7 +39,7 @@ AES-256/ChaCha20 端到端生效依赖 zlcore TLS 层先协商并派生 32B key�
 
 ## 4. Ngtcp2Engine 主体
 
-定义：[src/engine/ngtcp2/engine.zig](../../src/engine/ngtcp2/engine.zig)（约 2,800 行，本项目最大模块）。
+定义：[src/engine/ngtcp2/engine.zig](../../src/engine/ngtcp2/engine.zig)（约 1,930 行）与 [callbacks.zig](../../src/engine/ngtcp2/callbacks.zig)（约 820 行），是 hybrid 路径的核心模块。
 
 ### 4.1 构造与 provider 注入
 
