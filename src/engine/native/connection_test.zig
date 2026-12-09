@@ -827,3 +827,313 @@ test "connection: BBR application limit requires a completed response and spare 
     try std.testing.expect(!conn.takeApplicationLimitedSignal(&pending, 0));
 }
 
+test "connection: probePath records challenge and PATH_RESPONSE validates it" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    const token = [8]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7 };
+    try conn.probePath(token);
+    try testing.expect(conn.path_challenge != null);
+    try testing.expectEqualStrings(&token, &conn.path_challenge.?);
+    try testing.expect(conn.peekPendingTx() != null);
+
+    // 不匹配的 response 不得清除 outstanding challenge。
+    var wrong = token;
+    wrong[0] ^= 0xff;
+    try testing.expect(!conn.onPathResponse(wrong));
+    try testing.expect(conn.path_challenge != null);
+    try testing.expect(!conn.path_validated);
+
+    try testing.expect(conn.onPathResponse(token));
+    try testing.expect(conn.path_challenge == null);
+    try testing.expect(conn.path_validated);
+    // 重复 response 不再重复确认。
+    try testing.expect(!conn.onPathResponse(token));
+}
+
+test "connection: inbound PATH_CHALLENGE queues matching PATH_RESPONSE" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = provider.provider();
+    const conn = try testStreamConnection(testing.allocator, prov);
+    defer conn.deinit();
+
+    const key = [_]u8{0x44} ** 16;
+    const iv = [_]u8{0x55} ** 12;
+    const hp = [_]u8{0x66} ** 16;
+    conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&conn.app_space.crypto_keys.rx_iv, &iv);
+
+    var peer_keys = LevelCrypto{};
+    defer peer_keys.deinit(prov);
+    peer_keys.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    peer_keys.tx_hp = try prov.hpCreate(&hp);
+    @memcpy(&peer_keys.tx_iv, &iv);
+    // 入向挑战用服务端 rx 密钥（与上面一致）；解出响应必须用服务端 tx 密钥。
+    const server_tx_key = [_]u8{0x11} ** 16;
+    const server_tx_iv = [_]u8{0x22} ** 12;
+    const server_tx_hp = [_]u8{0x33} ** 16;
+    peer_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &server_tx_key, &server_tx_iv);
+    peer_keys.rx_hp = try prov.hpCreate(&server_tx_hp);
+    @memcpy(&peer_keys.rx_iv, &server_tx_iv);
+
+    const token = [8]u8{ 9, 8, 7, 6, 5, 4, 3, 2 };
+    var plaintext: [9]u8 = undefined;
+    _ = try FrameWriter.writePathChallenge(&plaintext, token);
+    var wire: [1500]u8 = undefined;
+    const wire_len = try crypto.protectShortPacket(prov, &peer_keys, ConnectionId.init("server05"), 0, 2, &plaintext, &wire);
+    _ = try conn.handleShortPacket(wire[0..wire_len]);
+
+    const pkt = conn.peekPendingTx() orelse return error.TestExpectedResponse;
+    var out: [1500]u8 = undefined;
+    const unprotected = try crypto.unprotectPacket(prov, &peer_keys, pkt.slice(), 0, 8, &out);
+    var iter = FrameIterator.init(unprotected.payload);
+    const f = (try iter.next()) orelse return error.TestExpectedResponse;
+    switch (f) {
+        .path_response => |data| try testing.expectEqualSlices(u8, &token, &data),
+        else => return error.TestUnexpectedFrame,
+    }
+}
+
+test "connection: migration challenge promotes candidate only after matching PATH_RESPONSE" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    const old = conn.remote_addr;
+    const candidate = RemoteAddr{ .ip = 0x0a000001, .port = 5555, .family = .ipv4 };
+    try testing.expect(conn.startMigrationTo(candidate, 100));
+    conn.noteCandidateBytesReceived(1200);
+    try testing.expect(conn.candidate_addr != null);
+    try testing.expect(conn.candidate_addr.?.eql(candidate));
+    const token = conn.path_challenge.?;
+    const pkt = conn.peekPendingTx() orelse return error.TestExpectedChallenge;
+    try testing.expect(pkt.dst_addr != null);
+    try testing.expect(pkt.dst_addr.?.eql(candidate));
+
+    var wrong = token;
+    wrong[0] ^= 0xff;
+    try testing.expect(!conn.onPathResponse(wrong));
+    try testing.expect(conn.candidate_addr != null);
+    try testing.expect(conn.remote_addr.eql(old));
+
+    try testing.expect(conn.onPathResponse(token));
+    try testing.expect(conn.remote_addr.eql(candidate));
+    try testing.expect(conn.candidate_addr == null);
+    try testing.expect(conn.path_validated);
+}
+
+test "connection: preferred_address starts migration to the advertised address" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    // IPv4 优先。
+    const v4 = transport_params.PreferredAddress{ .ipv4_addr = .{ 10, 0, 0, 9 }, .ipv4_port = 4433 };
+    try testing.expect(conn.applyPreferredAddress(v4, 100));
+    try testing.expect(conn.candidate_addr != null);
+    try testing.expect(conn.candidate_addr.?.eql(RemoteAddr{ .ip = 0x0a000009, .port = 4433, .family = .ipv4 }));
+
+    // IPv4 未提供时回退 IPv6。
+    const conn6 = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn6.deinit();
+    const v6 = transport_params.PreferredAddress{
+        .ipv6_addr = [_]u8{0} ** 15 ++ [_]u8{1},
+        .ipv6_port = 4434,
+    };
+    try testing.expect(conn6.applyPreferredAddress(v6, 100));
+    try testing.expect(conn6.candidate_addr != null);
+    try testing.expect(conn6.candidate_addr.?.family == .ipv6);
+}
+
+test "connection: applyServerTransportParams applies peer limits and preferred address" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    const preferred = transport_params.PreferredAddress{ .ipv4_addr = .{ 10, 0, 0, 7 }, .ipv4_port = 4433 };
+    var buf: [512]u8 = undefined;
+    const encoded = try transport_params.encodeServerWithPreferred(&buf, .{}, ConnectionId.init("origdcid"), ConnectionId.init("serv01"), null, preferred);
+    try conn.applyServerTransportParams(encoded, 100);
+    try testing.expectEqual(@as(u64, 1472), conn.peer_max_udp_payload_size);
+    try testing.expectEqual(transport_params.native_initial_max_data, conn.max_data_remote);
+    try testing.expect(conn.candidate_addr != null);
+    try testing.expect(conn.candidate_addr.?.eql(RemoteAddr{ .ip = 0x0a000007, .port = 4433, .family = .ipv4 }));
+}
+
+test "connection: disable_active_migration blocks preferred-address migration" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    const preferred = transport_params.PreferredAddress{ .ipv4_addr = .{ 10, 0, 0, 8 }, .ipv4_port = 4433 };
+    var buf: [512]u8 = undefined;
+    var cfg = @import("../../config.zig").QuicConfig{};
+    cfg.enable_connection_migration = false;
+    const disabled = try transport_params.encodeServerWithPreferred(&buf, cfg, ConnectionId.init("origdcid"), ConnectionId.init("serv01"), null, preferred);
+    try conn.applyServerTransportParams(disabled, 100);
+    try testing.expect(conn.peer_disable_active_migration);
+    try testing.expect(conn.candidate_addr == null);
+}
+
+test "connection: multiple migration candidates validate concurrently" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    const a = RemoteAddr{ .ip = 0x0a00000a, .port = 5001, .family = .ipv4 };
+    const b = RemoteAddr{ .ip = 0x0a00000b, .port = 5002, .family = .ipv4 };
+    try testing.expect(conn.startMigrationTo(a, 100));
+    try testing.expect(conn.candidate_addr != null and conn.candidate_addr.?.eql(a));
+    // 主候选占用时，新地址作为并发候选追加，不抢占主候选。
+    try testing.expect(conn.startMigrationTo(b, 100));
+    try testing.expect(conn.candidate_addr.?.eql(a));
+    try testing.expect(conn.extra_candidates[0] != null and conn.extra_candidates[0].?.addr.eql(b));
+
+    // 两个候选各自累积抗放大额度并发出独立 token。
+    conn.noteCandidateBytesReceived(1200);
+    conn.noteCandidateBytesReceivedFor(b, 1200);
+    const primary_token = conn.path_challenge orelse return error.TestExpectedChallenge;
+    const extra_token = conn.extra_candidates[0].?.challenge orelse return error.TestExpectedChallenge;
+    try testing.expect(!std.mem.eql(u8, &primary_token, &extra_token));
+
+    // 响应并发候选的 token → 晋升到 b 并清空所有候选。
+    try testing.expect(conn.onPathResponse(extra_token));
+    try testing.expect(conn.remote_addr.eql(b));
+    try testing.expect(conn.candidate_addr == null);
+    try testing.expect(conn.extra_candidates[0] == null);
+}
+
+test "connection: per-path PMTUD raises MTU, caps on loss, resets on migration" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    // 默认关闭：不探测，MTU 保持 QUIC 最小值 1200。
+    try testing.expectEqual(@as(u32, 1200), conn.effectiveMaxDatagramSize());
+    try testing.expectEqual(@as(u32, 0), conn.beginMtuProbe(1_000));
+
+    // 打开后探测到 1264，ACK 后提升。
+    conn.config.enable_pmtud = true;
+    const target1 = conn.beginMtuProbe(2_000_000_000);
+    try testing.expectEqual(@as(u32, 1264), target1);
+    conn.onMtuProbeAcked();
+    try testing.expectEqual(@as(u32, 1264), conn.effectiveMaxDatagramSize());
+
+    // 下一次探测丢失 → 收紧上限，MTU 维持已确认值。
+    const target2 = conn.beginMtuProbe(4_000_000_000);
+    try testing.expectEqual(@as(u32, 1328), target2);
+    conn.onMtuProbeLost();
+    try testing.expectEqual(@as(u32, 1264), conn.effectiveMaxDatagramSize());
+    try testing.expect(conn.mtuCeiling() <= 1327);
+
+    // 迁移晋升到新路径后回落到 1200。
+    const cand = RemoteAddr{ .ip = 0x0a0000c8, .port = 5000, .family = .ipv4 };
+    conn.promoteCandidate(cand);
+    try testing.expectEqual(@as(u32, 1200), conn.effectiveMaxDatagramSize());
+}
+
+test "connection: validation ingress ignores app frames and applies PATH_RESPONSE" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = provider.provider();
+    const conn = try testStreamConnection(testing.allocator, prov);
+    defer conn.deinit();
+
+    // 服务端 rx = peer tx（发往服务端的包）；服务端 tx 由 testStreamConnection 固定。
+    const peer_key = [_]u8{0x77} ** 16;
+    const peer_iv = [_]u8{0x88} ** 12;
+    const peer_hp = [_]u8{0x99} ** 16;
+    conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &peer_key, &peer_iv);
+    conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&peer_hp);
+    @memcpy(&conn.app_space.crypto_keys.rx_iv, &peer_iv);
+
+    var peer_keys = LevelCrypto{};
+    defer peer_keys.deinit(prov);
+    peer_keys.tx_aead = try prov.aeadCreate(.aes_128_gcm, &peer_key, &peer_iv);
+    peer_keys.tx_hp = try prov.hpCreate(&peer_hp);
+    @memcpy(&peer_keys.tx_iv, &peer_iv);
+
+    const old = conn.remote_addr;
+    const candidate = RemoteAddr{ .ip = 0x0a000002, .port = 6666, .family = .ipv4 };
+    try testing.expect(conn.startMigrationTo(candidate, 100));
+    conn.noteCandidateBytesReceived(1200);
+    const token = conn.path_challenge.?;
+
+    var wire: [1500]u8 = undefined;
+    var app_payload: [64]u8 = undefined;
+    const app_len = try FrameWriter.writeStream(&app_payload, 0, 0, "APP", false);
+    const app_wire_len = try crypto.protectShortPacket(prov, &peer_keys, ConnectionId.init("server05"), 0, 2, app_payload[0..app_len], &wire);
+    try conn.ingestValidationDatagram(wire[0..app_wire_len], 200);
+    try testing.expectEqual(@as(usize, 0), conn.streams.count());
+    try testing.expect(conn.remote_addr.eql(old));
+    try testing.expect(conn.candidate_addr != null);
+    try testing.expect(conn.path_challenge != null);
+
+    var resp_payload: [9]u8 = undefined;
+    _ = try FrameWriter.writePathResponse(&resp_payload, token);
+    const resp_wire_len = try crypto.protectShortPacket(prov, &peer_keys, ConnectionId.init("server05"), 1, 2, &resp_payload, &wire);
+    try conn.ingestValidationDatagram(wire[0..resp_wire_len], 300);
+    try testing.expect(conn.remote_addr.eql(candidate));
+    try testing.expect(conn.candidate_addr == null);
+    try testing.expect(conn.path_validated);
+}
+
+test "connection: candidate path challenge waits for 3x amplification allowance" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    const candidate = RemoteAddr{ .ip = 0x0a000003, .port = 7777, .family = .ipv4 };
+    try testing.expect(conn.startMigrationTo(candidate, 100));
+    try testing.expect(conn.path_challenge == null);
+    try testing.expect(conn.peekPendingTx() == null);
+
+    // 10 字节只能放大到 30，低于挑战报文上界，必须继续等待。
+    conn.noteCandidateBytesReceived(10);
+    try testing.expect(conn.path_challenge == null);
+    try testing.expect(!conn.candidateAllows(64));
+    try testing.expect(conn.peekPendingTx() == null);
+
+    // 累计 110 字节后额度足够，发出挑战。
+    conn.noteCandidateBytesReceived(100);
+    try testing.expect(conn.candidateAllows(64));
+    try testing.expect(conn.path_challenge != null);
+    try testing.expect(conn.peekPendingTx() != null);
+}
+
+test "connection: timed-out migration candidate is cleared so it can restart" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+
+    const candidate = RemoteAddr{ .ip = 0x0a000004, .port = 8888, .family = .ipv4 };
+    try testing.expect(conn.startMigrationTo(candidate, 1_000));
+    conn.noteCandidateBytesReceived(1200);
+    try testing.expect(conn.path_challenge != null);
+    try testing.expect(conn.candidate_addr != null);
+
+    // 未超时不得清理。
+    conn.expireCandidateIfTimedOut(1_000 + std.time.ns_per_ms);
+    try testing.expect(conn.candidate_addr != null);
+    try testing.expect(conn.path_challenge != null);
+
+    // 超过 max(3×PTO, 1s) 后清理，下一次陌生地址可重新发起。
+    conn.expireCandidateIfTimedOut(1_000 + 2 * std.time.ns_per_s);
+    try testing.expect(conn.candidate_addr == null);
+    try testing.expect(conn.path_challenge == null);
+    try testing.expectEqual(@as(u64, 0), conn.candidate_bytes_received);
+    try testing.expectEqual(@as(u64, 0), conn.candidate_bytes_sent);
+    try testing.expect(conn.startMigrationTo(candidate, 1_000 + 3 * std.time.ns_per_s));
+}

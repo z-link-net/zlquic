@@ -78,6 +78,16 @@ pub const RawStreamSink = struct {
     on_reset: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection, stream_id: i64, error_code: u64) void = null,
     on_close: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection) void = null,
 };
+/// 并发候选路径上限（主候选之外）。RFC 9000 §9.3 允许同时校验多条路径。
+pub const MAX_EXTRA_CANDIDATES = 3;
+/// 单条并发候选路径的校验状态。
+pub const Candidate = struct {
+    addr: RemoteAddr,
+    started_ts: u64 = 0,
+    bytes_received: u64 = 0,
+    bytes_sent: u64 = 0,
+    challenge: ?[8]u8 = null,
+};
 // Bound active streams and exact final-size intervals per connection.
 // Exhaustion closes inbound traffic explicitly.
 pub const NativeConnection = struct {
@@ -102,6 +112,12 @@ pub const NativeConnection = struct {
     peer_ack_delay_exponent: u8 = 3,
     peer_max_ack_delay_ns: u64 = 25 * std.time.ns_per_ms,
     peer_idle_timeout_ms: u64 = 0,
+    /// 对端宣告的 max_udp_payload_size（RFC 9000 §18.2）：限制本端发送的单报文上限。
+    peer_max_udp_payload_size: u64 = 65527,
+    /// 对端宣告 disable_active_migration：禁止本端主动迁移（RFC 9000 §9）。
+    peer_disable_active_migration: bool = false,
+    /// 握手期间收到、待 established 后应用到迁移的服务端 preferred_address。
+    pending_preferred_address: ?transport_params.PreferredAddress = null,
     peer_retire_prior_to: u64 = 0,
     active_peer_cid_sequence: u64 = 0,
     peer_cids: std.ArrayListUnmanaged(PeerConnectionId) = .{ .items = &.{}, .capacity = 0 },
@@ -206,6 +222,31 @@ pub const NativeConnection = struct {
     raw_close_notified: bool = false,
     stream_rx_delivered: std.AutoHashMapUnmanaged(i64, usize) = .{},
     handshake_confirmed: bool = false,
+    /// 主动路径校验：最近一次发出的 PATH_CHALLENGE token，收到匹配的
+    /// PATH_RESPONSE 后清空并置 path_validated=true（RFC 9000 §8.2.1）。
+    path_challenge: ?[8]u8 = null,
+    path_validated: bool = false,
+    /// 待验证的迁移候选地址；PATH_RESPONSE 匹配后晋升为 remote_addr。
+    candidate_addr: ?RemoteAddr = null,
+    candidate_started_ts: u64 = 0,
+    /// RFC 9000 §9.3：候选路径在验证前最多发送 3× 已接收字节。
+    candidate_bytes_received: u64 = 0,
+    candidate_bytes_sent: u64 = 0,
+    /// 候选路径报文只处理路径校验帧，避免未验证路径注入应用数据。
+    validation_only: bool = false,
+    /// 主候选之外的并发候选路径（各自独立 token/超时/抗放大记账）。
+    extra_candidates: [MAX_EXTRA_CANDIDATES]?Candidate = .{null} ** MAX_EXTRA_CANDIDATES,
+    /// 当前校验数据报来源地址：用于把 PATH_RESPONSE 回送到正确候选并记账。
+    validation_addr: ?RemoteAddr = null,
+    /// 当前路径最大单报文（PMTU）。默认 QUIC 最小 1200；迁移到新路径后重置。
+    path_max_datagram_size: u32 = 1200,
+    /// DPLPMTUD 探测状态：目标/包号/起始时间/下次允许探测时间/搜索上限。
+    mtu_probe_inflight: bool = false,
+    mtu_probe_target: u32 = 0,
+    mtu_probe_pn: ?u64 = null,
+    mtu_probe_started_ts: u64 = 0,
+    mtu_next_probe_ts: u64 = 0,
+    mtu_search_ceiling: u32 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -309,59 +350,17 @@ pub const NativeConnection = struct {
     }
 
     /// Install client-side Handshake encryption/decryption keys after ServerHello.
-    pub fn installHandshakeKeys(
-        self: *NativeConnection,
-        rx_key: [16]u8,
-        rx_iv: [12]u8,
-        rx_hp: [16]u8,
-        tx_key: [16]u8,
-        tx_iv: [12]u8,
-        tx_hp: [16]u8,
-    ) !void {
-        self.handshake_space.crypto_keys.deinit(self.crypto_prov);
-        var keys = LevelCrypto{};
-        errdefer keys.deinit(self.crypto_prov);
-        keys.rx_aead = try self.crypto_prov.aeadCreate(.aes_128_gcm, &rx_key, &rx_iv);
-        keys.tx_aead = try self.crypto_prov.aeadCreate(.aes_128_gcm, &tx_key, &tx_iv);
-        keys.rx_hp = try self.crypto_prov.hpCreate(&rx_hp);
-        keys.tx_hp = try self.crypto_prov.hpCreate(&tx_hp);
-        keys.rx_iv = rx_iv;
-        keys.tx_iv = tx_iv;
-        self.handshake_space.crypto_keys = keys;
-    }
+    pub const installHandshakeKeys = @import("connection_keys.zig").installHandshakeKeys;
 
     /// Install client-side 1-RTT application keys and transition connection to established.
-    pub fn installAppKeys(
-        self: *NativeConnection,
-        rx_secret: [32]u8,
-        tx_secret: [32]u8,
-        rx_key: [16]u8,
-        rx_iv: [12]u8,
-        rx_hp: [16]u8,
-        tx_key: [16]u8,
-        tx_iv: [12]u8,
-        tx_hp: [16]u8,
-    ) !void {
-        var app_sec = tp.AppSecrets{ .cipher_suite = .aes_128_gcm };
-        @memcpy(app_sec.app_rx_secret[0..32], &rx_secret);
-        @memcpy(app_sec.app_tx_secret[0..32], &tx_secret);
-        @memcpy(app_sec.app_rx_key[0..16], &rx_key);
-        @memcpy(app_sec.app_tx_key[0..16], &tx_key);
-        app_sec.app_rx_iv = rx_iv;
-        app_sec.app_tx_iv = tx_iv;
-        @memcpy(app_sec.app_rx_hp[0..16], &rx_hp);
-        @memcpy(app_sec.app_tx_hp[0..16], &tx_hp);
-        if (self.app_key_update) |*ku| ku.deinit();
-        self.app_key_update = try key_update.KeyUpdate.init(self.crypto_prov, &app_sec);
-        self.gate.state = .established;
-        self.flushEarlyPackets();
-    }
+    pub const installAppKeys = @import("connection_keys.zig").installAppKeys;
 
     /// Apply decoded peer transport parameters to flow-control and stream limits.
     pub fn applyPeerTransportParams(self: *NativeConnection, params: transport_params.ClientParams) void {
         self.peer_idle_timeout_ms = params.max_idle_timeout;
         self.peer_ack_delay_exponent = @intCast(params.ack_delay_exponent);
         self.peer_max_ack_delay_ns = params.max_ack_delay *% std.time.ns_per_ms;
+        self.peer_max_udp_payload_size = params.max_udp_payload_size;
         self.max_data_remote = params.initial_max_data;
         self.max_stream_data_remote_bidi_local = params.initial_max_stream_data_bidi_local;
         self.max_stream_data_remote_bidi_remote = params.initial_max_stream_data_bidi_remote;
@@ -370,27 +369,26 @@ pub const NativeConnection = struct {
         self.max_streams_remote_uni = params.initial_max_streams_uni;
     }
 
-    /// Allocate the next client-initiated bidirectional stream ID (0, 4, 8, ...).
-    pub fn openBidiStream(self: *NativeConnection) !i64 {
-        if (self.is_server) return error.StreamDirectionViolation;
-        if (self.gate.state != .established) return error.KeyNotAvailable;
-        const idx: u64 = @intCast(@divTrunc(self.next_client_bidi_id, 4));
-        if (idx >= self.max_streams_remote_bidi) return error.StreamLimitReached;
-        const id = self.next_client_bidi_id;
-        self.next_client_bidi_id += 4;
-        return id;
+    /// 客户端解析并应用服务端 EncryptedExtensions 中的传输参数（RFC 9000 §18.2）。
+    /// 握手已完成则立即尝试迁移到 preferred_address，否则暂存待 established 后应用。
+    pub fn applyServerTransportParams(self: *NativeConnection, raw: []const u8, now_ts: u64) !void {
+        const params = try transport_params.decodeServer(self.allocator, raw);
+        self.applyPeerTransportParams(params);
+        self.peer_disable_active_migration = params.disable_active_migration;
+        if (params.preferred_address) |pa| {
+            if (self.gate.state == .established) {
+                _ = self.applyPreferredAddress(pa, now_ts);
+            } else {
+                self.pending_preferred_address = pa;
+            }
+        }
     }
 
+    /// Allocate the next client-initiated bidirectional stream ID (0, 4, 8, ...).
+    pub const openBidiStream = @import("connection_stream.zig").openBidiStream;
+
     /// Allocate the next client-initiated unidirectional stream ID (2, 6, 10, ...).
-    pub fn openUniStream(self: *NativeConnection) !i64 {
-        if (self.is_server) return error.StreamDirectionViolation;
-        if (self.gate.state != .established) return error.KeyNotAvailable;
-        const idx: u64 = @intCast(@divTrunc(self.next_client_uni_id, 4));
-        if (idx >= self.max_streams_remote_uni) return error.StreamLimitReached;
-        const id = self.next_client_uni_id;
-        self.next_client_uni_id += 4;
-        return id;
-    }
+    pub const openUniStream = @import("connection_stream.zig").openUniStream;
 
     pub fn deinit(self: *NativeConnection) void {
         if (!self.raw_close_notified) {
@@ -436,21 +434,9 @@ pub const NativeConnection = struct {
         self.allocator.destroy(self);
     }
 
-    pub fn acquireStream(self: *NativeConnection, stream_id: i64) !*Stream {
-        if (self.stream_pool.popOrNull()) |pooled| {
-            pooled.resetForReuse(stream_id);
-            return pooled;
-        }
-        return try Stream.init(self.allocator, stream_id);
-    }
+    pub const acquireStream = @import("connection_stream.zig").acquireStream;
 
-    pub fn releaseStream(self: *NativeConnection, stream: *Stream) void {
-        if (self.stream_pool.append(stream)) {
-            stream.resetForReuse(0);
-        } else {
-            stream.deinit();
-        }
-    }
+    pub const releaseStream = @import("connection_stream.zig").releaseStream;
 
     /// 零拷贝校验入站 UDP 数据报对端地址与当前连接是否完全一致
     pub inline fn matchesDatagram(self: *const NativeConnection, dgram: trans_p.UdpDatagram) bool {
@@ -641,6 +627,7 @@ pub const NativeConnection = struct {
                 self.pto_deadline = self.last_activity_ts +| self.rtt.computePto(self.pto_count, self.ptoIncludesMaxAckDelay());
             }
         }
+        if (space == &self.app_space) self.mtuProbeAckHook(intervals.slice());
     }
 
     pub fn onNewConnectionId(self: *NativeConnection, new_cid: Frame.NewConnectionIdFrame) !void {
@@ -773,213 +760,19 @@ pub const NativeConnection = struct {
     pub const sweepReclaimableStreams = @import("connection_response.zig").sweepReclaimableStreams;
 
     /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包，零拷贝入站）
+    /// 数据报入口：按包头类型分派并冲刷重传/响应。实现见 connection_ingress.zig。
     pub fn ingestDatagram(self: *NativeConnection, raw_pkt: []const u8, now_ts: u64) !void {
-        self.rx_datagram_ts = now_ts;
-        self.gate.bytes_received +|= raw_pkt.len;
-        if (raw_pkt.len == 0 or self.gate.state == .closed or self.gate.state == .draining) return;
-        self.sweepReclaimableStreams();
-
-        var offset: usize = 0;
-        while (offset < raw_pkt.len) {
-            const remaining = raw_pkt[offset..];
-            if (remaining.len == 0) break;
-
-            // RFC 9000 §12.2: 连续 0x00 PADDING 跳过
-            if (remaining[0] == 0) {
-                var pad_idx: usize = 0;
-                while (pad_idx < remaining.len and remaining[pad_idx] == 0) : (pad_idx += 1) {}
-                offset += pad_idx;
-                continue;
-            }
-
-            const is_long = Header.isLongHeader(remaining[0]);
-            var consumed: usize = 0;
-
-            if (is_long) {
-                const raw_hdr = Header.parseRaw(remaining, self.scid.len) catch break;
-                const lh = raw_hdr.long_header;
-                // The rule applies to the UDP datagram, including an Initial
-                // that follows another coalesced long-header packet.
-                if (lh.packet_type == .initial and raw_pkt.len < 1200) break;
-
-                consumed = switch (lh.packet_type) {
-                    .initial => try self.handleInitialPacket(remaining, lh),
-                    .handshake => try self.handleHandshakePacket(remaining, lh),
-                    .zero_rtt => remaining.len,
-                    .retry, .version_negotiation => remaining.len,
-                    .one_rtt => unreachable,
-                };
-            } else {
-                if (!self.appKeysReady()) {
-                    self.bufferEarlyPacket(remaining) catch {
-                        swallowed.note(.early_pkt);
-                    };
-                    break;
-                }
-                consumed = try self.handleShortPacket(remaining);
-            }
-
-            if (consumed == 0 or consumed >= remaining.len) break;
-            offset += consumed;
-        }
-        self.flushRetransmissions();
-        self.flushResponses();
-        if (self.gate.state == .established) try self.queueAppAck();
+        return @import("connection_ingress.zig").ingestDatagram(self, raw_pkt, now_ts);
     }
 
+    /// Initial 包解析与帧分发。实现见 connection_handshake.zig。
     pub fn handleInitialPacket(self: *NativeConnection, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
-        // 解除 Initial 保护
-        const unprotect_res = try crypto.unprotectPacket(
-            self.crypto_prov,
-            &self.initial_space.crypto_keys,
-            raw_pkt,
-            self.initial_space.largest_rx_pn orelse 0,
-            self.scid.len,
-            &self.plaintext_scratch,
-        );
-        self.last_activity_ts = self.rx_datagram_ts;
-
-        // 记下对端 SCID（对端在此包后指定自己的 SCID 作为后续发包的 DCID）
-        if (self.is_server) {
-            if (self.first_client_scid) |first| {
-                if (!first.eql(lh.scid)) return error.InvalidInitialSourceConnectionId;
-            } else self.first_client_scid = lh.scid;
-        }
-        if (lh.scid.len > 0) self.dcid = lh.scid;
-
-        const pn = unprotect_res.packet_number;
-        if (self.initial_space.largest_rx_pn == null or pn > self.initial_space.largest_rx_pn.?) {
-            self.initial_space.largest_rx_pn = pn;
-            self.initial_space.largest_rx_ts = self.last_activity_ts;
-        }
-        self.initial_space.rx_pns.insert(pn);
-        self.initial_space.ack_needed = true;
-
-        var client_hello_data: ?[]const u8 = null;
-        var server_hello_data: ?[]const u8 = null;
-
-        // 遍历载荷帧
-        var iter = FrameIterator.init(unprotect_res.payload);
-        while (try iter.next()) |f| {
-            switch (f) {
-                .ack => |af| {
-                    try self.onAck(&self.initial_space, &self.initial_sent, af);
-                },
-                .crypto => |cf| {
-                    if (!self.is_server) {
-                        if (try self.initial_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x02, MAX_CLIENT_HELLO_BYTES)) |complete| {
-                            server_hello_data = complete;
-                        }
-                    } else if (self.tls_prov != null) {
-                        if (try self.initial_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x01, MAX_CLIENT_HELLO_BYTES)) |complete| {
-                            client_hello_data = complete;
-                        }
-                    } else if (self.gate.state == .initial) {
-                        // Existing synthetic tests deliberately use a non-TLS CHLO marker.
-                        client_hello_data = cf.data;
-                    }
-                },
-                .ping, .padding => {},
-                .connection_close => {
-                    self.onPeerClose();
-                    return unprotect_res.consumed_bytes;
-                },
-                .new_connection_id, .retire_connection_id => return error.InvalidFrameForPacketType,
-                else => {},
-            }
-        }
-
-        if (!self.is_server) {
-            if (server_hello_data) |sh| {
-                if (self.client_callbacks) |cb| {
-                    if (cb.on_crypto_data) |f| try f(cb.ctx, self, .initial, sh);
-                }
-            }
-            return unprotect_res.consumed_bytes;
-        }
-
-        // 若收到了 ClientHello，推进握手
-        if (client_hello_data) |ch| if (self.gate.state == .initial) {
-            try self.processClientHelloAndReply(ch);
-        };
-        return unprotect_res.consumed_bytes;
+        return @import("connection_handshake.zig").handleInitialPacket(self, raw_pkt, lh);
     }
 
+    /// 处理 ClientHello 并生成/发送服务端握手 flight。实现见 connection_handshake.zig。
     pub fn processClientHelloAndReply(self: *NativeConnection, ch: []const u8) !void {
-        if (self.tls_flight != null) return error.UnexpectedClientHello;
-        errdefer self.close(0x01, "TLS flight failure");
-        // 如果注入了 TLS Provider，通过 Provider 进行标准 TLS 1.3 握手
-        var server_hello: []const u8 = &.{};
-        var handshake_flight: []const u8 = &.{};
-
-        if (self.tls_prov) |t_prov| {
-            var params_buf: [256]u8 = undefined;
-            const server_params = try transport_params.encodeServer(&params_buf, self.config, self.original_dcid, self.scid, null);
-            var flight = try t_prov.processClientHello(self.allocator, ch, server_params);
-            errdefer if (self.tls_flight == null) t_prov.freeFlight(self.allocator, &flight);
-            const client_params = try transport_params.decodeClient(self.allocator, flight.client_transport_params orelse return error.MissingTransportParameters, self.first_client_scid orelse return error.MissingInitialSourceConnectionId);
-            self.peer_idle_timeout_ms = client_params.max_idle_timeout;
-            // P0-opt: 存下对端 ack_delay 解码参数（decode 已校验 exponent<=20、ms<=16383）
-            self.peer_ack_delay_exponent = @intCast(client_params.ack_delay_exponent);
-            self.peer_max_ack_delay_ns = client_params.max_ack_delay *% std.time.ns_per_ms;
-            self.max_data_remote = client_params.initial_max_data;
-            self.max_stream_data_remote_bidi_local = client_params.initial_max_stream_data_bidi_local;
-            self.max_stream_data_remote_bidi_remote = client_params.initial_max_stream_data_bidi_remote;
-            self.max_stream_data_remote_uni = client_params.initial_max_stream_data_uni;
-            self.max_streams_remote_bidi = client_params.initial_max_streams_bidi;
-            self.max_streams_remote_uni = client_params.initial_max_streams_uni;
-            server_hello = flight.server_hello;
-            handshake_flight = flight.handshake_flight;
-
-            // 安装 Handshake 密钥
-            self.handshake_space.crypto_keys.rx_aead = try self.crypto_prov.aeadCreate(
-                flight.cipher_suite.aeadAlgorithm(),
-                flight.hs_rx_key[0..flight.cipher_suite.keyLen()],
-                flight.hs_rx_iv[0..12],
-            );
-            self.handshake_space.crypto_keys.tx_aead = try self.crypto_prov.aeadCreate(
-                flight.cipher_suite.aeadAlgorithm(),
-                flight.hs_tx_key[0..flight.cipher_suite.keyLen()],
-                flight.hs_tx_iv[0..12],
-            );
-            self.handshake_space.crypto_keys.rx_hp = try self.crypto_prov.hpCreate(flight.hs_rx_hp[0..flight.cipher_suite.hpKeyLen()]);
-            self.handshake_space.crypto_keys.tx_hp = try self.crypto_prov.hpCreate(flight.hs_tx_hp[0..flight.cipher_suite.hpKeyLen()]);
-            @memcpy(&self.handshake_space.crypto_keys.rx_iv, flight.hs_rx_iv[0..12]);
-            @memcpy(&self.handshake_space.crypto_keys.tx_iv, flight.hs_tx_iv[0..12]);
-            self.tls_state = flight.state;
-            self.tls_flight = flight;
-            if (self.tls_flight) |*owned| owned.secureClear();
-            flight.secureClear();
-        } else {
-            // 测试模式轻量握手
-            server_hello = "SHLO_TEST_OK";
-            handshake_flight = "HS_FLIGHT_TEST_OK";
-        }
-
-        // Own the TLS output before the provider's flight can be released. The
-        // ledger remains ready if the datagram queue is temporarily full.
-        errdefer {
-            self.retransmit_ledger.discardSpace(.initial);
-            self.retransmit_ledger.discardSpace(.handshake);
-        }
-        var offset: usize = 0;
-        while (offset < server_hello.len) {
-            const end = @min(offset + 1000, server_hello.len);
-            _ = try self.retransmit_ledger.add(.{ .crypto = {} }, .initial, self.initial_space.crypto_tx_offset + offset, server_hello[offset..end]);
-            offset = end;
-        }
-        if (self.handshake_space.crypto_keys.tx_aead != null) {
-            offset = 0;
-            while (offset < handshake_flight.len) {
-                const end = @min(offset + 1000, handshake_flight.len);
-                _ = try self.retransmit_ledger.add(.{ .crypto = {} }, .handshake, self.handshake_space.crypto_tx_offset + offset, handshake_flight[offset..end]);
-                offset = end;
-            }
-            self.handshake_space.crypto_tx_offset += handshake_flight.len;
-        }
-        self.initial_space.crypto_tx_offset += server_hello.len;
-        self.gate.state = .handshaking;
-        self.flushCrypto();
+        return @import("connection_handshake.zig").processClientHelloAndReply(self, ch);
     }
 
     pub fn flushRetransmissions(self: *NativeConnection) void {
@@ -1123,97 +916,9 @@ pub const NativeConnection = struct {
         return true;
     }
 
+    /// Handshake 包解析与 Finished 处理。实现见 connection_handshake.zig。
     pub fn handleHandshakePacket(self: *NativeConnection, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
-        _ = lh;
-        if (self.handshake_space.crypto_keys.rx_aead == null) return error.KeyNotAvailable;
-
-        const unprotect_res = try crypto.unprotectPacket(
-            self.crypto_prov,
-            &self.handshake_space.crypto_keys,
-            raw_pkt,
-            self.handshake_space.largest_rx_pn orelse 0,
-            self.scid.len,
-            &self.plaintext_scratch,
-        );
-        self.last_activity_ts = self.rx_datagram_ts;
-        self.gate.address_validated = true;
-
-        const pn = unprotect_res.packet_number;
-        if (self.handshake_space.largest_rx_pn == null or pn > self.handshake_space.largest_rx_pn.?) {
-            self.handshake_space.largest_rx_pn = pn;
-            self.handshake_space.largest_rx_ts = self.last_activity_ts;
-        }
-        self.handshake_space.rx_pns.insert(pn);
-        self.handshake_space.ack_needed = true;
-
-        var client_finished_data: ?[]const u8 = null;
-        var server_flight_data: ?[]const u8 = null;
-
-        var iter = FrameIterator.init(unprotect_res.payload);
-        while (try iter.next()) |f| {
-            switch (f) {
-                .ack => |af| {
-                    try self.onAck(&self.handshake_space, &self.handshake_sent, af);
-                },
-                .crypto => |cf| {
-                    if (!self.is_server) {
-                        server_flight_data = try self.client_handshake_rx.append(self.allocator, cf.offset, cf.data, MAX_SERVER_HANDSHAKE_FLIGHT_BYTES);
-                    } else if (self.tls_prov != null) {
-                        if (try self.handshake_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x14, MAX_CLIENT_FINISHED_BYTES)) |complete| {
-                            client_finished_data = complete;
-                        }
-                    } else if (self.gate.state != .established) {
-                        client_finished_data = cf.data;
-                    }
-                },
-                .connection_close => {
-                    self.onPeerClose();
-                    return unprotect_res.consumed_bytes;
-                },
-                .new_connection_id, .retire_connection_id => return error.InvalidFrameForPacketType,
-                else => {},
-            }
-        }
-
-        if (self.handshake_space.ack_needed) try self.queueHandshakeAck();
-
-        if (!self.is_server) {
-            if (server_flight_data) |flight| {
-                if (flight.len > 0 and self.gate.state != .established) {
-                    if (self.client_callbacks) |cb| {
-                        if (cb.on_crypto_data) |f| try f(cb.ctx, self, .handshake, flight);
-                    }
-                }
-            }
-            return unprotect_res.consumed_bytes;
-        }
-
-        // 处理客户端 Finished
-        if (client_finished_data) |cf_data| {
-            if (self.gate.state == .established) return unprotect_res.consumed_bytes;
-            if (self.tls_prov) |t_prov| {
-                if (self.tls_state) |st| {
-                    var app_sec = try t_prov.processClientFinished(self.allocator, st, cf_data);
-                    defer {
-                        app_sec.secureClear();
-                        t_prov.freeSecrets(self.allocator, &app_sec);
-                    }
-
-                    self.app_key_update = try key_update.KeyUpdate.init(self.crypto_prov, &app_sec);
-                }
-            }
-            self.gate.state = .established;
-
-            // 握手完成：发送 HANDSHAKE_DONE (RFC 9000 §19.20)
-            if (self.appKeysReady()) {
-                self.handshake_done_pending = true;
-                self.h3_control_pending = true;
-                try self.queueHandshakeAck();
-                self.flushRetransmissions();
-                self.flushEarlyPackets();
-            }
-        }
-        return unprotect_res.consumed_bytes;
+        return @import("connection_handshake.zig").handleHandshakePacket(self, raw_pkt, lh);
     }
 
     /// 发送 1-RTT 流数据报文（支持自动分块 Packetization 与流控校验）
@@ -1234,7 +939,7 @@ pub const NativeConnection = struct {
         if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
         if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
         if (self.stream_tx_finished.count() > 0 and self.stream_tx_finished.contains(stream_id)) return error.StreamAlreadyFinished;
-        const chunk_size: usize = 1200;
+        const chunk_size: usize = @max(1200, @as(usize, self.effectiveMaxDatagramSize()) -| 64);
         const needed = if (data.len == 0) @as(usize, @intFromBool(fin)) else 1 + (data.len - 1) / chunk_size;
         if (needed == 0) return;
         if (needed > (MAX_PENDING_TX - 1) -| self.gate.tx_count or !self.trackerHasCapacity(.app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
@@ -1321,6 +1026,49 @@ pub const NativeConnection = struct {
     pub fn handleShortPacket(self: *NativeConnection, raw_pkt: []const u8) !usize {
         return short_packet.handleShortPacket(self, raw_pkt);
     }
+
+    /// 主动路径校验（PATH_CHALLENGE）。实现见 short_packet.zig。
+    pub fn probePath(self: *NativeConnection, data: [8]u8) !void {
+        return short_packet.probePath(self, data);
+    }
+
+    /// 对收到的 PATH_CHALLENGE 回送 PATH_RESPONSE。实现见 short_packet.zig。
+    pub fn queuePathResponse(self: *NativeConnection, data: [8]u8) !void {
+        return short_packet.queuePathResponse(self, data);
+    }
+
+    /// 校验 PATH_RESPONSE 是否匹配 outstanding challenge。实现见 short_packet.zig。
+    pub fn onPathResponse(self: *NativeConnection, data: [8]u8) bool {
+        return short_packet.onPathResponse(self, data);
+    }
+
+    // ── 连接迁移候选校验见 connection_migration.zig（主候选 + 并发候选）──
+    pub const datagramAddr = @import("connection_migration.zig").datagramAddr;
+    pub const isCandidateDatagram = @import("connection_migration.zig").isCandidateDatagram;
+    pub const startMigrationFromDatagram = @import("connection_migration.zig").startMigrationFromDatagram;
+    pub const startMigrationTo = @import("connection_migration.zig").startMigrationTo;
+    pub const applyPreferredAddress = @import("connection_migration.zig").applyPreferredAddress;
+
+    pub const noteCandidateBytesReceived = @import("connection_migration.zig").noteCandidateBytesReceived;
+    pub const noteCandidateBytesReceivedFor = @import("connection_migration.zig").noteCandidateBytesReceivedFor;
+    pub const noteCandidateBytesSent = @import("connection_migration.zig").noteCandidateBytesSent;
+    pub const expireCandidateIfTimedOut = @import("connection_migration.zig").expireCandidateIfTimedOut;
+    pub const ingestValidationDatagram = @import("connection_migration.zig").ingestValidationDatagram;
+    pub const ingestValidationDatagramFrom = @import("connection_migration.zig").ingestValidationDatagramFrom;
+    pub const candidateAllows = @import("connection_migration.zig").candidateAllows;
+    pub const candidateAllowsFor = @import("connection_migration.zig").candidateAllowsFor;
+    pub const promoteCandidate = @import("connection_migration.zig").promoteCandidate;
+
+    // ── 路径 MTU / PMTUD 见 connection_mtu.zig（per-path MTU）──
+    pub const mtuCeiling = @import("connection_mtu.zig").mtuCeiling;
+    pub const effectiveMaxDatagramSize = @import("connection_mtu.zig").effectiveMaxDatagramSize;
+    pub const setPathMtu = @import("connection_mtu.zig").setPathMtu;
+    pub const beginMtuProbe = @import("connection_mtu.zig").beginMtuProbe;
+    pub const onMtuProbeAcked = @import("connection_mtu.zig").onMtuProbeAcked;
+    pub const onMtuProbeLost = @import("connection_mtu.zig").onMtuProbeLost;
+    pub const noteMtuProbePn = @import("connection_mtu.zig").noteMtuProbePn;
+    pub const mtuProbeAckHook = @import("connection_mtu.zig").mtuProbeAckHook;
+    pub const queueMtuProbe = @import("connection_mtu.zig").queueMtuProbe;
 };
 
 test {

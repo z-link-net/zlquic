@@ -10,6 +10,7 @@ const congestion = @import("congestion.zig");
 const QuicConfig = @import("../../config.zig").QuicConfig;
 const swallowed = @import("../../swallowed.zig");
 const conn_types = @import("connection_types.zig");
+const RemoteAddr = conn_types.RemoteAddr;
 const MAX_RETAINED_STREAMS = conn_types.MAX_RETAINED_STREAMS;
 const MAX_PENDING_RESPONSE_BYTES = conn_types.MAX_PENDING_RESPONSE_BYTES;
 const MAX_CLIENT_HELLO_BYTES = conn_types.MAX_CLIENT_HELLO_BYTES;
@@ -71,7 +72,7 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
         var immediate_ack = false;
         switch (f) {
             .ack, .padding, .connection_close => {},
-            .ping => {
+            .ping, .path_challenge => {
                 is_ack_eliciting = true;
                 immediate_ack = true;
             },
@@ -100,6 +101,17 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
             if (is_reordering or immediate_ack or self.app_space.ack_eliciting_rx_count >= 2) {
                 self.app_space.ack_needed = true;
             }
+        }
+        // 迁移候选路径：只处理路径校验帧，其余帧丢弃（RFC 9000 §9.3）。
+        if (self.validation_only) {
+            switch (f) {
+                .path_challenge => |data| try self.queuePathResponse(data),
+                .path_response => |data| {
+                    _ = self.onPathResponse(data);
+                },
+                else => {},
+            }
+            continue;
         }
         switch (f) {
             .ack => |af| {
@@ -291,10 +303,111 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                 self.onPeerClose();
                 return unprotect_res.consumed_bytes;
             },
+            .path_challenge => |data| try self.queuePathResponse(data),
+            .path_response => |data| {
+                _ = self.onPathResponse(data);
+            },
             else => {},
         }
     }
     return unprotect_res.consumed_bytes;
+}
+
+/// RFC 9000 §8.2.2：对收到的 PATH_CHALLENGE 原样回送 PATH_RESPONSE。
+/// 响应报文按普通 1-RTT 报文入队，不占用重传账本（对端可重发挑战）。
+pub fn queuePathResponse(self: anytype, data: [8]u8) !void {
+    if (!self.appKeysReady()) return;
+    if (self.gate.state != .established and self.gate.state != .closing) return;
+    const dst: ?RemoteAddr = if (self.validation_only) (self.validation_addr orelse self.candidate_addr) else null;
+    if (dst != null and !self.candidateAllows(64)) return;
+    var payload: [9]u8 = undefined;
+    const len = try FrameWriter.writePathResponse(&payload, data);
+    const slot = try self.reserveSpaceFor(.app, false);
+    const tx_pn = self.app_space.next_tx_pn;
+    slot.len = self.protectApp(tx_pn, payload[0..len], slot.data[0..]) catch |err| {
+        self.rollbackPendingTxSlot();
+        return err;
+    };
+    slot.pn = tx_pn;
+    slot.tracked = true;
+    slot.pto_probe = false;
+    slot.space = .app;
+    // 候选路径上的挑战必须在同一路径回送，不能回落到旧路径。
+    slot.dst_addr = dst;
+    if (dst) |d| self.noteCandidateBytesSent(d, slot.len);
+    self.app_space.next_tx_pn += 1;
+}
+
+/// RFC 9000 §8.2.1：主动发起一次路径校验，记录待匹配的 8 字节 token。
+/// 主路径同一时刻只保留一个 outstanding challenge。
+pub fn probePath(self: anytype, data: [8]u8) !void {
+    return probePathTo(self, data, null);
+}
+
+/// 向指定地址发起路径校验（连接迁移用）；dst=null 表示沿用当前 remote_addr。
+pub fn probePathTo(self: anytype, data: [8]u8, dst: ?RemoteAddr) !void {
+    if (self.path_challenge != null) return error.PathChallengePending;
+    try sendPathChallenge(self, data, dst);
+    self.path_challenge = data;
+}
+
+/// 向并发候选发起路径校验（各候选独立 token）。
+pub fn probeExtraPathTo(self: anytype, data: [8]u8, idx: usize) !void {
+    const slot = &self.extra_candidates[idx];
+    if (slot.*) |*extra| {
+        if (extra.challenge != null) return error.PathChallengePending;
+        try sendPathChallenge(self, data, extra.addr);
+        extra.challenge = data;
+    } else return error.NoSuchCandidate;
+}
+
+/// 构造并向 dst 发送一个 PATH_CHALLENGE 报文（不含 token 记账）。
+fn sendPathChallenge(self: anytype, data: [8]u8, dst: ?RemoteAddr) !void {
+    if (!self.appKeysReady()) return error.KeyNotAvailable;
+    if (self.gate.state != .established) return error.InvalidState;
+    if (dst) |d| if (!self.candidateAllowsFor(d, 64)) return error.AmplificationLimit;
+    var payload: [9]u8 = undefined;
+    const len = try FrameWriter.writePathChallenge(&payload, data);
+    const slot = try self.reserveSpaceFor(.app, false);
+    const tx_pn = self.app_space.next_tx_pn;
+    slot.len = self.protectApp(tx_pn, payload[0..len], slot.data[0..]) catch |err| {
+        self.rollbackPendingTxSlot();
+        return err;
+    };
+    slot.pn = tx_pn;
+    slot.tracked = true;
+    slot.pto_probe = false;
+    slot.space = .app;
+    slot.dst_addr = dst;
+    if (dst) |d| self.noteCandidateBytesSent(d, slot.len);
+    self.app_space.next_tx_pn += 1;
+}
+
+/// 校验 PATH_RESPONSE 是否匹配任一 outstanding PATH_CHALLENGE（主路径或并发候选）。
+/// 返回 true 表示本次路径校验成功；匹配的候选晋升为首选路径。
+pub fn onPathResponse(self: anytype, data: [8]u8) bool {
+    if (self.path_challenge) |expected| {
+        if (std.mem.eql(u8, &expected, &data)) {
+            if (self.candidate_addr) |candidate| {
+                self.promoteCandidate(candidate);
+            } else {
+                self.path_challenge = null;
+                self.path_validated = true;
+            }
+            return true;
+        }
+    }
+    for (self.extra_candidates) |slot| {
+        if (slot) |extra| {
+            if (extra.challenge) |expected| {
+                if (std.mem.eql(u8, &expected, &data)) {
+                    self.promoteCandidate(extra.addr);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 pub fn processPeerUniStream(self: anytype, id: i64, stream: *Stream) !void {

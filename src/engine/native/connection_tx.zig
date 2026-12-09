@@ -61,6 +61,7 @@ pub fn postTxFlush(self: anytype) void {
     if (self.gate.state == .established) self.queueAppAck() catch {
         swallowed.note(.ack_queue);
     };
+    if (self.gate.state == .established) _ = self.queueMtuProbe(self.last_activity_ts);
 }
 
 /// 确认消费队首数据报并立即冲刷（单包调用语义，兼容单包驱动与测试）

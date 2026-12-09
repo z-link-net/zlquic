@@ -228,6 +228,20 @@ pub const FrameWriter = struct {
         return 1;
     }
 
+    pub inline fn writePathChallenge(out: []u8, data: [8]u8) !usize {
+        if (out.len < 9) return error.BufferTooShort;
+        out[0] = @intFromEnum(FrameType.path_challenge);
+        @memcpy(out[1..9], &data);
+        return 9;
+    }
+
+    pub inline fn writePathResponse(out: []u8, data: [8]u8) !usize {
+        if (out.len < 9) return error.BufferTooShort;
+        out[0] = @intFromEnum(FrameType.path_response);
+        @memcpy(out[1..9], &data);
+        return 9;
+    }
+
     pub inline fn writeAck(out: []u8, largest_acked: u64, ack_delay: u64, first_range: u64) !usize {
         return writeAckRanges(out, largest_acked, ack_delay, first_range, &.{});
     }
@@ -571,6 +585,15 @@ pub const FrameIterator = struct {
                 self.pos += sequence.len;
                 return Frame{ .retire_connection_id = sequence.val };
             },
+            .path_challenge, .path_response => {
+                if (self.payload.len - self.pos < 8) return error.BufferTooShort;
+                const token = self.payload[self.pos..][0..8].*;
+                self.pos += 8;
+                return if (ft_val == @intFromEnum(FrameType.path_challenge))
+                    Frame{ .path_challenge = token }
+                else
+                    Frame{ .path_response = token };
+            },
             .connection_close_quic, .connection_close_app => {
                 const is_app = (ft_val == @intFromEnum(FrameType.connection_close_app));
                 const err_res = try VarInt.decode(self.payload[self.pos..]);
@@ -784,4 +807,24 @@ test "frame: MAX_DATA MAX_STREAM_DATA and MAX_STREAMS roundtrip and limits" {
     _ = try VarInt.encode((1 << 60) + 1, malformed[1..]);
     iter = FrameIterator.init(&malformed);
     try testing.expectError(error.InvalidStreamLimit, iter.next());
+}
+
+test "frame: PATH_CHALLENGE / PATH_RESPONSE roundtrip preserves the 8-byte token" {
+    const testing = std.testing;
+    const challenge = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const response = [8]u8{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    var buf: [32]u8 = undefined;
+    var pos: usize = 0;
+    pos += try FrameWriter.writePathChallenge(buf[pos..], challenge);
+    pos += try FrameWriter.writePathResponse(buf[pos..], response);
+
+    var iter = FrameIterator.init(buf[0..pos]);
+    const f1 = (try iter.next()).?;
+    try testing.expectEqualSlices(u8, &challenge, &f1.path_challenge);
+    const f2 = (try iter.next()).?;
+    try testing.expectEqualSlices(u8, &response, &f2.path_response);
+    try testing.expectEqual(@as(?Frame, null), try iter.next());
+
+    // 缓冲区不足必须拒绝而不是写出半个 token。
+    try testing.expectError(error.BufferTooShort, FrameWriter.writePathResponse(buf[0..8], response));
 }

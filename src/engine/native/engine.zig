@@ -332,7 +332,20 @@ pub const NativeQuicEngine = struct {
                 const dcid = trait.ConnectionId.init(dcid_slice);
 
                 if (self.connections.get(dcid)) |conn| {
-                    if (!conn.matchesDatagram(dgram)) continue;
+                    if (!conn.matchesDatagram(dgram)) {
+                        // RFC 9000 §9：CID 命中但地址变化。候选路径只处理
+                        // PATH_CHALLENGE/PATH_RESPONSE；未知地址先发起校验，
+                        // 校验成功前不处理应用数据。
+                        if (conn.isCandidateDatagram(dgram)) {
+                            conn.ingestValidationDatagramFrom(NativeConnection.datagramAddr(dgram), dgram.data, now_ts) catch |err| {
+                                std.log.warn("ingestValidationDatagram failed: {}", .{err});
+                            };
+                            if (conn.gate.tx_count > 0) self.markTxPending(conn);
+                        } else if (conn.startMigrationFromDatagram(dgram, now_ts)) {
+                            if (conn.gate.tx_count > 0) self.markTxPending(conn);
+                        }
+                        continue;
+                    }
                     if (!conn.appKeysReady()) {
                         conn.bufferEarlyPacket(dgram.data) catch {
                             swallowed.note(.early_pkt);
@@ -501,7 +514,7 @@ pub const NativeQuicEngine = struct {
                 if (pkt.len == 0 or pkt.len > slot.data.len) break;
                 @memcpy(slot.data[0..pkt.len], pkt.data[0..pkt.len]);
                 slot.len = pkt.len;
-                slot.dst_addr = conn.remote_addr;
+                slot.dst_addr = pkt.dst_addr orelse conn.remote_addr;
                 offered_bytes +|= pkt.len;
                 self.tx_offered[out_count] = conn;
                 var pkts_in_dgram: u8 = 1;

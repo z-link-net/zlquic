@@ -68,6 +68,9 @@ pub const PendingTxPacket = struct {
     pto_probe: bool = false,
     response_fin: bool = false,
     ack_eliciting: bool = true,
+    /// 迁移校验时显式指定目标地址（PATH_CHALLENGE/PATH_RESPONSE）；为空则用
+    /// `NativeConnection.remote_addr`。
+    dst_addr: ?RemoteAddr = null,
     data: [1500]u8 = undefined,
 
     pub fn slice(self: *const PendingTxPacket) []const u8 {
