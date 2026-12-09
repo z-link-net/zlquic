@@ -1,4 +1,4 @@
-// engine/native/engine.zig
+//! Native QUIC 传输引擎。
 // Native QUIC 传输引擎（纯 Zig 实现，零 C 依赖）
 //
 // 架构职责：
@@ -112,8 +112,8 @@ pub const NativeQuicEngine = struct {
     connections: std.HashMap(trait.ConnectionId, *NativeConnection, trait.ConnectionIdContext, std.hash_map.default_max_load_percentage),
     active_conns: std.ArrayListUnmanaged(*NativeConnection) = .{ .items = &.{}, .capacity = 0 },
     tx_pending_conns: std.ArrayListUnmanaged(*NativeConnection) = .{ .items = &.{}, .capacity = 0 },
-    // pollTransmit borrows queued packets until onTxCommitted reports the
-    // accepted prefix. Keep the connection for each offered datagram.
+    // pollTransmit 会借用已入队报文，直到 onTxCommitted 报告
+    // 已接受的报文前缀。为每个提交的数据报保留连接。
     tx_offered: [256]*NativeConnection = undefined,
     tx_offered_pkts: [256]u8 = undefined,
     tx_offered_count: usize = 0,
@@ -251,8 +251,8 @@ pub const NativeQuicEngine = struct {
 
     fn v2IngestBatch(ctx: *anyopaque, dgrams: []const trans_p.UdpDatagram, now_ts: u64) anyerror!u32 {
         const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
-        // The caller must resolve the offered TX prefix before an RX callback
-        // can close/drain and invalidate the queued packets being offered.
+        // 调用方必须先解决已提供的 TX 前缀，RX 回调
+        // 才可关闭/排空并使正在提供的入队报文失效。
         if (self.tx_offered_count != 0) return error.PendingTransmitCommit;
         self.cached_ts = now_ts;
         var processed: u32 = 0;
@@ -286,13 +286,13 @@ pub const NativeQuicEngine = struct {
                     new_conn.config = self.config;
                     new_conn.h3_tpl = &self.h3_tpl;
                     new_conn.raw_stream_sink = self.raw_stream_sink;
-                    // Seed RFC 9000 §4.6 runtime stream credit from the advertised
-                    // transport params so completed streams can re-open the window.
+                    // 从已通告的传输参数播种 RFC 9000 §4.6 运行时流额度，
+                    // 使完成的流能够重新打开窗口。
                     const h3_limits = transport_params.nativeStreamLimits(self.config);
                     new_conn.max_streams_sent_bidi = h3_limits.bidi;
                     new_conn.max_streams_sent_uni = h3_limits.uni;
 
-                    // Reserve all registry capacity before publishing ownership.
+                    // 在发布所有权前预留全部注册表容量。
                     errdefer new_conn.deinit();
                     try self.connections.ensureUnusedCapacity(2);
                     try self.active_conns.ensureUnusedCapacity(self.allocator, 1);
@@ -324,7 +324,7 @@ pub const NativeQuicEngine = struct {
                     processed += 1;
                 }
             } else {
-                // Short Header
+                // 短头
                 if (dgram.data.len <= self.config.max_connection_id_length) {
                     continue;
                 }
@@ -510,7 +510,7 @@ pub const NativeQuicEngine = struct {
                     break;
                 }
                 const slot = &out_dgrams[out_count];
-                // UDP datagrams must never be silently truncated.
+                // UDP 数据报绝不能被静默截断。
                 if (pkt.len == 0 or pkt.len > slot.data.len) break;
                 @memcpy(slot.data[0..pkt.len], pkt.data[0..pkt.len]);
                 slot.len = pkt.len;
@@ -519,7 +519,7 @@ pub const NativeQuicEngine = struct {
                 self.tx_offered[out_count] = conn;
                 var pkts_in_dgram: u8 = 1;
 
-                // P2-opt: QUIC Packet Coalescing (RFC 9000 §12.2 / §14.1)
+                // P2-opt：QUIC Packet Coalescing（RFC 9000 §12.2 / §14.1）
                 // 若当前报文带有 Long Header（含 Length 字段），且同一个连接后续还有待发报文，
                 // 在不超过 MTU (1472 / slot.data.len) 的前提下拼接输出为同一个 UDP 数据报。
                 var has_initial = (pkt.space == .initial);
@@ -568,8 +568,8 @@ pub const NativeQuicEngine = struct {
         }
         self.tx_pending_conns.items.len = write_idx;
         self.tx_offered_count = out_count;
-        // Count only eligible polls. read_idx excludes the unvisited suffix
-        // preserved after filling the caller's output batch.
+        // 只统计符合条件的轮询。read_idx 不包含填充
+        // 调用方输出批次后保留的未访问后缀。
         _ = g_tx_poll_calls.fetchAdd(1, .monotonic);
         _ = g_tx_polled_connections.fetchAdd(read_idx, .monotonic);
         if (out_count == 0) _ = g_tx_poll_empty.fetchAdd(1, .monotonic);
@@ -639,9 +639,9 @@ pub const NativeQuicEngine = struct {
         self.beginDrain();
     }
 
-    // ========================================================================
+    // ============================================================================
     // 高层工作线程便捷方法（对齐 Worker.zig 鸭子类型，支持零感知接入）
-    // ========================================================================
+    // ============================================================================
 
     pub fn markTxPending(self: *NativeQuicEngine, conn: *NativeConnection) void {
         if (conn.gate.in_tx_pending) return;
@@ -675,8 +675,8 @@ pub const NativeQuicEngine = struct {
         return self.earliest_expiry;
     }
 
-    // The configured handshake lifetime bounds unauthenticated allocation even when
-    // idle timeout is disabled or a peer keeps sending handshake packets.
+    // 即使空闲超时被禁用或对端持续发送握手包，
+    // 配置的握手生命周期仍限制未认证分配。
     pub fn connectionDeadline(self: *const NativeQuicEngine, conn: *const NativeConnection) u64 {
         var deadline: u64 = std.math.maxInt(u64);
         if (conn.gate.state == .initial or conn.gate.state == .handshaking) {
@@ -719,8 +719,8 @@ pub const NativeQuicEngine = struct {
             }
             if (conn.draining_deadline) |dl| {
                 if (now_ts >= dl) {
-                    // A borrowed poll result must be committed (possibly with
-                    // zero accepted) before its connection can be reclaimed.
+                    // 借用的轮询结果必须先提交（可接受零个），
+                    // 其连接才能被回收。
                     if (std.mem.indexOfScalar(*NativeConnection, self.tx_offered[0..self.tx_offered_count], conn) != null) {
                         next_earliest = @min(next_earliest, dl);
                         i += 1;

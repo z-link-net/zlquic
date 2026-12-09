@@ -10,7 +10,7 @@ const tp = @import("../../tls_provider.zig");
 
 const LevelCrypto = crypto.LevelCrypto;
 
-/// Install client-side Handshake encryption/decryption keys after ServerHello.
+/// 在 ServerHello 之后安装客户端握手级加解密密钥。
 pub fn installHandshakeKeys(
     self: anytype,
     rx_key: [16]u8,
@@ -32,7 +32,7 @@ pub fn installHandshakeKeys(
     self.handshake_space.crypto_keys = keys;
 }
 
-/// Install client-side 1-RTT application keys and transition connection to established.
+/// 安装客户端 1-RTT 应用密钥并将连接切换为已建立。
 pub fn installAppKeys(
     self: anytype,
     rx_secret: [32]u8,

@@ -1,4 +1,4 @@
-// Native QUIC engine tests, split out of engine.zig to keep files under the size ratchet.
+//! Native QUIC 引擎单元测试。
 const std = @import("std");
 const trait = @import("../trait.zig");
 const packet = @import("packet.zig");
@@ -164,7 +164,7 @@ test "engine: pollTransmit bounds established app batch by congestion window" {
     var out: [4]trait.TransmitDatagram = undefined;
     for (&out, 0..) |*slot, i| slot.* = .{ .data = &buffers[i], .dst_addr = .{} };
 
-    // 1200 + 1200 fits, a second packet would exceed the window.
+    // 1200 + 1200 可容纳，第二个报文就会超出窗口。
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, 1_000_000_000));
 }
 

@@ -1,4 +1,4 @@
-// http3/qpack_dyn.zig
+//! QPACK 动态表状态机。
 // QPACK 动态表状态机（RFC 9204 §2-4）
 //
 // 职责：
@@ -44,9 +44,9 @@ pub const DynTable = struct {
     insert_count: u64 = 0,
     /// 当前表内字节数（含开销）
     current_size: u32 = 0,
-    /// Current capacity, changed by encoder instructions.
+    /// 当前容量，可由编码器指令改变。
     max_capacity: u32 = DEFAULT_MAX_TABLE_CAPACITY,
-    /// Maximum advertised to the peer via SETTINGS, independent of current capacity.
+    /// 通过 SETTINGS 向对端通告的最大值，与当前容量无关。
     allowed_capacity: u32 = DEFAULT_MAX_TABLE_CAPACITY,
     /// 已驱逐条目数（P2-2: 用于计算实际有效表长）
     drained_count: u64 = 0,
@@ -64,7 +64,7 @@ pub const DynTable = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Create a table with the capacity advertised by the local endpoint.
+    /// 使用本端通告的容量创建表。
     pub fn initWithLimit(allocator: std.mem.Allocator, limit: u32) DynTable {
         return .{ .allocator = allocator, .allowed_capacity = limit, .max_capacity = 0 };
     }
@@ -83,7 +83,7 @@ pub const DynTable = struct {
         while (pos < data.len) {
             const b = data[pos];
             if ((b & 0x80) != 0) {
-                // 1xxxxxxx: Insert With Name Reference (RFC 9204 §4.3.2)
+                // 1xxxxxxx：Insert With Name Reference（RFC 9204 §4.3.2）
                 const is_static = (b & 0x40) != 0;
                 const name_idx_int = try decodePrefixedInteger(data, pos, 6);
                 pos = name_idx_int.next;
@@ -100,7 +100,7 @@ pub const DynTable = struct {
                 pos = val_str.next;
                 try self.insert(name, val_str.bytes);
             } else if ((b & 0xc0) == 0x40) {
-                // 01xxxxxx: Insert With Literal Name (RFC 9204 §4.3.3)
+                // 01xxxxxx：Insert With Literal Name（RFC 9204 §4.3.3）
                 // 首字节: 01H + 5-bit Name Length
                 const name_str = try decodePrefixedString(data, pos, 5, self.allocator, &self.allocated);
                 pos = name_str.next;
@@ -109,14 +109,14 @@ pub const DynTable = struct {
                 pos = val_str.next;
                 try self.insert(name_str.bytes, val_str.bytes);
             } else if ((b & 0xe0) == 0x20) {
-                // 001xxxxx: Set Dynamic Table Capacity (RFC 9204 §4.3.1)
+                // 001xxxxx：Set Dynamic Table Capacity（RFC 9204 §4.3.1）
                 const cap_int = try decodePrefixedInteger(data, pos, 5);
                 pos = cap_int.next;
                 if (cap_int.value > self.allowed_capacity) return error.QpackCapacityExceeded;
                 self.max_capacity = @intCast(cap_int.value);
                 self.evict();
             } else if ((b & 0xe0) == 0x00) {
-                // 000xxxxx: Duplicate (RFC 9204 §4.3.4)
+                // 000xxxxx：Duplicate（RFC 9204 §4.3.4）
                 // 格式: 000 + 5-bit Duplicate Index
                 const dup_idx_int = try decodePrefixedInteger(data, pos, 5);
                 pos = dup_idx_int.next;
@@ -186,8 +186,8 @@ pub const DynTable = struct {
         return entry;
     }
 
-    /// Decode the wire-encoded count only; reconstructing the Required Insert
-    /// Count also needs table capacity and the total number of inserts.
+    /// 只解码线缆编码的计数；重建 Required Insert
+    /// Count 还需要表容量和总插入次数。
     /// RFC 9204 §4.5.1
     pub fn decodeRequiredInsertCount(data: []const u8) !struct { ric: u64, next: usize } {
         if (data.len < 2) return error.IncompleteHeaderBlock;
@@ -210,7 +210,9 @@ pub const DynTable = struct {
     }
 };
 
-// --- 变长整数解码（RFC 9204 §4.1.1）---
+// ============================================================================
+// 变长整数解码（RFC 9204 §4.1.1）
+// ============================================================================
 
 const PrefixedInteger = struct { value: usize, next: usize };
 
@@ -313,7 +315,7 @@ test "qpack_dyn: DynTable eviction on capacity exceeded" {
 test "qpack_dyn: DynTable feedEncoderStream with literal name insert" {
     var dt = DynTable.init(std.testing.allocator);
     defer dt.deinit();
-    // RFC 9204 §4.3.3: 01H + 5-bit Name Length (010_00001 = 0x41) + name "x" + 00000001 (0x01) + value "y"
+    // RFC 9204 §4.3.3：01H + 5 位名称长度（010_00001 = 0x41）+ 名称 "x" + 00000001（0x01）+ 值 "y"
     const instr = [_]u8{ 0x41, 'x', 0x01, 'y' };
     const consumed = try dt.feedEncoderStream(&instr);
     try std.testing.expectEqual(@as(usize, 4), consumed);
@@ -328,7 +330,7 @@ test "qpack_dyn: DynTable feedEncoderStream duplicate instruction" {
     defer dt.deinit();
     try dt.insert("host", "example.com");
 
-    // RFC 9204 §4.3.4: Duplicate index 0 (000_00000 = 0x00)
+    // RFC 9204 §4.3.4：Duplicate 索引 0（000_00000 = 0x00）
     const instr0 = [_]u8{0x00};
     const c0 = try dt.feedEncoderStream(&instr0);
     try std.testing.expectEqual(@as(usize, 1), c0);
@@ -337,7 +339,7 @@ test "qpack_dyn: DynTable feedEncoderStream duplicate instruction" {
     try std.testing.expectEqualStrings("host", e0.name);
     try std.testing.expectEqualStrings("example.com", e0.value);
 
-    // Duplicate index 1 (000_00001 = 0x01)
+    // Duplicate 索引 1（000_00001 = 0x01）
     const instr1 = [_]u8{0x01};
     const c1 = try dt.feedEncoderStream(&instr1);
     try std.testing.expectEqual(@as(usize, 1), c1);
@@ -355,7 +357,7 @@ test "qpack_dyn: encoder capacity respects advertised limit without narrowing ov
     try testing.expectError(error.QpackCapacityExceeded, dt.feedEncoderStream(&.{ 0x3f, 34 }));
     try testing.expectEqual(@as(u32, 64), dt.max_capacity);
     try testing.expect(dt.lookup(0) != null);
-    // 31 + 2^32, representable on 64-bit hosts but not in u32.
+    // 31 + 2^32，在 64 位主机可表示，但 u32 不可表示。
     try testing.expectError(error.QpackCapacityExceeded, dt.feedEncoderStream(&.{ 0x3f, 0x80, 0x80, 0x80, 0x80, 0x10 }));
     try testing.expectEqual(@as(u32, 64), dt.max_capacity);
     _ = try dt.feedEncoderStream(&.{0x20});

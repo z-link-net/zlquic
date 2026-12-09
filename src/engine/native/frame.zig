@@ -1,4 +1,4 @@
-// engine/native/frame.zig
+//! RFC 9000 第 19 章 QUIC 帧编解码。
 // RFC 9000 第 19 章 QUIC 帧编解码器
 //
 // 职责：
@@ -48,7 +48,7 @@ pub const AckRange = struct {
 };
 pub const MAX_ACK_RANGES: usize = 32;
 
-/// P0-opt: 接收包号区间跟踪器。旧实现只记 largest_rx_pn，出向 ACK 恒为
+/// 接收包号区间跟踪器。旧实现只记 largest_rx_pn，出向 ACK 恒为（P0-opt）
 /// `writeAck(largest,0,0)`——一旦乱序/丢包，低于 largest 的已收包无法被确认，
 /// 对端会白白重传。这里维护至多 MAX_ACK_RANGES 个「互不相邻」的闭区间（升序），
 /// 生成带 gap 的完整 ACK。区间满时丢弃最小的区间（等价于暂不确认，对端重传即可，
@@ -342,7 +342,7 @@ pub const FrameWriter = struct {
     }
 
     pub fn writeMaxStreams(out: []u8, is_bidi: bool, limit: u64) !usize {
-        // RFC 9000 §19.11: stream count is limited to 2^60.
+        // RFC 9000 §19.11：流数量限制为 2^60。
         if (limit > (1 << 60)) return error.InvalidStreamLimit;
         if (out.len < 1) return error.BufferTooShort;
         out[0] = @intCast(@intFromEnum(if (is_bidi) FrameType.max_streams_bidi else FrameType.max_streams_uni));

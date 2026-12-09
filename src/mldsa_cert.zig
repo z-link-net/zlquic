@@ -1,3 +1,4 @@
+//! ML-DSA-65 证书编解码与校验。
 const std = @import("std");
 const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
 

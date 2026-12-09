@@ -1,4 +1,4 @@
-//! Response queuing, connection close, and stream reclaim sweeping for the native QUIC connection.
+//! Native QUIC 连接的响应入队、连接关闭与流回收清扫。
 const std = @import("std");
 const congestion = @import("congestion.zig");
 const crypto = @import("crypto.zig");
@@ -24,7 +24,7 @@ pub fn queueResponse(self: anytype, stream_id: i64, bytes: []const u8) !void {
     // 提前发完会标记回收并在包末 sweep 后造成悬挂引用；由 ingestDatagram 包末统一 flush。
 }
 
-/// P1-opt: 接管「已拥有」的响应字节并入队（调用方经 ArrayList.toOwnedSlice 取得，
+/// 接管「已拥有」的响应字节并入队（调用方经 ArrayList.toOwnedSlice 取得，（P1-opt）
 /// 恰好 len 尺寸、由 self.allocator 分配），省去对整段响应的一次 dupe 拷贝。
 /// 无论成功或失败都接管 `owned`：失败路径就地释放，成功路径交由 pending_responses 回收。
 pub fn queueResponseOwned(self: anytype, stream_id: i64, owned: []u8) !void {
@@ -44,7 +44,7 @@ pub fn queueResponseOwned(self: anytype, stream_id: i64, owned: []u8) !void {
     self.pending_response_bytes += owned.len;
 }
 
-/// P0-opt: 静态预编码模板零拷贝入队（直接借用静态切片，零分配、零拷贝）
+/// 静态预编码模板零拷贝入队（直接借用静态切片，零分配、零拷贝）（P0-opt）
 pub fn queueResponseStatic(self: anytype, stream_id: i64, bytes: []const u8) !void {
     if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
     const gop = try self.pending_responses.getOrPut(self.allocator, stream_id);
@@ -116,8 +116,8 @@ pub fn flushResponses(self: anytype) void {
         }
     }
     self.pending_responses.len = w_idx;
-    // This producer explicitly handed all response bytes to the transport.
-    // A flow-controlled or otherwise blocked response remains in the queue.
+    // 该生产者已把所有响应字节显式交给传输层。
+    // 受流控或其他阻塞的响应仍留在队列中。
     self.response_producer_drained = w_idx == 0 and congestion.CongestionController.isBbrFamily(self.congestion_ctrl.algo);
 }
 
@@ -191,7 +191,7 @@ pub fn sweepReclaimableStreams(self: anytype) void {
         // 对端 FIN 晚于响应发完的流，留待后续 sweep 再检查。
         if (!st.fin_received) continue;
         const final_size = st.rx_final_size orelse continue;
-        // If allocation fails, retain the original stream and retry later.
+        // 若分配失败，则保留原流并稍后重试。
         self.reclaimed_streams.put(self.allocator, stream_id, final_size) catch continue;
         _ = self.streams.fetchRemove(stream_id);
         // Stream.deinit 内部已自行 allocator.destroy(self)，通过 releaseStream 归还对象池或释放。

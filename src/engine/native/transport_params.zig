@@ -1,12 +1,12 @@
-// QUIC v1 transport parameters (RFC 9000 section 18). This module encodes the
-// extension body, not the TLS extension header. All CIDs are copied by value.
+//! QUIC v1 传输参数（RFC 9000 第 18 章）编解码。
+// 本模块编码扩展体，而不是 TLS 扩展头。所有 CID 均按值复制。
 const std = @import("std");
 const packet = @import("packet.zig");
 const ConnectionId = @import("../trait.zig").ConnectionId;
 const QuicConfig = @import("../../config.zig").QuicConfig;
 const VarInt = packet.VarInt;
 
-/// The native receive path enforces these fixed initial flow-control windows.
+/// 原生接收路径强制执行这些固定的初始流控窗口。
 pub const native_max_retained_streams: u64 = 65536;
 pub fn nativeStreamLimits(cfg: QuicConfig) struct { bidi: u64, uni: u64 } {
     const uni = @min(cfg.max_streams_uni, 64);
@@ -90,10 +90,10 @@ fn appendInt(out: []u8, pos: *usize, id: Id, value: u64) !void {
     try appendRaw(out, pos, @intFromEnum(id), buf[0..len]);
 }
 
-/// `original_dcid` is the DCID of the first client Initial; `initial_scid` is
-/// the SCID in the first server Initial. Pass retry_scid only after a Retry.
-/// The returned slice borrows `out` and must remain valid until the TLS provider
-/// has consumed processClientHello's input.
+/// `original_dcid` 是首个客户端 Initial 的 DCID；`initial_scid` 是
+/// 首个服务端 Initial 中的 SCID。仅在 Retry 之后才传入 retry_scid。
+/// 返回切片借用 `out`，必须保持有效，直到 TLS 提供者
+/// 消费完 processClientHello 的输入。
 pub fn encodeServer(out: []u8, cfg: QuicConfig, original_dcid: ConnectionId, initial_scid: ConnectionId, retry_scid: ?ConnectionId) ![]const u8 {
     return encodeServerImpl(out, cfg, original_dcid, initial_scid, retry_scid, null);
 }
@@ -107,7 +107,7 @@ fn encodeServerImpl(out: []u8, cfg: QuicConfig, original_dcid: ConnectionId, ini
     try cfg.validate();
     if (original_dcid.len < 8 or original_dcid.len > 20 or initial_scid.len == 0 or initial_scid.len > 20) return error.InvalidConnectionId;
     if (retry_scid) |cid| if (cid.len == 0 or cid.len > 20) return error.InvalidConnectionId;
-    // RFC 9000: these must fit their transport-parameter bounds.
+    // RFC 9000：这些值必须落在各自的传输参数边界内。
     if (cfg.max_ack_delay_ms > 16383 or cfg.max_streams_bidi > (1 << 60) or cfg.max_streams_uni > (1 << 60)) return error.InvalidConfig;
     var pos: usize = 0;
     try appendRaw(out, &pos, @intFromEnum(Id.original_dcid), original_dcid.slice());
@@ -135,7 +135,7 @@ fn encodeServerImpl(out: []u8, cfg: QuicConfig, original_dcid: ConnectionId, ini
 }
 
 /// 编码 preferred_address 参数值：IPv4 addr/port、IPv6 addr/port、CID len+CID、
-/// stateless reset token（RFC 9000 §18.2）。
+/// 无状态重置令牌（stateless reset token，RFC 9000 §18.2）。
 fn appendPreferred(out: []u8, pos: *usize, pa: PreferredAddress) !void {
     if (pa.cid.len > 20) return error.InvalidConnectionId;
     var value: [41 + 20]u8 = undefined;
@@ -175,7 +175,7 @@ fn decodePreferred(value: []const u8) !PreferredAddress {
     return pa;
 }
 
-/// Encode client-side QUIC transport parameters (RFC 9000 §18.2).
+/// 编码客户端 QUIC 传输参数（RFC 9000 §18.2）。
 pub fn encodeClient(out: []u8, cfg: QuicConfig, initial_scid: ConnectionId) ![]const u8 {
     try cfg.validate();
     if (initial_scid.len > 20) return error.InvalidConnectionId;
@@ -213,8 +213,8 @@ fn readInt(bytes: []const u8) !u64 {
     return val;
 }
 
-/// Decoded CIDs are owned values; the result does not borrow `bytes`.
-/// `expected_initial_scid` is the SCID in the client's first Initial.
+/// 解码得到的 CID 是自有值；结果不借用 `bytes`。
+/// `expected_initial_scid` 是客户端首个 Initial 中的 SCID。
 pub fn decodeClient(allocator: std.mem.Allocator, bytes: []const u8, expected_initial_scid: ConnectionId) !ClientParams {
     if (expected_initial_scid.len > 20) return error.InvalidConnectionId;
     var seen = std.AutoHashMap(u64, void).init(allocator);
@@ -253,7 +253,7 @@ pub fn decodeClient(allocator: std.mem.Allocator, bytes: []const u8, expected_in
                 result.disable_active_migration = true;
             },
             .active_connection_id_limit => result.active_connection_id_limit = try readInt(value),
-            else => {}, // Unknown/GREASE parameters are ignored after duplicate check.
+            else => {}, // 重复检查后忽略未知/GREASE 参数。
         }
     }
     if (!have_scid or !result.initial_source_connection_id.eql(expected_initial_scid)) return error.InvalidInitialSourceConnectionId;
@@ -261,7 +261,7 @@ pub fn decodeClient(allocator: std.mem.Allocator, bytes: []const u8, expected_in
     return result;
 }
 
-/// Decode server-side QUIC transport parameters received in EncryptedExtensions.
+/// 解码 EncryptedExtensions 中收到的服务端 QUIC 传输参数。
 pub fn decodeServer(allocator: std.mem.Allocator, bytes: []const u8) !ClientParams {
     var seen = std.AutoHashMap(u64, void).init(allocator);
     defer seen.deinit();

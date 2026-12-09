@@ -1,4 +1,4 @@
-// tools/native_quic_bench.zig
+//! Native QUIC 原生引擎性能基准。
 // Native QUIC 纯 Zig 原生引擎性能基准测试与高并发压力测试套件
 //
 // 压测场景设计：

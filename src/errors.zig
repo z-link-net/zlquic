@@ -1,4 +1,4 @@
-// errors.zig
+//! QUIC 错误码统一枚举。
 // QUIC 错误码统一枚举（RFC 9000 §20.1 + RFC 9114 §8.1）
 //
 // 将分散在各模块中的 ad-hoc error 定义统一到一个公共枚举，
@@ -7,7 +7,9 @@
 const std = @import("std");
 
 pub const QuicError = enum(u64) {
-    // --- 传输层错误（RFC 9000 §20.1）---
+    // ============================================================================
+    // 传输层错误（RFC 9000 §20.1）
+    // ============================================================================
     no_error = 0x0,
     internal_error = 0x1,
     connection_refused = 0x2,
@@ -25,14 +27,18 @@ pub const QuicError = enum(u64) {
     aead_limit_reached = 0xf,
     no_viable_path = 0x10,
 
-    // --- CRYPTO 错误（RFC 9001 §4.8，0x0100-0x01FF）---
+    // ============================================================================
+    // CRYPTO 错误（RFC 9001 §4.8，0x0100-0x01FF）
+    // ============================================================================
     // CRYPTO 错误的底层值是 TLS alert code + 0x0100
     // 实际 alert code 范围 0x0100-0x01FF，这里仅定义一个泛型
     crypto_error_tls_alert = 0x01FF, // 占位值，实际使用 alert_code | 0x0100
 
-    // --- HTTP/3 错误（RFC 9114 §8.1，0x0100-0x0110）---
+    // ============================================================================
+    // HTTP/3 错误（RFC 9114 §8.1，0x0100-0x0110）
+    // ============================================================================
     // HTTP/3 错误码在 APPLICATION_CLOSE 帧中传输
-    h3_no_error = 0x100, // RFC 9114: H3_NO_ERROR
+    h3_no_error = 0x100, // RFC 9114：H3_NO_ERROR
     h3_general_protocol_error = 0x101,
     h3_internal_error = 0x0102,
     h3_stream_creation_error = 0x0103,
@@ -50,7 +56,9 @@ pub const QuicError = enum(u64) {
     h3_connect_error = 0x010f,
     h3_version_fallback = 0x0110,
 
-    // --- QPACK 错误（RFC 9204 §4.1.1，0x0200-0x020F）---
+    // ============================================================================
+    // QPACK 错误（RFC 9204 §4.1.1，0x0200-0x020F）
+    // ============================================================================
     qpack_decompression_failed = 0x0200,
     qpack_encoder_stream_error = 0x0201,
     qpack_decoder_stream_error = 0x0202,

@@ -1,3 +1,4 @@
+//! zlquic 运行时配置。
 const std = @import("std");
 
 pub const QuicConfig = struct {
@@ -58,9 +59,9 @@ pub const QuicConfig = struct {
     /// 默认关闭：开启后 ngtcp2 会发出更大探测包，需配合链路实际 MTU 评估后再放开。
     enable_pmtud: bool = false,
 
-    // P3-15: Stateless Reset (RFC 9000 §10.3) & Connection Migration (§9)
+    // P3-15：Stateless Reset（RFC 9000 §10.3）与 Connection Migration（§9）
     /// 启用 Stateless Reset：本端发放 token 写入 TP，并对无法关联的报文回注
-    /// Stateless Reset（engine.reset_registry + buildStatelessReset）。
+    /// 无状态重置（engine.reset_registry + buildStatelessReset）。
     enable_stateless_reset: bool = true,
     /// 启用连接迁移（RFC 9000 §9）：接线到 params.disable_active_migration（取反）。
     enable_connection_migration: bool = true,

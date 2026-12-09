@@ -1,4 +1,4 @@
-// engine/ngtcp2/engine_test.zig
+//! ngtcp2 引擎单元测试。
 // engine.zig 的单元测试聚合；从 engine.zig 逐字迁出。
 const std = @import("std");
 const binding = @import("binding.zig");
@@ -34,7 +34,9 @@ test "engine: applyConfig 把 QuicConfig 逐项接线到 ngtcp2 settings 与 tra
     const token = [_]u8{0xAB} ** c.NGTCP2_STATELESS_RESET_TOKENLEN;
     applyConfig(cfg, &settings, &params, token);
 
-    // ---- settings ----
+    // ============================================================================
+    // 设置
+    // ============================================================================
     try std.testing.expectEqual(cfg.handshake_timeout_ms * std.time.ns_per_ms, settings.handshake_timeout);
     try std.testing.expectEqual(cfg.initial_rtt_ms * std.time.ns_per_ms, settings.initial_rtt);
     try std.testing.expectEqual(cfg.ack_frequency, settings.ack_thresh);
@@ -45,7 +47,9 @@ test "engine: applyConfig 把 QuicConfig 逐项接线到 ngtcp2 settings 与 tra
     try std.testing.expectEqual(@as(u8, 0), settings.no_pmtud);
     try std.testing.expectEqual(@as(usize, PMTUD_PROBE_SIZES.len), settings.pmtud_probeslen);
 
-    // ---- transport parameters ----
+    // ============================================================================
+    // 传输参数
+    // ============================================================================
     try std.testing.expectEqual(cfg.max_streams_bidi, params.initial_max_streams_bidi);
     try std.testing.expectEqual(cfg.max_streams_uni, params.initial_max_streams_uni);
     try std.testing.expectEqual(cfg.initial_max_stream_data_bidi_local, params.initial_max_stream_data_bidi_local);

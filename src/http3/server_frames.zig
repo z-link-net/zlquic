@@ -1,4 +1,4 @@
-// http3/server_frames.zig
+//! HTTP/3 低层帧、varint 与 SETTINGS 编解码。
 // RFC 9114 HTTP/3 低层帧、varint 与 SETTINGS 编解码
 const std = @import("std");
 const qpack = @import("qpack.zig");

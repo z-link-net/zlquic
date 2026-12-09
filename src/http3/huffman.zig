@@ -1,4 +1,4 @@
-// http3/huffman.zig
+//! RFC 7541/9204 Huffman 静态解码器。
 // RFC 7541 / RFC 9204 规范 Huffman 静态解码器
 // 采用 Comptime 预构建紧凑二叉 Trie 树，零动态内存分配，微秒级高效解码
 const std = @import("std");

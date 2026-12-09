@@ -1,4 +1,4 @@
-// engine/native/recovery.zig
+//! RFC 9002 丢包检测与 RTT 估算。
 // RFC 9002 QUIC 丢包检测与 RTT 估算器
 //
 // 职责：
@@ -20,8 +20,8 @@ pub const AckIntervals = struct {
     }
 };
 
-/// Decode and validate every interval before mutating recovery state. This does
-/// not prove that the packet numbers were sent; callers must check that too.
+/// 在修改恢复状态前解码并校验每个区间。这并不
+/// 证明这些包号确实已发送；调用方仍须检查。
 pub fn decodeAckRanges(ack: frame.Frame.AckFrame) !AckIntervals {
     if (ack.first_ack_range > ack.largest_acknowledged or ack.ranges.len > frame.MAX_ACK_RANGES) return error.InvalidAckRange;
     var result = AckIntervals{};
@@ -39,17 +39,17 @@ pub fn decodeAckRanges(ack: frame.Frame.AckFrame) !AckIntervals {
     return result;
 }
 
-/// History for one packet-number space, including ACK-only packets. Sends
-/// must be committed in ascending PN order. Gaps are kept to reject ACKs of
-/// packet numbers that were allocated but never submitted to the transport.
+/// 一个包号空间的历史，包括纯 ACK 报文。发送
+/// 必须按 PN 升序提交。空洞会被保留，以拒绝
+/// 对已分配但从未提交给传输层的包号的 ACK。
 pub const SentNumberHistory = struct {
     const max_gaps = 64;
     largest: ?u64 = null,
     gaps: [max_gaps]retransmit.AckRange = undefined,
     gap_count: usize = 0,
 
-    /// Must be called before submitting a packet, so a capacity error cannot
-    /// occur after the transport has already sent it.
+    /// 必须在提交报文之前调用，这样容量错误不会
+    /// 在传输层已经发送之后才出现。
     pub fn canRecord(self: *const SentNumberHistory, pn: u64) !void {
         const next = if (self.largest) |largest| blk: {
             if (pn <= largest) return error.NonMonotonicPacketNumber;
@@ -59,7 +59,7 @@ pub const SentNumberHistory = struct {
         if (pn > next and self.gap_count == max_gaps) return error.SentNumberHistoryFull;
     }
 
-    /// Commit only after a complete datagram was accepted by the transport.
+    /// 只有在完整数据报被传输层接受后才提交。
     pub fn record(self: *SentNumberHistory, pn: u64) !void {
         try self.canRecord(pn);
         const next = if (self.largest) |largest| largest + 1 else 0;
@@ -183,7 +183,7 @@ pub const MAX_TRACKED_PACKETS: usize = @import("build_options").native_tracked_p
 
 pub const SentPacketTracker = struct {
     bytes_in_flight: usize = 0,
-    // count tracks occupied slots. span also includes holes from sparse ACKs.
+    // count 记录占用槽位；span 还包含稀疏 ACK 造成的空洞。
     count: usize = 0,
     span: usize = 0,
     head: usize = 0,
@@ -230,8 +230,8 @@ pub const SentPacketTracker = struct {
         self.span = write;
     }
 
-    /// Retire only redundant PTO metadata, never an original data packet.
-    /// The sent-number history still validates late ACKs. This is not loss.
+    /// 只退役冗余的 PTO 元数据，绝不退役原始数据报文。
+    /// 已发送包号历史仍可校验迟到 ACK。这不属于丢包。
     pub fn retireProbe(self: *SentPacketTracker) ?u64 {
         for (0..self.span) |i| {
             const idx = self.slotIndex(i);
@@ -243,7 +243,7 @@ pub const SentPacketTracker = struct {
                 break;
             };
             const target = retired orelse return null;
-            target.* = pkt; // Still in flight; do not release congestion credit.
+            target.* = pkt; // 仍在途；不要释放拥塞额度。
             self.retired_probes_count += 1;
             self.slots[idx] = null;
             self.count -= 1;
@@ -380,8 +380,8 @@ pub const SentPacketTracker = struct {
         return res;
     }
 
-    /// RFC 9002 §6.1.2: only packets at or below the largest acknowledged
-    /// packet are eligible. Future loss deadlines must survive without more ACKs.
+    /// RFC 9002 §6.1.2：只有不大于最大已确认包号的报文
+    /// 才符合条件。未来丢包截止时间必须在无更多 ACK 时仍能存活。
     pub fn detectLost(self: *SentPacketTracker, now_ns: u64, smoothed_rtt: u64, latest_rtt: u64) AckProcessResult {
         var res = AckProcessResult{};
         self.detectLostInto(now_ns, smoothed_rtt, latest_rtt, &res);
@@ -548,12 +548,12 @@ test "recovery: sent-number history rejects ACK of uncommitted and skipped packe
     try history.canRecord(0);
     try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 0, .high = 0 }}));
     try history.record(0);
-    try history.record(2); // PN 1 was allocated but never sent.
+    try history.record(2); // PN 1 已分配但从未发送。
     try history.validateAck(&.{ .{ .low = 2, .high = 2 }, .{ .low = 0, .high = 0 } });
     try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 0, .high = 2 }}));
     try std.testing.expectError(error.AckOfUnsentPacket, history.validateAck(&.{.{ .low = 3, .high = 3 }}));
     try std.testing.expectError(error.NonMonotonicPacketNumber, history.record(1));
-    // Preflight a batch against a copy; a rejected batch leaves history intact.
+    // 对副本预检一批；被拒绝的批次不会改变历史。
     var trial = history;
     try trial.record(3);
     try trial.record(5);
@@ -684,13 +684,13 @@ test "recovery: sparse ACK reuses an interior slot with the older packet still i
     }
     const hole = MAX_TRACKED_PACKETS - 2;
     const ack = frame.Frame.AckFrame{ .largest_acknowledged = hole, .ack_delay = 0, .first_ack_range = 0 };
-    // Keep the two preceding packet numbers in flight using the real loss rules.
+    // 使用真实丢包规则保持前两个包号在途。
     const result = tracker.onAckFrame(ack, 2, std.time.ns_per_s, 0);
     try std.testing.expectEqual(@as(u32, 1), result.acked_packets);
     try std.testing.expectEqual(@as(usize, 3), tracker.count);
 
-    // Directly force a wrap while the oldest entry and interior gap remain.
-    // The previous loss decision advanced the head, so fill that space first.
+    // 在最早条目与内部空洞仍存在时直接强制回绕。
+    // 上一次丢包决策推进了头部，因此先填满该空间。
     for (MAX_TRACKED_PACKETS..2 * MAX_TRACKED_PACKETS - 3) |pn| {
         try tracker.onPacketSent(.{ .packet_number = pn, .time_sent_ns = 2, .bytes_sent = 1200 });
     }

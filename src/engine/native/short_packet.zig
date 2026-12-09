@@ -1,4 +1,4 @@
-//! Short-header packet parsing, ACK processing, and frame dispatch.
+//! 短头报文解析、ACK 处理与帧分派。
 const std = @import("std");
 const trait = @import("../trait.zig");
 const cp = @import("../../crypto_provider.zig");
@@ -277,9 +277,9 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                             }
                             return unprotect_res.consumed_bytes;
                         }
-                        // The parsed request and the encoded response may
-                        // borrow the receive buffer. Consume only after
-                        // their scopes and defers have completed.
+                        // 解析后的请求与编码后的响应可能
+                        // 借用接收缓冲区。只有在它们的
+                        // 作用域与 defer 完成后才能消费。
                         if (dispatched) {
                             try self.consumeStreamData(sf.stream_id, st.?.getRxData().len);
                         }
@@ -429,7 +429,7 @@ pub fn processPeerUniStream(self: anytype, id: i64, stream: *Stream) !void {
         }
         try self.peer_uni_types.put(self.allocator, id, ty.val);
         kind = ty.val;
-        // The SETTINGS parser expects the control stream type prefix.
+        // SETTINGS 解析器期望控制流类型前缀。
         if (ty.val != http3_server.StreamType.CONTROL) try self.consumeStreamData(id, ty.len);
     }
     const critical = kind.? == http3_server.StreamType.CONTROL or kind.? == http3_server.StreamType.QPACK_ENCODER or kind.? == http3_server.StreamType.QPACK_DECODER;
@@ -439,9 +439,9 @@ pub fn processPeerUniStream(self: anytype, id: i64, stream: *Stream) !void {
     }
     if (kind.? == http3_server.StreamType.QPACK_ENCODER) {
         const bytes = stream.getRxData();
-        // At capacity zero the only valid instruction is Set Capacity=0,
-        // encoded as the single byte 0x20. Every other instruction either
-        // exceeds our advertised capacity or references/inserts an entry.
+        // 容量为 0 时唯一合法的指令是 Set Capacity=0，
+        // 编码为单字节 0x20。其他指令要么
+        // 超出我们通告的容量，要么引用/插入条目。
         for (bytes) |byte| {
             if (byte != 0x20) {
                 self.closeWithKind(true, 0x201, "invalid QPACK encoder instruction");
@@ -455,14 +455,14 @@ pub fn processPeerUniStream(self: anytype, id: i64, stream: *Stream) !void {
         while (true) {
             const bytes = stream.getRxData();
             if (bytes.len == 0) return;
-            // Section Acknowledgment and Insert Count Increment are invalid:
-            // this encoder never sends dynamic references or inserts.
+            // Section Acknowledgment 与 Insert Count Increment 无效：
+            // 该编码器从不发送动态引用或插入。
             if (bytes[0] & 0xc0 != 0x40) {
                 self.closeWithKind(true, 0x202, "invalid QPACK decoder instruction");
                 return;
             }
-            // Stream Cancellation is legal even without dynamic references.
-            // Bound its prefixed integer to QUIC's 62-bit stream ID range.
+            // 即使没有动态引用，Stream Cancellation 也合法。
+            // 将其前缀整数限制在 QUIC 的 62 位流 ID 范围内。
             var length: usize = 1;
             if (bytes[0] & 0x3f == 0x3f) {
                 var value: u128 = 63;
@@ -500,7 +500,7 @@ pub fn processPeerUniStream(self: anytype, id: i64, stream: *Stream) !void {
             return;
         }
         const frame_len = http3_server.decodeVarInt(bytes[ty.len + frame_type.len ..]) catch return;
-        // Bound the incomplete SETTINGS frame before buffering its payload.
+        // 在缓冲载荷前限制不完整的 SETTINGS 帧。
         if (frame_len.val > 4096) {
             self.closeWithKind(true, 0x107, "settings too large");
             return;

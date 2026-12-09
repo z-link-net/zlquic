@@ -1,6 +1,6 @@
-//! Connection-owned retransmission ledger. A range is an indivisible unit: callers
-//! choose frame-sized ranges and may send each range in more than one packet.
-//! Lost packet records remain until the range is acknowledged so late ACKs work.
+//! 连接持有的重传账本。
+//! 选择帧大小的区间，并可将每个区间发送到多个报文中。
+//! 丢失报文记录会保留到区间被确认，以便迟到 ACK 正常工作。
 const std = @import("std");
 
 pub const Space = enum { initial, handshake, application };
@@ -21,7 +21,7 @@ pub const Range = struct {
     kind: Kind,
     space: Space,
     offset: u64,
-    /// Borrowed from the ledger; valid until ACK or deinit.
+    /// 从账本借用；在 ACK 或 deinit 前有效。
     payload: []const u8,
 };
 
@@ -30,13 +30,13 @@ const Entry = struct {
     ready: bool,
     owned: bool = true,
     loss_epoch: u64 = 0,
-    /// P1-opt: 处于 .reserved 状态的 copy 个数。select 据此跳过已预留的 range，
+    /// 处于 .reserved 状态的 copy 个数。select 据此跳过已预留的 range，（P1-opt）
     /// 取代旧的「每个 entry 再扫一遍全部 copies」的嵌套循环。
     reserved: u32 = 0,
-    /// P1-opt: 本 range 全部副本组成的链表头索引。
+    /// 本 range 全部副本组成的链表头索引（P1-opt）。
     copy_index: ?usize = null,
 };
-/// P1-opt: copies 按所属 range 串成链（`next`），使「该 range 是否已被预留」
+/// copies 按所属 range 串成链（`next`），使「该 range 是否已被预留」（P1-opt）
 /// 与冲突检测只看链上几个节点，不再遍历全部副本。
 const Copy = struct {
     probe: bool = false,
@@ -52,7 +52,7 @@ pub const Reservation = struct { token: u64 };
 pub const AckRange = struct { low: u64, high: u64 };
 const MAX_VARINT: u64 = (1 << 62) - 1;
 
-/// P1-opt: RangeId 由「槽位索引 << 32 | 该槽代际」复合而成，使 `find(id)` 从
+/// RangeId 由「槽位索引 << 32 | 该槽代际」复合而成，使 `find(id)` 从（P1-opt）
 /// O(entries) 线性扫描降为 O(1) 直接寻址；代际不匹配即视为失效（等价于旧的
 /// id 未命中）。调用方只把 add() 返回的 id 原样回传，不依赖其单调性。
 const SLOT_BITS: u6 = 32;
@@ -111,7 +111,7 @@ pub const Ledger = struct {
     active_entries_by_space: [3][]u64,
     ready_entries_by_space: [3][]u64,
 
-    /// Slot and byte limits bound memory, including retained lost copies.
+    /// 槽位与字节上限约束内存，包括保留的丢失副本。
     pub fn init(allocator: std.mem.Allocator, max_ranges: usize, max_copies: usize, max_payload_bytes: usize) !Ledger {
         const entries = try allocator.alloc(?Entry, max_ranges);
         errdefer allocator.free(entries);
@@ -237,14 +237,14 @@ pub const Ledger = struct {
         self.free_copies += 1;
     }
 
-    /// Copies payload into connection-owned storage. Control frames use offset 0
-    /// and an empty payload. Each advertised limit is an independent entry;
-    /// the caller controls monotonicity and supersession.
+    /// 将载荷复制到连接持有的存储中。控制帧使用偏移 0
+    /// 和空载荷。每个通告上限都是独立条目；
+    /// 单调性与取代关系由调用方控制。
     pub fn add(self: *Ledger, kind: Kind, space: Space, offset: u64, payload: []const u8) !RangeId {
         return self.addInternal(kind, space, offset, payload, true);
     }
 
-    /// P1-opt: 零拷贝静态 payload 借用。不产生堆分配，仅借用 caller 传入的静态生命周期切片。
+    /// 零拷贝静态 payload 借用。不产生堆分配，仅借用 caller 传入的静态生命周期切片（P1-opt）。
     pub fn addStatic(self: *Ledger, kind: Kind, space: Space, offset: u64, payload: []const u8) !RangeId {
         return self.addInternal(kind, space, offset, payload, false);
     }
@@ -310,26 +310,26 @@ pub const Ledger = struct {
         return id;
     }
 
-    /// Check admission for a batch and its first packet copies. The caller
-    /// must still roll back if an allocation fails after this check.
-    /// P1-opt: 空闲计数常驻维护，取代旧的两次全表扫描。
+    /// 检查一批及其首批报文副本的准入。调用方
+    /// 在此检查之后若分配失败，仍必须回滚。
+    /// 空闲计数常驻维护，取代旧的两次全表扫描（P1-opt）。
     pub fn canAddAndReserve(self: *const Ledger, ranges: usize, bytes: usize) bool {
         if (bytes > self.max_payload_bytes - self.payload_bytes) return false;
         return ranges <= self.free_entries and ranges <= self.free_copies;
     }
 
-    /// Roll back an entry that has not been reserved or sent.
-    /// P1-opt: 直接利用 entry 自身的副本链头 O(1) 判定，消灭 copies 全表扫描。
+    /// 回滚尚未预留或发送的条目。
+    /// 直接利用 entry 自身的副本链头 O(1) 判定，消灭 copies 全表扫描（P1-opt）。
     pub fn removeUnsent(self: *Ledger, id: RangeId) !void {
         const entry = self.find(id) orelse return error.UnknownRange;
         if (entry.copy_index != null) return error.RangeInUse;
         self.remove(id);
     }
 
-    /// Select a range in this space, skipping ranges already reserved. Probe
-    /// includes in-flight ranges. Returned payload is borrowed only until ACK,
-    /// discard or deinit; use copyPayload for a reservation's owned snapshot.
-    /// P1-opt: 预留标记改由 entry 上的计数承担，消除 entries×copies 嵌套扫描。
+    /// 在此空间选择区间，跳过已预留的区间。探测
+    /// 包含在途区间。返回的载荷仅在 ACK、
+    /// 丢弃或 deinit 前借用有效；预留下要持久快照请用 copyPayload。
+    /// 预留标记改由 entry 上的计数承担，消除 entries×copies 嵌套扫描（P1-opt）。
     /// 语义与旧实现一致：只要存在 .reserved 副本就跳过，probe 只放宽 ready 判定。
     pub fn select(self: *const Ledger, space: Space, probe: bool) ?Range {
         const s = @intFromEnum(space);
@@ -358,7 +358,7 @@ pub const Ledger = struct {
         return null;
     }
 
-    /// Compatibility helper; prefer space-specific select.
+    /// 兼容辅助函数；优先使用按空间选择的 select。
     pub fn nextReady(self: *const Ledger) ?Range {
         for ([_]Space{ .initial, .handshake, .application }) |space| {
             if (self.select(space, false)) |range| return range;
@@ -366,9 +366,9 @@ pub const Ledger = struct {
         return null;
     }
 
-    /// Reserve before packet construction or transmission. probe permits PTO
-    /// to send an in-flight range. A reservation owns a copy slot until commit
-    /// or cancel, even if an older packet is acknowledged in the meantime.
+    /// 在构造报文或发送前预留。probe 允许 PTO 发送在途区间。
+    /// 预留会持有一个副本槽位，直到提交或取消，
+    /// 即使期间有更旧的报文被确认。
     pub fn reserve(self: *Ledger, id: RangeId, space: Space, packet: u64, probe: bool) !Reservation {
         const entry = self.find(id) orelse return error.UnknownRange;
         if (packet > MAX_VARINT) return error.InvalidRange;
@@ -403,7 +403,7 @@ pub const Ledger = struct {
         return .{ .token = token };
     }
 
-    /// Release a redundant committed PTO copy without declaring data lost.
+    /// 释放冗余的已提交 PTO 副本，而不宣告数据丢失。
     pub fn retireProbe(self: *Ledger, space: Space, packet: u64) void {
         if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
         const words = self.active_copies_by_space[@intFromEnum(space)];
@@ -422,8 +422,8 @@ pub const Ledger = struct {
         }
     }
 
-    /// Zero-copy access directly to ledger-owned storage.
-    /// The returned payload slice is borrowed and valid until commit/cancel/deinit.
+    /// 直接零拷贝访问账本持有的存储。
+    /// 返回的载荷切片为借用，在 commit/cancel/deinit 前有效。
     pub fn getBorrowedPayload(self: *Ledger, reservation: Reservation) !struct { kind: Kind, offset: u64, payload: []const u8 } {
         const copy_index = self.findReservationIndex(reservation) orelse return error.UnknownReservation;
         const slot = optCopy(&self.copies[copy_index]).?;
@@ -431,8 +431,8 @@ pub const Ledger = struct {
         return .{ .kind = entry.range.kind, .offset = entry.range.offset, .payload = entry.range.payload };
     }
 
-    /// Copy into caller-owned storage; no ledger pointer escapes the call.
-    /// If an earlier copy was ACKed, the reservation is still cancellable.
+    /// 复制到调用方持有的存储；账本指针不会逃逸调用。
+    /// 若更早的副本已被 ACK，预留仍可取消。
     pub fn copyPayload(self: *Ledger, reservation: Reservation, buffer: []u8) !struct { kind: Kind, offset: u64, len: usize } {
         const copy_index = self.findReservationIndex(reservation) orelse return error.UnknownReservation;
         const slot = optCopy(&self.copies[copy_index]).?;
@@ -442,8 +442,8 @@ pub const Ledger = struct {
         return .{ .kind = entry.range.kind, .offset = entry.range.offset, .len = entry.range.payload.len };
     }
 
-    /// After sending, commit cannot fail due to capacity. If an older copy was
-    /// ACKed, the slot is released and AlreadyAcknowledged is returned.
+    /// 发送后，提交不会因容量而失败。若更旧的副本
+    /// 已被 ACK，则释放槽位并返回 AlreadyAcknowledged。
     pub fn commit(self: *Ledger, reservation_id: Reservation) !void {
         const copy_index = self.findReservationIndex(reservation_id) orelse return error.UnknownReservation;
         const slot = optCopy(&self.copies[copy_index]).?;
@@ -500,7 +500,7 @@ pub const Ledger = struct {
         self.releaseCopySlot(index);
     }
 
-    /// P1-opt: 预留令牌高 32 位编码槽位索引，代际直接寻址降为 O(1)。
+    /// 预留令牌高 32 位编码槽位索引，代际直接寻址降为 O(1)（P1-opt）。
     fn findReservationIndex(self: *Ledger, reservation_id: Reservation) ?usize {
         const copy_index = idIndex(reservation_id.token);
         if (copy_index < self.copies.len) {
@@ -511,8 +511,8 @@ pub const Ledger = struct {
         return null;
     }
 
-    /// Idempotent for duplicate loss notifications. An old loss must not make
-    /// a later retransmission ready again after that loss was already handled.
+    /// 对重复丢包通知保持幂等。旧丢包不得在该丢包
+    /// 已处理后又让后续重传重新就绪。
     pub fn lost(self: *Ledger, space: Space, packet: u64) void {
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
         if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
@@ -540,7 +540,7 @@ pub const Ledger = struct {
         }
     }
 
-    /// ACKing any retained copy confirms the whole range, including after loss.
+    /// 确认任一保留副本即确认整个区间，包括丢包之后。
     pub fn ack(self: *Ledger, space: Space, packet: u64) void {
         if (self.space_entry_counts[@intFromEnum(space)] == 0) return;
         if (self.space_copy_counts[@intFromEnum(space)] == 0) return;
@@ -558,9 +558,9 @@ pub const Ledger = struct {
         }
     }
 
-    /// Match retained packet numbers against prevalidated ACK intervals, without
-    /// iterating the packet number domain. All intervals are checked before any
-    /// mutation. The caller must validate that the peer did not ACK unsent PNs.
+    /// 将保留的包号与预校验的 ACK 区间匹配，而不
+    /// 遍历包号域。所有区间在发生任何变更前都会检查。
+    /// 调用方必须校验对端没有 ACK 未发送的 PN。
     pub fn ackRanges(self: *Ledger, space: Space, ranges: []const AckRange) !void {
         for (ranges) |range| {
             if (range.low > range.high or range.high > MAX_VARINT) return error.InvalidAckRange;
@@ -588,7 +588,7 @@ pub const Ledger = struct {
         }
     }
 
-    /// Abandon an encryption level, invalidating all outstanding reservations.
+    /// 放弃某个加密级别，使所有未完成的预留失效。
     pub fn discardSpace(self: *Ledger, space: Space) void {
         for (self.entries, 0..) |*entry, index| if (entry.*) |e| {
             if (e.range.space == space) {
@@ -615,7 +615,7 @@ pub const Ledger = struct {
         self.space_copy_counts[@intFromEnum(space)] = 0;
     }
 
-    /// P1-opt: id 自带槽位索引与代际，查找降为 O(1) 直接寻址。
+    /// id 自带槽位索引与代际，查找降为 O(1) 直接寻址（P1-opt）。
     fn find(self: *Ledger, id: RangeId) ?*Entry {
         const index = idIndex(id);
         if (index >= self.entries.len) return null;

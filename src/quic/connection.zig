@@ -1,4 +1,4 @@
-// quic/connection.zig
+//! QUIC 连接抽象与状态机。
 // QUIC 连接抽象与状态机（RFC 9000 第 5 章、第 10 章）
 //
 // 职责：
@@ -128,7 +128,7 @@ pub const StreamMap = struct {
                     const st = entry.stream;
                     self.entries[idx] = null;
                     self.active_count -= 1;
-                    // Backward shift cluster to maintain probe chain
+                    // 向后移动簇以维持探测链
                     var hole = idx;
                     var next = (hole + 1) & (CAPACITY - 1);
                     while (self.entries[next]) |ne| {
@@ -174,8 +174,8 @@ pub const StreamMap = struct {
 
 pub const Connection = struct {
     allocator: std.mem.Allocator,
-    scid: ConnectionId, // Source Connection ID
-    dcid: ConnectionId, // Destination Connection ID
+    scid: ConnectionId, // 源连接 ID
+    dcid: ConnectionId, // 目的连接 ID
     remote_addr: RemoteAddr,
     state: ConnectionState = .initial,
 
@@ -685,7 +685,7 @@ test "connection: Connection timer PTO and idle timeout drivers" {
     const conn = try Connection.init(allocator, cid, cid, addr, now);
     defer conn.deinit();
 
-    conn.idle_timeout_ns = 5_000_000_000; // 5s idle timeout
+    conn.idle_timeout_ns = 5_000_000_000; // 5s 空闲超时
     conn.pto_ns = 200_000_000; // 200ms PTO
 
     // 调度 PTO
@@ -698,7 +698,7 @@ test "connection: Connection timer PTO and idle timeout drivers" {
     try std.testing.expectEqual(TimeoutAction.none, conn.handleTimeout(now));
 
     // PTO 到期触发 send_probe
-    now += 150_000_000; // now = 1_250_000_000 (>= 1_200_000_000)
+    now += 150_000_000; // now = 1_250_000_000（>= 1_200_000_000）
     try std.testing.expectEqual(TimeoutAction.send_probe, conn.handleTimeout(now));
     try std.testing.expectEqual(@as(u32, 1), conn.pto_count);
 

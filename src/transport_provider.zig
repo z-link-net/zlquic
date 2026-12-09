@@ -1,4 +1,4 @@
-// transport_provider.zig
+//! UDP 传输提供者接口。
 // UDP 传输提供者接口（TransportProvider）
 //
 // 职责边界：

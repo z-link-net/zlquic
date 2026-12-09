@@ -1,7 +1,8 @@
+//! 已回收流最终大小的区间记录。
 const std = @import("std");
 
-/// Exact final sizes for reclaimed streams. Consecutive stream numbers of the
-/// same type and final size share an interval. Gaps remain eligible for opening.
+/// 已回收流的精确最终大小。相同类型且最终大小相同的连续流号
+/// 共享一个区间；空洞仍可用于新开流。
 pub const ClosedStreams = struct {
     const Range = struct { first: u64, last: u64, final_size: u64 };
 

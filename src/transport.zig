@@ -1,4 +1,4 @@
-// transport.zig
+//! QUIC 传输层与内置 POSIX UDP 实现。
 // QUIC 传输层
 //
 // 使用 TransportProvider 接口访问底层 UDP 能力，并提供默认内置 POSIX 兼容实现。
@@ -103,9 +103,9 @@ pub const UdpTransport = struct {
         }
         errdefer _ = std.os.linux.close(fd);
 
-        // Multi-worker HTTP/3: every worker calls init() on the same UDP port.
-        // SO_REUSEPORT must be set on ALL sockets before any bind, otherwise
-        // the second worker fails with EADDRINUSE (12.5 startup blocker).
+        // 多 worker HTTP/3：每个 worker 都在同一 UDP 端口调用 init()。
+        // 必须在任何 bind 之前对全部 socket 设置 SO_REUSEPORT，否则
+        // 第二个 worker 会因 EADDRINUSE 失败（12.5 启动阻塞）。
         const one: c_int = 1;
         _ = std.os.linux.setsockopt(
             fd,
@@ -121,7 +121,7 @@ pub const UdpTransport = struct {
             _ = std.os.linux.setsockopt(
                 fd,
                 std.os.linux.SOL.IPV6,
-                0x21, // IPV6_V6ONLY (linux/in6.h)
+                0x21, // IPV6_V6ONLY（linux/in6.h）
                 std.mem.asBytes(&zero),
                 @sizeOf(c_int),
             );
@@ -620,7 +620,7 @@ test "transport: transmit batch reports short provider commit as a retryable pre
         calls: usize = 0,
         short_once: bool = true,
         fn open(_: *anyopaque, _: u16) !UdpHandle {
-            // Deliberately not an OS descriptor: provider handles are opaque.
+            // 刻意不是 OS 描述符：提供者句柄是不透明的。
             return 999999;
         }
         fn close(_: *anyopaque, _: UdpHandle) void {}
@@ -650,10 +650,10 @@ test "transport: transmit batch reports short provider commit as a retryable pre
         .{ .data = &payload, .len = 3, .dst_addr = addr },
         .{ .data = &payload, .len = 3, .dst_addr = addr },
     };
-    // First packet committed; the short second datagram is not a committed item.
+    // 首个报文已提交；较短的第二个数据报不是已提交项。
     try std.testing.expectEqual(@as(usize, 1), transport.sendTransmitBatch(&packets));
     try std.testing.expectEqual(@as(usize, 2), mock.calls);
-    // Caller retries from the returned prefix, including the short datagram.
+    // 调用方从返回的前缀重试，包括该短数据报。
     try std.testing.expectEqual(@as(usize, 2), transport.sendTransmitBatch(packets[1..]));
     try std.testing.expectEqual(@as(usize, 4), mock.calls);
 }

@@ -1,4 +1,4 @@
-// logging.zig
+//! zlquic 结构化日志系统。
 // 结构化日志系统
 //
 // 提供分级日志输出（DEBUG/INFO/WARN/ERROR）和结构化字段支持，

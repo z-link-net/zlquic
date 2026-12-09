@@ -23,8 +23,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // Fixed upper bound keeps per-connection memory predictable. Larger windows
-    // are an explicit build choice until the tracker is dynamically allocated.
+    // 固定上限让每连接内存可预测。在 tracker 改为动态分配之前，
+    // 更大的窗口必须由构建选项显式选择。
     const tracked_packets = b.option(usize, "native-tracked-packets", "Native per-PN-space sent packet capacity (64..256)") orelse 64;
     if (tracked_packets < 64 or tracked_packets > 256) @panic("native-tracked-packets must be between 64 and 256");
 

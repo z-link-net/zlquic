@@ -1,4 +1,4 @@
-//! Native QUIC connection behavior tests.
+//! Native QUIC 连接行为测试（第二部分）。
 const std = @import("std");
 const connection_mod = @import("connection.zig");
 const packet = @import("packet.zig");
@@ -141,9 +141,9 @@ test "connection: RESET_STREAM validates final size and accounts connection cred
     conn.max_data_local = 10;
     try testing.expectError(error.FlowControlViolation, conn.onResetStream(.{ .stream_id = 4, .app_error_code = 0, .final_size = 1 }));
     try testing.expect(conn.streams.get(4) == null);
-    // Model a full retained stream table without allocating thousands of streams.
+    // 用少量分配模拟完整的保留流表，无需分配数千个流。
     conn.streams.active_count = MAX_RETAINED_STREAMS;
-    try conn.onResetStream(reset); // Existing tombstones remain usable at capacity.
+    try conn.onResetStream(reset); // 现有墓碑在容量上限处仍可用。
     try testing.expectError(error.StreamStateCapacity, conn.onResetStream(.{ .stream_id = 4, .app_error_code = 0, .final_size = 0 }));
     conn.streams.active_count = 1;
     try testing.expectError(error.InvalidStreamState, conn.validatePeerSendStream(3));
@@ -273,7 +273,7 @@ test "connection: NativeConnection Client Initial ingestion produces Server Init
         client_scid,
         &.{},
         0, // PN = 0
-        2, // 2-byte PN
+        2, // 2 字节 PN
         client_payload[0..cpos],
         &wire_pkt,
     );
@@ -762,7 +762,7 @@ test "connection: CRYPTO PTO copies an in-flight range and queue saturation defe
     }
     conn.handleTimeout(200);
     try testing.expectEqual(@as(usize, MAX_PENDING_TX), conn.gate.tx_count);
-    // Drop the synthetic queue without sending it; the in-flight range remains.
+    // 丢弃合成队列而不发送；在途区间仍保留。
     conn.gate.tx_count = 0;
     conn.gate.tx_head = 0;
     conn.gate.tx_tail = 0;

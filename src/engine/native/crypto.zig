@@ -1,4 +1,4 @@
-// engine/native/crypto.zig
+//! RFC 9001 QUIC 密码学管线。
 // RFC 9001 QUIC 密码学管线实现
 //
 // 职责：
@@ -245,7 +245,7 @@ pub fn protectLongPacket(
     out[pos] = 0xc0 | (raw_type << 4) | (pn_len - 1);
     pos += 1;
 
-    // 2. Version
+    // 2. 版本
     std.mem.writeInt(u32, out[pos..][0..4], version, .big);
     pos += 4;
 
@@ -269,7 +269,7 @@ pub fn protectLongPacket(
         pos += token.len;
     }
 
-    // 6. Payload Length (pn_len + plaintext.len + 16 (Tag))
+    // 6. Payload Length（pn_len + plaintext.len + 16（Tag））
     const payload_len = @as(u64, pn_len) + @as(u64, plaintext.len) + 16;
     const len_varint_len = try VarInt.encode(payload_len, out[pos..]);
     pos += len_varint_len;
@@ -309,7 +309,7 @@ pub fn protectShortPacket(
     return protectShortPacketWithPhase(crypto_prov, keys, dcid, pn, pn_len, false, plaintext, out);
 }
 
-/// RFC 9001 §6: key phase is authenticated as part of the unprotected AAD.
+/// RFC 9001 §6：密钥阶段作为未受保护 AAD 的一部分参与认证。
 pub fn protectShortPacketWithPhase(
     crypto_prov: cp.CryptoProvider,
     keys: *const LevelCrypto,
@@ -477,7 +477,7 @@ test "crypto: RFC 9001 Appendix A.2 Client Initial Packet decryption" {
     var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = dcp.provider();
 
-    // RFC 9001 Appendix A: DCID
+    // RFC 9001 附录 A：DCID
     const raw_dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
     const dcid = ConnectionId.init(&raw_dcid);
 
@@ -496,7 +496,7 @@ test "crypto: RFC 9001 Appendix A.2 Client Initial Packet decryption" {
 
     // 载荷构造：CRYPTO frame + PADDING 填充至 1162 字节明文
     var plaintext: [1162]u8 = [_]u8{0} ** 1162;
-    // CRYPTO frame (type=0x06, offset=0, len=4, data="CHLO")
+    // CRYPTO 帧（type=0x06, offset=0, len=4, data="CHLO"）
     plaintext[0] = 0x06;
     plaintext[1] = 0x00;
     plaintext[2] = 0x04;
@@ -512,7 +512,7 @@ test "crypto: RFC 9001 Appendix A.2 Client Initial Packet decryption" {
         client_scid,
         &.{},
         2, // PN = 2
-        4, // 4-byte PN
+        4, // 4 字节 PN
         &plaintext,
         &wire_pkt,
     );
@@ -568,7 +568,7 @@ test "crypto: protectShortPacket and unprotectPacket roundtrip" {
         &app_keys_tx,
         dcid,
         42, // PN = 42
-        2, // 2-byte PN
+        2, // 2 字节 PN
         test_payload,
         &wire_pkt,
     );

@@ -1,4 +1,4 @@
-// http3/client.zig
+//! HTTP/3 客户端实现。
 // HTTP/3 客户端实现
 //
 // 职责：
@@ -224,7 +224,7 @@ test "client: HttpClient3 decodeResponse with DATA and trailers" {
     var resp_wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
     defer resp_wire.deinit(allocator);
 
-    // 1. Initial HEADERS frame with :status: 200
+    // 1. 初始 HEADERS 帧，:status: 200
     var hdrs: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer hdrs.deinit(allocator);
     try hdrs.append(allocator, .{ .name = ":status", .value = "200" });
@@ -234,10 +234,10 @@ test "client: HttpClient3 decodeResponse with DATA and trailers" {
     try qpack.encodeHeaders(hdrs.items, &h_blk, allocator);
     try server.encodeFrame(server.FrameType.HEADERS, h_blk.items, &resp_wire, allocator);
 
-    // 2. DATA frame
+    // 2. DATA 帧
     try server.encodeFrame(server.FrameType.DATA, "grpc-payload-bytes", &resp_wire, allocator);
 
-    // 3. Trailers HEADERS frame
+    // 3. Trailers HEADERS 帧
     var tlrs: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 };
     defer tlrs.deinit(allocator);
     try tlrs.append(allocator, .{ .name = "grpc-status", .value = "0" });

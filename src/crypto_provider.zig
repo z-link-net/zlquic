@@ -1,4 +1,4 @@
-// crypto_provider.zig
+//! QUIC 加密提供者接口与默认实现。
 // QUIC 加密提供者接口（CryptoProvider）
 //
 // 职责边界：
@@ -44,7 +44,9 @@ pub const CryptoProvider = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        // === AEAD ===
+        // ============================================================================
+        // AEAD
+        // ============================================================================
 
         /// 创建 AEAD 加密上下文
         /// - `key`  : 加密密钥
@@ -68,7 +70,9 @@ pub const CryptoProvider = struct {
         /// 销毁 AEAD 上下文
         aeadDestroy: *const fn (*anyopaque, AeadCtx) void,
 
-        // === HKDF ===
+        // ============================================================================
+        // HKDF
+        // ============================================================================
 
         /// HKDF-Extract：从盐值和输入密钥材料提取伪随机密钥
         /// - `out`  : 输出缓冲（SHA-256 为 32 字节）
@@ -84,7 +88,9 @@ pub const CryptoProvider = struct {
         /// - `len`  : 期望输出长度
         hkdfExpand: *const fn (*anyopaque, HashAlgorithm, out: []u8, prk: []const u8, info: []const u8, len: usize) anyerror!usize,
 
-        // === Header Protection ===
+        // ============================================================================
+        // Header Protection
+        // ============================================================================
 
         /// 创建 Header Protection 上下文
         /// - `hp_key` : HP 密钥（16/32 字节）
@@ -98,13 +104,17 @@ pub const CryptoProvider = struct {
         /// 销毁 HP 上下文
         hpDestroy: *const fn (*anyopaque, HpCtx) void,
 
-        // === 随机数 ===
+        // ============================================================================
+        // 随机数
+        // ============================================================================
 
         /// 生成密码学安全的随机字节
         randomBytes: *const fn (*anyopaque, out: []u8) void,
     };
 
-    // === 便捷方法 ===
+    // ============================================================================
+    // 便捷方法
+    // ============================================================================
 
     pub fn aeadCreate(self: CryptoProvider, algo: AeadAlgorithm, key: []const u8, iv: []const u8) !AeadCtx {
         return self.vtable.aeadCreate(self.ptr, algo, key, iv);
@@ -147,7 +157,7 @@ pub const CryptoProvider = struct {
     }
 };
 
-/// RFC 9001 §5.2: QUIC v1 Initial Salt
+/// RFC 9001 §5.2：QUIC v1 Initial Salt
 pub const QUIC_V1_INITIAL_SALT = [_]u8{
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3,
     0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
@@ -167,7 +177,7 @@ pub const InitialSecrets = struct {
     server_iv: [12]u8,
     server_hp: [16]u8,
 
-    /// P1-7: 安全清零所有密钥材料，防止栈残留泄露
+    /// 安全清零所有密钥材料，防止栈残留泄露（P1-7）
     pub fn secureClear(self: *InitialSecrets) void {
         @memset(&self.client_key, 0);
         @memset(&self.client_iv, 0);
@@ -178,7 +188,7 @@ pub const InitialSecrets = struct {
     }
 };
 
-/// RFC 8446 §7.1 / RFC 9001 §5.1: HKDF-Expand-Label
+/// RFC 8446 §7.1 / RFC 9001 §5.1：HKDF-Expand-Label
 ///
 /// 5-arg 兼容 API：SHA-256（RFC 9001 §5.2 Initial Secrets 固定用 SHA-256）
 /// 现有所有调用点无需修改；SHA-384 变体走 hkdfExpandLabelWithHash。
@@ -228,7 +238,7 @@ pub fn deriveInitialSecrets(provider: CryptoProvider, dcid: []const u8) !Initial
     var initial_secret: [32]u8 = undefined;
     _ = try provider.hkdfExtract(.sha256, &initial_secret, &QUIC_V1_INITIAL_SALT, dcid);
 
-    // 2. client_initial_secret & server_initial_secret
+    // 2. client_initial_secret 与 server_initial_secret
     var client_secret: [32]u8 = undefined;
     var server_secret: [32]u8 = undefined;
     try hkdfExpandLabel(provider, &client_secret, &initial_secret, "client in", "");
@@ -236,12 +246,12 @@ pub fn deriveInitialSecrets(provider: CryptoProvider, dcid: []const u8) !Initial
 
     var result: InitialSecrets = undefined;
 
-    // 3. Client Key, IV, HP
+    // 3. 客户端 Key、IV、HP
     try hkdfExpandLabel(provider, &result.client_key, &client_secret, "quic key", "");
     try hkdfExpandLabel(provider, &result.client_iv, &client_secret, "quic iv", "");
     try hkdfExpandLabel(provider, &result.client_hp, &client_secret, "quic hp", "");
 
-    // 4. Server Key, IV, HP
+    // 4. 服务端 Key、IV、HP
     try hkdfExpandLabel(provider, &result.server_key, &server_secret, "quic key", "");
     try hkdfExpandLabel(provider, &result.server_iv, &server_secret, "quic iv", "");
     try hkdfExpandLabel(provider, &result.server_hp, &server_secret, "quic hp", "");
@@ -249,7 +259,7 @@ pub fn deriveInitialSecrets(provider: CryptoProvider, dcid: []const u8) !Initial
     return result;
 }
 
-/// P1-1: 使用预计算 AES key schedule 的 GCM 加密（避免每次调用重新构造 key schedule）
+/// 使用预计算 AES key schedule 的 GCM 加密（避免每次调用重新构造 key schedule）（P1-1）
 /// 复刻 std.crypto.aead.aes_gcm.AesGcm.encrypt 的逻辑，但接收已构造的 AesEncCtx
 const Ghash = std.crypto.onetimeauth.Ghash;
 const modes = std.crypto.core.modes;
@@ -733,7 +743,7 @@ test "crypto_provider: DefaultCryptoProvider RFC 9001 Appendix A Initial Secrets
 
     var sec = try deriveInitialSecrets(provider, &dcid);
 
-    // client key / iv / hp
+    // 客户端 key / iv / hp
     const exp_client_key = [_]u8{
         0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46,
         0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1, 0xa2, 0x2d,
@@ -745,7 +755,7 @@ test "crypto_provider: DefaultCryptoProvider RFC 9001 Appendix A Initial Secrets
         0x9f, 0x50, 0x44, 0x9e, 0x04, 0xa0, 0xe8, 0x10,
         0x28, 0x3a, 0x1e, 0x99, 0x33, 0xad, 0xed, 0xd2,
     };
-    // server key / iv / hp
+    // 服务端 key / iv / hp
     const exp_server_key = [_]u8{
         0xcf, 0x3a, 0x53, 0x31, 0x65, 0x3c, 0x36, 0x4c,
         0x88, 0xf0, 0xf3, 0x79, 0xb6, 0x06, 0x7e, 0x37,
@@ -916,7 +926,7 @@ test "crypto_provider: DefaultCryptoProvider AES-128-GCM 与 std.crypto 差分�
 }
 
 test "crypto_provider: DefaultCryptoProvider HP mask FIPS-197 zero-key AES-128 ECB" {
-    // AES-128 ECB, key=0^16, block=0^16 → 66e94bd4 ef8a2c3b 884cfa59 ca342b2e
+    // AES-128 ECB，key=0^16，block=0^16 → 66e94bd4 ef8a2c3b 884cfa59 ca342b2e
     // HP mask 取前 5 字节：66 e9 4b d4 ef
     const allocator = std.testing.allocator;
     var dcp = DefaultCryptoProvider.init(allocator);

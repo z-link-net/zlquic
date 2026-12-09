@@ -1,4 +1,4 @@
-// engine/native/fuzz_test.zig
+//! Native QUIC 协议鲁棒性与畸形报文测试。
 // Native QUIC 协议鲁棒性、畸形报文 Fuzz-lite 与安全防御门禁 (Phase P6)
 //
 // 验证准则：
@@ -20,14 +20,14 @@ test "Fuzz-lite: Long Header truncation and bit flip resilience" {
 
     // 构造有效 Initial 报文
     var valid_pkt: [64]u8 = undefined;
-    valid_pkt[0] = 0xc0; // Long Header + Initial (0x00) + Fixed Bit (0x40)
+    valid_pkt[0] = 0xc0; // 长头 + Initial（0x00）+ Fixed Bit（0x40）
     std.mem.writeInt(u32, valid_pkt[1..5], packet.QUIC_VERSION_V1, .big);
-    valid_pkt[5] = 4; // DCID len
+    valid_pkt[5] = 4; // DCID 长度
     @memcpy(valid_pkt[6..10], &[_]u8{ 1, 2, 3, 4 });
-    valid_pkt[10] = 4; // SCID len
+    valid_pkt[10] = 4; // SCID 长度
     @memcpy(valid_pkt[11..15], &[_]u8{ 5, 6, 7, 8 });
-    valid_pkt[15] = 0; // Token len = 0
-    valid_pkt[16] = 20; // Length = 20
+    valid_pkt[15] = 0; // Token 长度 = 0
+    valid_pkt[16] = 20; // 长度 = 20
 
     // 1. 逐字节截断：0 到 16 字节截断测试，必须安全返回 error，不可 panic
     var trunc_len: usize = 0;
@@ -103,7 +103,7 @@ test "Fuzz-lite: Malformed Frames parsing boundaries" {
 
     // 1. STREAM 帧声称长度大于有效载荷
     var malformed_stream = [_]u8{
-        0x0a, // STREAM frame: has_len = true, has_off = false, fin = false
+        0x0a, // STREAM 帧：has_len = true，has_off = false，fin = false
         0x01, // stream_id = 1
         0x64, // len = 100 字节，但实际后面只有 2 字节
         0xaa,

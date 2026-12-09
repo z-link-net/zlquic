@@ -1,4 +1,4 @@
-// engine/native/connection.zig
+//! Native QUIC 单连接状态机与报文处理。
 // Native QUIC 单连接状态机与报文处理引擎（纯 Zig 实现，零 C 依赖）
 //
 // 架构职责：
@@ -70,8 +70,8 @@ pub const ClientCallbacks = struct {
     on_close: ?*const fn (ctx: ?*anyopaque, conn: *NativeConnection) void = null,
 };
 
-/// Server-side raw bidirectional stream sink. When configured, client-initiated
-/// bidi streams are delivered verbatim instead of being parsed as HTTP/3.
+/// 服务端原始双向流接收器。配置后，客户端发起的
+/// 双向流按原样交付，而不按 HTTP/3 解析。
 pub const RawStreamSink = struct {
     ctx: ?*anyopaque = null,
     on_bidi_data: *const fn (ctx: ?*anyopaque, conn: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) anyerror!void,
@@ -88,8 +88,8 @@ pub const Candidate = struct {
     bytes_sent: u64 = 0,
     challenge: ?[8]u8 = null,
 };
-// Bound active streams and exact final-size intervals per connection.
-// Exhaustion closes inbound traffic explicitly.
+// 限制每连接的活动流与精确最终大小区间。
+// 耗尽时显式关闭入站流量。
 pub const NativeConnection = struct {
     // 关键快速发送与门控状态（对齐在首个 Cache Line 64 字节，extern struct 保证 C ABI 零重排零跨行加载）
     gate: TxFastGate = .{},
@@ -106,7 +106,7 @@ pub const NativeConnection = struct {
     dcid: ConnectionId,
     original_dcid: ConnectionId,
     first_client_scid: ?ConnectionId = null,
-    /// P0-opt: 对端 TP 的 ack 相关参数（RFC 9002 §5.3）：收到 ACK 时把 ack_delay
+    /// 对端 TP 的 ack 相关参数（RFC 9002 §5.3）：收到 ACK 时把 ack_delay（P0-opt）
     /// 字段按其 exponent 解码为 ns，并用对端 max_ack_delay 封顶（防异常值过度校正）。
     /// 默认值为 RFC 规定值，在 Client 参数解析完成后被替换。
     peer_ack_delay_exponent: u8 = 3,
@@ -146,15 +146,15 @@ pub const NativeConnection = struct {
     max_stream_data_remote_uni: u64 = 16 * 1024 * 1024,
     max_streams_remote_bidi: u64 = 262144,
     max_streams_remote_uni: u64 = 262144,
-    // RFC 9000 §4.6 credit we have advertised to the peer (cumulative stream
-    // count). 0 means "fall back to the static transport-param baseline" so
-    // unit tests and connections without an injected config keep working.
+    // RFC 9000 §4.6：我们已向对端通告的额度（累计流
+    // 数量）。0 表示“回退到静态传输参数基线”，以便
+    // 单测和未注入配置的连接继续工作。
     max_streams_sent_bidi: u64 = 0,
     max_streams_sent_uni: u64 = 0,
-    // Completed peer-initiated bidi streams; drives MAX_STREAMS re-advertising.
+    // 已完成的对端发起双向流；驱动 MAX_STREAMS 重新通告。
     peer_bidi_streams_closed: u64 = 0,
-    // Retain exact final sizes for reclaimed streams; a high stream ID does not
-    // imply that lower IDs have already arrived or been reclaimed.
+    // 为已回收流保留精确最终大小；高流 ID 并不
+    // 意味着更低 ID 已到达或已回收。
     reclaimed_streams: @import("closed_streams.zig").ClosedStreams = .{},
     data_received: u64 = 0,
     data_consumed: u64 = 0,
@@ -212,7 +212,7 @@ pub const NativeConnection = struct {
 
     pto_count: u32 = 0,
 
-    // Client-side state (is_server = false)
+    // 客户端状态（is_server = false）
     is_server: bool = true,
     next_client_bidi_id: i64 = 0,
     next_client_uni_id: i64 = 2,
@@ -287,7 +287,7 @@ pub const NativeConnection = struct {
         return self;
     }
 
-    /// Initialize a client-side NativeConnection (RFC 9000/9001 client role).
+    /// 初始化客户端 NativeConnection（RFC 9000/9001 客户端角色）。
     pub fn initClient(
         allocator: std.mem.Allocator,
         scid: ConnectionId,
@@ -327,7 +327,7 @@ pub const NativeConnection = struct {
         return self;
     }
 
-    /// Queue client CRYPTO data (e.g. ClientHello at .initial or ClientFinished at .handshake).
+    /// 入队客户端 CRYPTO 数据（如 .initial 的 ClientHello 或 .handshake 的 ClientFinished）。
     pub fn submitCryptoData(self: *NativeConnection, level: CryptoLevel, data: []const u8) !void {
         const space: retransmit.Space = switch (level) {
             .initial => .initial,
@@ -349,13 +349,13 @@ pub const NativeConnection = struct {
         self.flushCrypto();
     }
 
-    /// Install client-side Handshake encryption/decryption keys after ServerHello.
+    /// 在 ServerHello 之后安装客户端握手级加解密密钥。
     pub const installHandshakeKeys = @import("connection_keys.zig").installHandshakeKeys;
 
-    /// Install client-side 1-RTT application keys and transition connection to established.
+    /// 安装客户端 1-RTT 应用密钥并将连接切换为已建立。
     pub const installAppKeys = @import("connection_keys.zig").installAppKeys;
 
-    /// Apply decoded peer transport parameters to flow-control and stream limits.
+    /// 将解码后的对端传输参数应用到流控与流数量限制。
     pub fn applyPeerTransportParams(self: *NativeConnection, params: transport_params.ClientParams) void {
         self.peer_idle_timeout_ms = params.max_idle_timeout;
         self.peer_ack_delay_exponent = @intCast(params.ack_delay_exponent);
@@ -384,10 +384,10 @@ pub const NativeConnection = struct {
         }
     }
 
-    /// Allocate the next client-initiated bidirectional stream ID (0, 4, 8, ...).
+    /// 分配下一个客户端发起的双向流 ID（0, 4, 8, ...）。
     pub const openBidiStream = @import("connection_stream.zig").openBidiStream;
 
-    /// Allocate the next client-initiated unidirectional stream ID (2, 6, 10, ...).
+    /// 分配下一个客户端发起的单向流 ID（2, 6, 10, ...）。
     pub const openUniStream = @import("connection_stream.zig").openUniStream;
 
     pub fn deinit(self: *NativeConnection) void {
@@ -488,7 +488,7 @@ pub const NativeConnection = struct {
         }
     }
 
-    /// P0-opt: 本端 ACK 的 ack_delay 编码值（RFC 9000 §19.3.1）：自 largest_rx_pn
+    /// 本端 ACK 的 ack_delay 编码值（RFC 9000 §19.3.1）：自 largest_rx_pn（P0-opt）
     /// 接收到现在的 µs 数，按本端自己宣告的 ack_delay_exponent 缩放（对端用该
     /// exponent 解码）；封顶在本端宣告的 max_ack_delay，避免异常排队时对端过度校正。
     pub fn ackDelayEncoded(self: *const NativeConnection, space: *const PnSpace) u64 {
@@ -499,7 +499,7 @@ pub const NativeConnection = struct {
         return capped >> exp;
     }
 
-    /// P0-opt: 生成某空间的 ACK 帧（含真实 ack_delay）。常规接收路径用 rx_pns 的
+    /// 生成某空间的 ACK 帧（含真实 ack_delay）。常规接收路径用 rx_pns 的（P0-opt）
     /// 完整区间（含 gap）；若仅直接设置了 largest_rx_pn（少数单测）则退化为
     /// 「单区间确认 largest」。调用方均已确认 largest_rx_pn != null。
     pub fn appendAckFrame(self: *const NativeConnection, space: *const PnSpace, out: []u8) !usize {
@@ -572,7 +572,7 @@ pub const NativeConnection = struct {
         return earliest;
     }
 
-    /// A pending time-threshold loss takes priority over PTO (RFC 9002 §6.2).
+    /// 待处理的时间阈值丢包优先于 PTO（RFC 9002 §6.2）。
     pub fn recoveryDeadline(self: *const NativeConnection) ?u64 {
         if (self.gate.state == .closing or self.gate.state == .draining or self.gate.state == .closed) return null;
         return self.lossDeadline() orelse self.pto_deadline;
@@ -593,7 +593,7 @@ pub const NativeConnection = struct {
         short_packet.handleTimeout(self, now_ts);
     }
 
-    /// P0-opt: 把对端 ACK 的 ack_delay 编码值解码为 ns：raw µs×2^exponent，
+    /// 把对端 ACK 的 ack_delay 编码值解码为 ns：raw µs×2^exponent，（P0-opt）
     /// 封顶在对端宣告的 max_ack_delay（先除后乘避免移位溢出）。
     pub fn peerAckDelayNs(self: *const NativeConnection, raw: u64) u64 {
         const exp: u6 = @intCast(@min(self.peer_ack_delay_exponent, 63));
@@ -648,8 +648,8 @@ pub const NativeConnection = struct {
             } else if (same_cid or same_token) return error.InvalidPeerConnectionId;
         }
         const threshold = @max(self.peer_retire_prior_to, new_cid.retire_prior_to);
-        // Only ledger-backed application packets and ACK-only packets can be
-        // rebuilt safely. Other queued packets have no retained plaintext.
+        // 只有由账本支撑的应用报文和纯 ACK 报文才能
+        // 安全重建；其他已入队报文没有保留明文。
         if (self.active_peer_cid_sequence < threshold) {
             for (0..self.gate.tx_count) |i| {
                 const queued = &self.pending_tx[(self.gate.tx_head + i) % MAX_PENDING_TX];
@@ -662,7 +662,7 @@ pub const NativeConnection = struct {
         };
         if (!exists and new_cid.sequence >= threshold) active += 1;
         if (active > self.config.active_connection_id_limit) return error.PeerConnectionIdLimit;
-        // Bound retained identities so retired sequence reuse can still be detected.
+        // 限制保留标识的数量，以便仍能检测已退役序列的复用。
         if (!exists and self.peer_cids.items.len >= 128) return error.PeerConnectionIdLimit;
         if (!exists) try self.peer_cids.ensureUnusedCapacity(self.allocator, 1);
         var ids: [129]retransmit.RangeId = undefined;
@@ -707,7 +707,7 @@ pub const NativeConnection = struct {
         self.flushRetransmissions();
     }
 
-    /// Stop transmission when a queued packet cannot be rebuilt after CID retirement.
+    /// 当已入队报文在 CID 退役后无法重建时停止发送。
     pub fn abortCidRetirement(self: *NativeConnection) void {
         self.onPeerClose();
     }
@@ -888,7 +888,7 @@ pub const NativeConnection = struct {
         if (include_ack) pos += try self.appendAckFrame(pn_space, payload[pos..]);
         pos += try FrameWriter.writeCrypto(payload[pos..], snapshot.offset, snapshot.payload);
         if (space == .initial) {
-            // P2-opt: QUIC Packet Coalescing (RFC 9000 §12.2 / §14.1)
+            // P2-opt：QUIC Packet Coalescing（RFC 9000 §12.2 / §14.1）
             // 若 Handshake 也有数据待发，Initial 不需要单独 padding 到 1200 字节，
             // 由引擎在发送时聚合为单个 UDP 数据报并补齐 1200 字节。
             const handshake_ready = self.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.handshake)] != 0;
@@ -930,7 +930,7 @@ pub const NativeConnection = struct {
         return self.sendStreamDataWithStatic(stream_id, data, fin, false);
     }
 
-    /// P1-opt: 零拷贝静态 payload 借用下发（省去 retransmit_ledger 内部的 dupe 堆分配）
+    /// 零拷贝静态 payload 借用下发（省去 retransmit_ledger 内部的 dupe 堆分配）（P1-opt）
     pub fn sendStreamDataStatic(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) !void {
         return self.sendStreamDataWithStatic(stream_id, data, fin, true);
     }

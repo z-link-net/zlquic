@@ -1,4 +1,4 @@
-// engine/ngtcp2/crypto.zig
+//! QUIC 数据面加密适配层。
 // QUIC 数据面加密适配层 — 通过 CryptoProvider 接口委托 zlcore 执行实际加密
 //
 // 加密边界：

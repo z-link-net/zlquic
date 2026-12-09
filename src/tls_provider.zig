@@ -1,4 +1,4 @@
-// tls_provider.zig
+//! QUIC TLS 握手提供者接口。
 // QUIC TLS 握手提供者接口（TlsHandshakeProvider）
 //
 // 职责边界：
@@ -150,7 +150,9 @@ pub const TlsHandshakeProvider = struct {
         freeSecrets: *const fn (*anyopaque, allocator: std.mem.Allocator, secrets: *AppSecrets) void,
     };
 
-    // === 便捷方法 ===
+    // ============================================================================
+    // 便捷方法
+    // ============================================================================
 
     pub fn processClientHello(self: TlsHandshakeProvider, allocator: std.mem.Allocator, ch_data: []const u8, transport_params: []const u8) !ServerFlight {
         return self.vtable.processClientHello(self.ptr, allocator, ch_data, transport_params);

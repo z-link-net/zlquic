@@ -1,4 +1,4 @@
-// engine/ngtcp2/engine.zig
+//! ngtcp2 QUIC 引擎实现。
 // ngtcp2 QUIC 引擎实现
 //
 // 依赖边界：
@@ -433,7 +433,7 @@ pub const Ngtcp2Engine = struct {
         // L-1: 不再设置全局 CryptoProvider；encrypt/decrypt/hp_mask 回调
         // 通过 native_handle 中的 AeadCtxWrapper/HpCtxWrapper 获取 provider
 
-        // Initialize ALL callbacks to avoid undefined behavior
+        // 初始化所有回调以避免未定义行为
         @memset(std.mem.asBytes(&self.callbacks), 0);
 
         // Core crypto callbacks — 通过 CryptoProvider 接口委托 zlcore
@@ -442,30 +442,30 @@ pub const Ngtcp2Engine = struct {
         self.callbacks.decrypt = crypto.decryptCallback;
         self.callbacks.hp_mask = crypto.hpMaskCallback;
 
-        // Stream callbacks
+        // 流回调
         self.callbacks.recv_stream_data = recvStreamDataCallback;
         self.callbacks.stream_open = streamOpenCallback;
         self.callbacks.stream_close = streamCloseCallback;
 
-        // Connection ID management
+        // 连接 ID 管理
         self.callbacks.rand = randCallback;
         self.callbacks.get_new_connection_id = getNewConnectionIdCallback;
         self.callbacks.remove_connection_id = removeConnectionIdCallback;
 
-        // Key update
+        // 密钥更新
         self.callbacks.update_key = updateKeyCallback;
 
-        // Handshake
+        // 握手
         self.callbacks.recv_client_initial = recvClientInitialCallback;
 
-        // Version negotiation
+        // 版本协商
         self.callbacks.version_negotiation = versionNegotiationCallback;
 
         // 握手完成 / 对端 Stateless Reset（此前无回调，事件被静默吞掉）
         self.callbacks.handshake_completed = handshakeCompletedCallback;
         self.callbacks.recv_stateless_reset = recvStatelessResetCallback;
 
-        // Required by ngtcp2 for ownership cleanup / path challenge.
+        // ngtcp2 所有权清理 / 路径挑战所需。
         self.callbacks.delete_crypto_aead_ctx = crypto.deleteCryptoAeadCtxCallback;
         self.callbacks.delete_crypto_cipher_ctx = crypto.deleteCryptoCipherCtxCallback;
         self.callbacks.get_path_challenge_data = getPathChallengeDataCallback;
@@ -680,7 +680,7 @@ pub const Ngtcp2Engine = struct {
         };
         try self.issueStatelessResetToken(ctx, remote_addr);
 
-        // Create ngtcp2 settings and transport parameters
+        // 创建 ngtcp2 设置与传输参数
         var settings: c.ngtcp2_settings = undefined;
         var params: c.ngtcp2_transport_params = undefined;
         c.ngtcp2_settings_default_versioned(c.NGTCP2_SETTINGS_VERSION, &settings);
@@ -881,8 +881,8 @@ pub const Ngtcp2Engine = struct {
             self.counters.stateless_reset_skipped +|= 1;
             return null;
         }
-        // RFC 9000 §10.3: An endpoint MUST NOT send a Stateless Reset in response to a packet
-        // that it is able to determine is a Long Header packet or is not a QUIC packet.
+        // RFC 9000 §10.3：端点不得在能够判定报文为长头包
+        // 或非 QUIC 包时发送 Stateless Reset。
         if (in[0] & 0x80 != 0) {
             self.counters.stateless_reset_skipped +|= 1;
             return null;
@@ -962,7 +962,7 @@ pub const Ngtcp2Engine = struct {
     }
 
     pub fn ingestPacket(self: *Ngtcp2Engine, data: []const u8, addr: trait.RemoteAddr) anyerror!?*ConnectionContext {
-        // Parse long/short header to extract CID
+        // 解析长/短头以提取 CID
         var dest_cid: c.ngtcp2_version_cid = undefined;
         const rv = c.ngtcp2_pkt_decode_version_cid(&dest_cid, data.ptr, data.len, 8);
         if (rv < 0) {
@@ -1018,7 +1018,7 @@ pub const Ngtcp2Engine = struct {
         var path: c.ngtcp2_path = undefined;
         ctx.initPath(&path);
 
-        // Call ngtcp2 to ingest the packet
+        // 调用 ngtcp2 接收报文
         const ts: c.ngtcp2_tstamp = ctx.getMonotonicTs();
         const read_rv = c.ngtcp2_conn_read_pkt(ctx.conn, &path, null, data.ptr, data.len, ts);
         if (read_rv < 0) {
@@ -1673,7 +1673,7 @@ pub const Ngtcp2Engine = struct {
             defer qc.finishH3PendingDrain();
             for (pending_stream_ids) |sid| {
                 const stream = qc.getStream(sid) orelse continue;
-                // RFC 9000 §2.1 & RFC 9114 §4.1:
+                // RFC 9000 §2.1 与 RFC 9114 §4.1：
                 // HTTP/3 请求流必须是客户端发起的双向流 (stream.id & 0x03 == 0)
                 // 单向流 (stream.id & 0x02 != 0) 为 Control/QPACK 流，不作为请求解析
                 if ((stream.id & 0x03) != 0) {

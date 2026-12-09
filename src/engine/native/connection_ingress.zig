@@ -1,5 +1,5 @@
-//! Native QUIC 连接的数据报入口：解析/跳过 PADDING、按长/短头分派到
-//! Initial / Handshake / 0-RTT / 1-RTT 处理，并在末尾冲刷重传与响应。
+//! Native QUIC 连接的数据报入口：解析/跳过 PADDING，并按长/短头分派。
+//! 支持 Initial / Handshake / 0-RTT / 1-RTT，并在末尾冲刷重传与响应。
 //!
 //! 从 connection.zig 迁出（native 内聚）。以 `self: anytype` 接收连接，
 //! 只访问字段与公开方法，避免与 connection.zig 形成 import 环。
@@ -34,8 +34,8 @@ pub fn ingestDatagram(self: anytype, raw_pkt: []const u8, now_ts: u64) !void {
         if (is_long) {
             const raw_hdr = Header.parseRaw(remaining, self.scid.len) catch break;
             const lh = raw_hdr.long_header;
-            // The rule applies to the UDP datagram, including an Initial
-            // that follows another coalesced long-header packet.
+            // 该规则作用于 UDP 数据报，包括紧随另一个
+            // 合并长头报文之后的 Initial。
             if (lh.packet_type == .initial and raw_pkt.len < 1200) break;
 
             consumed = switch (lh.packet_type) {

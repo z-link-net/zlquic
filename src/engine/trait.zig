@@ -1,4 +1,4 @@
-// engine/trait.zig
+//! QUIC 引擎抽象接口。
 // QUIC 引擎抽象接口（VTable 模式）
 //
 // zlquic 自包含的类型定义，不依赖 zlcore。

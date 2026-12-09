@@ -1,3 +1,4 @@
+//! 客户端对端证书校验（含 ML-DSA-65）。
 const std = @import("std");
 const Certificate = std.crypto.Certificate;
 const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;

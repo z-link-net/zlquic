@@ -1,4 +1,4 @@
-//! Stream flow-control, credit accounting, and reset handling for the native QUIC connection.
+//! Native QUIC 连接的流控、额度统计与重置处理。
 const std = @import("std");
 const transport_params = @import("transport_params.zig");
 const short_packet = @import("short_packet.zig");
@@ -7,8 +7,8 @@ const MAX_RETAINED_STREAMS = conn_types.MAX_RETAINED_STREAMS;
 const Stream = conn_types.Stream;
 const Frame = conn_types.Frame;
 
-/// Effective cumulative bidi stream credit we have advertised. Falls back
-/// to the transport-param baseline when no runtime credit is tracked.
+/// 我们已通告的有效累计双向流额度。未跟踪运行时额度时
+/// 回退到传输参数基线。
 pub fn streamSentLimitBidi(self: anytype) u64 {
     return if (self.max_streams_sent_bidi != 0) self.max_streams_sent_bidi else transport_params.nativeStreamLimits(self.config).bidi;
 }
@@ -106,24 +106,24 @@ pub fn queueConnectionCredit(self: anytype) !void {
     if (self.data_consumed +| (window / 2) < self.max_data_local) return;
     const limit = @min(self.data_consumed +| window, (1 << 62) - 1);
     if (limit <= self.max_data_local) return;
-    // If the ledger is full, leave the old limit and retry on ACK or TX
-    // completion; consumption is retained in data_consumed.
+    // 若账本已满，则保留旧上限并在 ACK 或 TX 完成时重试；
+    // 消费量保留在 data_consumed 中。
     if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
     _ = try self.retransmit_ledger.add(.{ .max_data = .{ .maximum = limit } }, .application, 0, &.{});
     self.max_data_local = limit;
 }
 
-/// RFC 9000 §4.6: as peer-initiated bidi streams complete, slide the
-/// cumulative MAX_STREAMS window forward so long-lived connections can keep
-/// opening streams beyond the initial transport-param credit. Only active on
-/// server connections with injected runtime credit (max_streams_sent_*!=0).
+/// RFC 9000 §4.6：对端发起的双向流完成后，向前滑动
+/// 累计 MAX_STREAMS 窗口，使长连接能够持续开流，
+/// 超过初始传输参数额度。仅在注入了运行时额度
+/// （max_streams_sent_*!=0）的服务端连接上生效。
 pub fn queueStreamLimits(self: anytype) !void {
     if (self.max_streams_sent_bidi == 0) return;
     const window = transport_params.nativeStreamLimits(self.config).bidi;
     if (self.peer_bidi_streams_closed +| (window / 2) < self.max_streams_sent_bidi) return;
     const desired = @min(self.peer_bidi_streams_closed +| window, (1 << 60));
     if (desired <= self.max_streams_sent_bidi) return;
-    // Ledger full: keep the old limit and retry on the next flush/ACK.
+    // 账本已满：保留旧上限并在下次冲刷/ACK 时重试。
     if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return;
     _ = try self.retransmit_ledger.add(.{ .max_streams = .{ .is_bidi = true, .maximum = desired } }, .application, 0, &.{});
     self.max_streams_sent_bidi = desired;
@@ -154,8 +154,8 @@ pub fn queueStreamCredits(self: anytype) !void {
     }
 }
 
-/// Consume a contiguous prefix only after the application releases all
-/// borrowed views. Credits remain pending until they can be queued.
+/// 仅在应用释放所有借用视图后消费连续前缀。
+/// 额度会保持待处理，直到能够入队。
 pub fn processPeerUniStream(self: anytype, id: i64, stream: *Stream) !void {
     return short_packet.processPeerUniStream(self, id, stream);
 }

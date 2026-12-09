@@ -1,4 +1,4 @@
-//! Native QUIC connection behavior tests.
+//! Native QUIC 连接行为测试。
 const std = @import("std");
 const connection_mod = @import("connection.zig");
 const packet = @import("packet.zig");
@@ -186,10 +186,10 @@ test "connection: invalid HTTP3 frame closes with application error" {
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
     const prov = provider.provider();
     const cases = [_]struct { request: []const u8, code: u64 }{
-        .{ .request = &.{ 1, 5, 0 }, .code = 0x106 }, // truncated HEADERS payload
-        .{ .request = &.{0x40}, .code = 0x106 }, // truncated frame type
-        .{ .request = &.{ 0, 0 }, .code = 0x105 }, // DATA before HEADERS
-        .{ .request = &.{ 1, 4, 0, 0, 0xff, 0x7f }, .code = 0x200 }, // invalid QPACK index
+        .{ .request = &.{ 1, 5, 0 }, .code = 0x106 }, // 截断的 HEADERS 载荷
+        .{ .request = &.{0x40}, .code = 0x106 }, // 截断的帧类型
+        .{ .request = &.{ 0, 0 }, .code = 0x105 }, // HEADERS 之前的 DATA
+        .{ .request = &.{ 1, 4, 0, 0, 0xff, 0x7f }, .code = 0x200 }, // 无效的 QPACK 索引
     };
     for (cases) |case| {
         const conn = try testStreamConnection(testing.allocator, prov);
@@ -303,7 +303,7 @@ test "connection: ACK decimation delays ACK until second packet or reordering or
     client.tx_hp = try prov.hpCreate(&hp);
     @memcpy(&client.tx_iv, &iv);
 
-    // 1. Packet 0: normal stream data without FIN
+    // 1. 报文 0：不带 FIN 的普通流数据
     var payload: [128]u8 = undefined;
     const p0_len = try FrameWriter.writeStream(&payload, 0, 0, "hello", false);
     var wire: [256]u8 = undefined;
@@ -370,7 +370,7 @@ test "connection: consumed connection credit is sent and survives a lost update"
     var iter = FrameIterator.init(decoded.payload);
     try testing.expectEqual(@as(u64, window + window / 2), (try iter.next()).?.max_data);
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = 0, .ack_delay = 0, .first_ack_range = 0 });
-    conn.consumePendingTxAt(201); // queued probe survives a late ACK safely
+    conn.consumePendingTxAt(201); // 已入队探测报文在迟到 ACK 下仍安全存活
     try testing.expect(conn.retransmit_ledger.select(.application, true) == null);
 }
 
@@ -563,8 +563,8 @@ test "connection: peer control consumes split frames and detects duplicate qpack
     conn.gate.state = .established;
     const ctrl = try Stream.init(a, 2);
     try conn.streams.put(a, 2, ctrl);
-    // SETTINGS frame split at every byte, followed by an unknown frame whose
-    // payload is also split. The unknown payload is consumed as it arrives.
+    // SETTINGS 帧逐字节切分，后跟一个未知帧，其
+    // 载荷同样切分。未知载荷在到达时被消费。
     const bytes = [_]u8{ 0, 4, 2, 1, 0, 0x21, 4, 1, 2, 3, 4 };
     for (bytes, 0..) |byte, i| {
         try ctrl.ingestRxDataAtOffset(i, &.{byte}, false);
@@ -606,7 +606,7 @@ test "connection: zero capacity QPACK instructions are validated incrementally" 
     conn.gate.state = .established;
     const enc = try Stream.init(a, 2);
     try conn.streams.put(a, 2, enc);
-    // A non-minimal QUIC stream type split across packets, then capacity 0.
+    // 非最小 QUIC 流类型跨报文切分，随后容量为 0。
     try enc.ingestRxDataAtOffset(0, &.{0x40}, false);
     try conn.processPeerUniStream(2, enc);
     try enc.ingestRxDataAtOffset(1, &.{0x02}, false);
@@ -616,14 +616,14 @@ test "connection: zero capacity QPACK instructions are validated incrementally" 
     try std.testing.expectEqual(@as(usize, 0), enc.getRxData().len);
     const dec = try Stream.init(a, 6);
     try conn.streams.put(a, 6, dec);
-    // Stream Cancellation with a split prefixed integer is legal at capacity 0.
+    // 带切分前缀整数的 Stream Cancellation 在容量 0 时合法。
     try dec.ingestRxDataAtOffset(0, &.{ 0x03, 0x7f }, false);
     try conn.processPeerUniStream(6, dec);
     try std.testing.expectEqual(@as(usize, 1), dec.getRxData().len);
     try dec.ingestRxDataAtOffset(2, &.{0x01}, false);
     try conn.processPeerUniStream(6, dec);
     try std.testing.expectEqual(@as(usize, 0), dec.getRxData().len);
-    // Nonzero capacity is rejected immediately, without waiting for the integer.
+    // 非零容量立即被拒绝，无需等待该整数。
     try enc.ingestRxDataAtOffset(3, &.{0x3f}, false);
     try conn.processPeerUniStream(2, enc);
     try std.testing.expectEqual(@TypeOf(conn.gate.state).closing, conn.gate.state);
@@ -797,10 +797,10 @@ test "connection: configured tracker sustains and releases more than 64 ledger p
     }
     try testing.expectEqual(count, conn.app_sent.count);
     try testing.expectEqual(count * payload.len, conn.retransmit_ledger.payload_bytes);
-    // Sparse ACKs retire out-of-order packets and mark sufficiently older packets lost.
+    // 稀疏 ACK 会回收乱序报文，并将足够旧的报文标记为丢失。
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = count - 1, .ack_delay = 0, .first_ack_range = 0 });
     try testing.expect(conn.app_sent.count < count);
-    // ACK the whole window; ledger must release payload even for earlier lost copies.
+    // ACK 整个窗口；即使更早的副本已丢失，账本也必须释放载荷。
     try conn.onAck(&conn.app_space, &conn.app_sent, .{ .largest_acknowledged = count - 1, .ack_delay = 0, .first_ack_range = count - 1 });
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
     try testing.expectEqual(@as(usize, 0), conn.app_sent.bytes_in_flight);

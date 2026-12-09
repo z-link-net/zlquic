@@ -1,4 +1,4 @@
-// engine/native/h3_adapter.zig
+//! Native QUIC 与 HTTP/3 状态机适配层。
 // Native QUIC 与 RFC 9114 HTTP/3 状态机适配层
 //
 // 职责：
@@ -28,15 +28,15 @@ pub const NativeH3Handler = struct {
         self: *NativeH3Handler,
         stream: *stream_mod.Stream,
     ) !?http3.Request {
-        // FIN is only marked received after all bytes up to the final offset
-        // have been reassembled. A valid HEADERS prefix is not a complete request.
+        // 只有在最终偏移之前的全部字节都重组完成后，
+        // 才会标记 FIN 已接收。合法的 HEADERS 前缀并不代表完整请求。
         if (!stream.fin_received) return null;
         const data = stream.getRxData();
         var req = try http3.parseRequest(data, self.allocator);
         errdefer req.deinit(self.allocator);
 
-        // parseRequest may borrow a single DATA frame from the stream. Keep the
-        // returned request valid even if the stream buffer is reused or freed.
+        // parseRequest 可能借用流中的单个 DATA 帧。即使流缓冲区
+        // 被复用或释放，也要保证返回的请求仍然有效。
         if (req.body.len > 0) {
             const body = try self.allocator.dupe(u8, req.body);
             errdefer self.allocator.free(body);
@@ -139,7 +139,7 @@ test "h3_adapter: NativeH3Handler waits for complete FIN and owns request body" 
 
     try stream.ingestRxDataAtOffset(0, bytes.items[0..header_end], false);
     try testing.expect((try handler.tryProcessRequest(stream)) == null);
-    // FIN can arrive before the gap preceding it; neither is ready to dispatch.
+    // FIN 可能先于其前面的空洞到达；两者都还不能分派。
     try stream.ingestRxDataAtOffset(header_end + 3, bytes.items[header_end + 3 ..], true);
     try testing.expect((try handler.tryProcessRequest(stream)) == null);
     try stream.ingestRxDataAtOffset(header_end, bytes.items[header_end .. header_end + 3], false);

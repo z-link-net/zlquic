@@ -1,4 +1,4 @@
-// http3/server.zig
+//! RFC 9114 HTTP/3 服务端请求与响应编解码。
 // RFC 9114 HTTP/3 基础帧解包与服务端请求/响应编解码器
 const std = @import("std");
 const qpack = @import("qpack.zig");
@@ -458,7 +458,7 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                                 has_authority = true;
                             } else if (std.mem.eql(u8, h.name, ":protocol")) {
                                 if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
-                                // valid RFC 8441 extended CONNECT pseudo-header
+                                // 合法的 RFC 8441 扩展 CONNECT 伪头
                             } else {
                                 return error.InvalidMessage;
                             }
@@ -766,22 +766,22 @@ test "server: HTTP/3 ResponseTemplate matches dynamic encodeResponse exactly" {
         .{ .name = "alt-svc", .value = "h3=\":8443\"; ma=86400; persist=1" },
     };
 
-    // 1. Verify ROOT_200_FINAL
+    // 1. 校验 ROOT_200_FINAL
     const root_tmpl = getResponseTemplate(200, &default_headers, "Hello Final");
     try std.testing.expect(root_tmpl != null);
     try std.testing.expectEqualSlices(u8, ResponseTemplate.ROOT_200_FINAL, root_tmpl.?);
 
-    // 2. Verify STATUS_200_FINAL
+    // 2. 校验 STATUS_200_FINAL
     const status_tmpl = getResponseTemplate(200, &default_headers, "UP-AND-OK");
     try std.testing.expect(status_tmpl != null);
     try std.testing.expectEqualSlices(u8, ResponseTemplate.STATUS_200_FINAL, status_tmpl.?);
 
-    // 3. Verify NOT_FOUND_404_FINAL
+    // 3. 校验 NOT_FOUND_404_FINAL
     const not_found_tmpl = getResponseTemplate(404, &default_headers, "Not Found");
     try std.testing.expect(not_found_tmpl != null);
     try std.testing.expectEqualSlices(u8, ResponseTemplate.NOT_FOUND_404_FINAL, not_found_tmpl.?);
 
-    // 4. Verify encodeResponse uses template
+    // 4. 校验 encodeResponse 使用模板
     var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
     defer wire.deinit(allocator);
     try encodeResponse(.{

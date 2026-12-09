@@ -1,4 +1,4 @@
-// quic/stream.zig
+//! QUIC 流抽象与流控。
 // QUIC 流抽象（RFC 9000 第 2 章、第 4 章 流控）
 //
 // 职责：
@@ -388,10 +388,10 @@ pub const Stream = struct {
         self.rx_read_offset = 0;
     }
 
-    /// Consume the contiguous bytes currently exposed to the application.
-    /// Call only after all borrowed views are released. Out-of-order buffered
-    /// chunks are retained until their missing prefix arrives.
-    /// Release receive storage while retaining offsets and final-size state.
+    /// 消费当前暴露给应用的连续字节。
+    /// 仅在所有借用视图释放后调用。乱序缓冲的
+    /// 数据块会保留，直到缺失前缀到达。
+    /// 释放接收存储，同时保留偏移与最终大小状态。
     pub fn discardRxBuffers(self: *Stream) void {
         for (self.buffered_chunks.items) |chunk| self.allocator.free(chunk.data);
         self.buffered_chunks.deinit(self.allocator);

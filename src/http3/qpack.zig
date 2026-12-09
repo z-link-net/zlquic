@@ -1,4 +1,4 @@
-// http3/qpack.zig
+//! RFC 9204 QPACK 头部压缩与解压缩。
 // RFC 9204 QPACK 头部压缩与解压缩实现（精简高效版）
 // 支持：
 //   - RFC 9204 附录 A 静态字典查找与索引还原
@@ -221,7 +221,7 @@ pub fn encodeHeaderField(h: Header, out: *std.ArrayListUnmanaged(u8), allocator:
     if (match.exact) |idx| {
         // 1. 完全命中静态表：Indexed Field Line - Static (11xxxxxx)
         // 首位 1，T=1 (Static)，6-bit Index
-        // RFC 9204 §4.5.2 Indexed Field Line Section Prefix (6 bits)
+        // RFC 9204 §4.5.2 Indexed Field Line 段前缀（6 位）
         // 6 位前缀可表达 0..62；63 = 续接变量整数标记，必须走 0xff + varint。
         if (idx < 63) {
             try out.append(allocator, @as(u8, @intCast(0xc0 | idx)));
@@ -357,7 +357,7 @@ pub fn decodeHeadersWithDyn(
     while (offset < data.len) {
         const b = data[offset];
         if ((b & 0xc0) == 0xc0) {
-            // 1. Indexed Field Line - Static (11xxxxxx)
+            // 1. Indexed Field Line - 静态（11xxxxxx）
             var idx: usize = b & 0x3f;
             offset += 1;
             if (idx == 0x3f) {
@@ -372,9 +372,9 @@ pub fn decodeHeadersWithDyn(
                 .value = STATIC_TABLE[idx].value,
             });
         } else if ((b & 0xc0) == 0x80) {
-            // 2. Indexed Field Line - Dynamic (10xxxxxx)
+            // 2. Indexed Field Line - 动态（10xxxxxx）
             // RFC 9204 §4.5.2: 动态表索引引用
-            if (dyn_table == null) return error.InvalidQpackInstruction; // fail-closed
+            if (dyn_table == null) return error.InvalidQpackInstruction; // 失败即关闭（fail-closed）
             var dyn_idx: usize = b & 0x3f;
             offset += 1;
             if (dyn_idx == 0x3f) {
@@ -389,7 +389,7 @@ pub fn decodeHeadersWithDyn(
                 .value = entry.value,
             });
         } else if ((b & 0xd0) == 0x50) {
-            // 3. Literal Field Line with Name Reference - Static (0101xxxx)
+            // 3. 带名称引用的 Literal Field Line - 静态（0101xxxx）
             offset += 1;
             var idx: usize = b & 0x0f;
             if (idx == 0x0f) {
@@ -406,9 +406,9 @@ pub fn decodeHeadersWithDyn(
                 .value = str_res.str,
             });
         } else if ((b & 0xd0) == 0x40) {
-            // 4. Literal Field Line with Name Reference - Dynamic (0100xxxx)
+            // 4. 带名称引用的 Literal Field Line - 动态（0100xxxx）
             // RFC 9204 §4.5.4: 动态表名称引用
-            if (dyn_table == null) return error.InvalidQpackInstruction; // fail-closed
+            if (dyn_table == null) return error.InvalidQpackInstruction; // 失败即关闭（fail-closed）
             offset += 1;
             var dyn_idx: usize = b & 0x0f;
             if (dyn_idx == 0x0f) {
@@ -425,7 +425,7 @@ pub fn decodeHeadersWithDyn(
                 .value = str_res.str,
             });
         } else if ((b & 0xe0) == 0x20) {
-            // 5. Literal Field Line without Name Reference (001xxxxx)
+            // 5. 不带名称引用的 Literal Field Line（001xxxxx）
             const name_res = try decodePrefixedString(data[offset..], allocated_strings, allocator, 3);
             offset += name_res.read_len;
             const val_res = try decodeString(data[offset..], allocated_strings, allocator);
@@ -782,7 +782,7 @@ test "qpack: QPACK 6-bit prefix boundary idx=62/63/64 wire bytes" {
         try std.testing.expectEqualStrings(STATIC_TABLE[63].name, decoded.items[0].name);
     }
 
-    // idx 64 = "content-length: 0" (0xFF 0x01)
+    // idx 64 = "content-length: 0"（0xFF 0x01）
     {
         var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
         defer wire.deinit(allocator);
@@ -975,7 +975,7 @@ test "qpack: QPACK literal name three bit length boundaries" {
     const allocator = std.testing.allocator;
     for ([_]usize{ 1, 6, 7, 8, 134, 135 }) |len| {
         var name: [135]u8 = undefined;
-        @memset(name[0..len], '~'); // Huffman expands this character.
+        @memset(name[0..len], '~'); // Huffman 会展开该字符。
         var wire: std.ArrayListUnmanaged(u8) = .empty;
         defer wire.deinit(allocator);
         try encodeHeaders(&.{.{ .name = name[0..len], .value = "" }}, &wire, allocator);
@@ -995,7 +995,7 @@ test "qpack: QPACK literal name three bit length boundaries" {
 
 test "qpack: QPACK literal name Huffman standard bytes and truncation" {
     const allocator = std.testing.allocator;
-    // RFC 7541 Huffman representation of www.example.com, embedded in QPACK.
+    // RFC 7541 中 www.example.com 的 Huffman 表示，嵌入 QPACK。
     const wire = [_]u8{ 0, 0, 0x2f, 5, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff, 0, 0xd1 };
     var decoded: std.ArrayListUnmanaged(Header) = .empty;
     defer decoded.deinit(allocator);
@@ -1022,12 +1022,12 @@ test "qpack: QPACK RFC 9204 required count wrapping and base references" {
     defer headers.deinit(a);
     var owned: std.ArrayListUnmanaged([]const u8) = .empty;
     defer freeOwnedStrings(a, &owned);
-    // RFC 9204 section 4.5.1.1: 10 inserts and encoded count 4 imply RIC 9.
-    // Delta Base 0 makes relative index 0 refer to absolute index 8.
+    // RFC 9204 §4.5.1.1：10 次插入且编码计数为 4，意味着 RIC 为 9。
+    // Delta Base 为 0，使相对索引 0 指向绝对索引 8。
     try decodeHeadersWithDyn(&.{ 4, 0, 0x80 }, &headers, &owned, a, &table);
     try std.testing.expectEqualStrings("a", headers.items[0].name);
     headers.clearRetainingCapacity();
-    // Base 8, post-base index 0 also references absolute index 8.
+    // Base 为 8 时，post-base 索引 0 也引用绝对索引 8。
     try decodeHeadersWithDyn(&.{ 4, 0x80, 0x10 }, &headers, &owned, a, &table);
     try std.testing.expectEqual(@as(usize, 1), headers.items.len);
     try std.testing.expectError(error.InvalidQpackIndex, decodeHeadersWithDyn(&.{ 0, 0, 0x80 }, &headers, &owned, a, &table));

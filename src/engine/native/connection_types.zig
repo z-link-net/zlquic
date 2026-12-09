@@ -1,4 +1,4 @@
-//! Pure value types shared by the native QUIC connection state machine.
+//! Native QUIC 连接状态机共享的纯值类型。
 const std = @import("std");
 const trait = @import("../trait.zig");
 const packet = @import("packet.zig");
@@ -37,15 +37,15 @@ pub const PnSpace = struct {
     crypto_keys: LevelCrypto = .{},
     next_tx_pn: u64 = 0,
     largest_rx_pn: ?u64 = null,
-    /// P0-opt: largest_rx_pn 所在数据报的接收时刻（ns）。出向 ACK 的 ack_delay
+    /// largest_rx_pn 所在数据报的接收时刻（ns）。出向 ACK 的 ack_delay（P0-opt）
     /// 自此计时（RFC 9000 §19.3.1）；0 表示未采样（上报 0）。
     largest_rx_ts: u64 = 0,
-    /// P0-opt: 接收包号区间集合，用于生成带 gap 的完整 ACK（取代只确认 largest）。
+    /// 接收包号区间集合，用于生成带 gap 的完整 ACK（取代只确认 largest）（P0-opt）。
     /// 与 largest_rx_pn 同步更新；仅在 deinit/空间丢弃时重置。
     rx_pns: frame.RxPacketRanges = .{},
     largest_acked_pn: ?u64 = null,
     ack_needed: bool = false,
-    /// P3-opt: ACK Decimation (RFC 9002 §2.1) 累计未确认的 ack-eliciting 包数
+    /// ACK Decimation (RFC 9002 §2.1) 累计未确认的 ack-eliciting 包数（P3-opt）
     ack_eliciting_rx_count: u8 = 0,
     crypto_tx_offset: u64 = 0,
     crypto_rx_offset: u64 = 0,
@@ -135,7 +135,7 @@ pub const CryptoMessage = struct {
     }
 };
 
-/// Reassembles multi-message client handshake CRYPTO stream (EE + Cert + CV + Finished).
+/// 重组多消息客户端握手 CRYPTO 流（EE + Cert + CV + Finished）。
 pub const CryptoStreamBuffer = struct {
     bytes: []u8 = &.{},
     seen: []u8 = &.{},

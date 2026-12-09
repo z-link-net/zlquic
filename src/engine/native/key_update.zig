@@ -1,6 +1,6 @@
-//! RFC 9001 §6 packet key rotation for 1-RTT packets.
-//! The owner supplies handshake confirmation, ACK eligibility, packet numbers,
-//! and a PTO-based time to retire old receive keys.
+//! RFC 9001 §6 的 1-RTT 包密钥轮换。
+//! 由所有者提供握手确认、ACK 资格、包号，
+//! 以及基于 PTO 的旧接收密钥退役时间。
 const std = @import("std");
 const cp = @import("../../crypto_provider.zig");
 const tp = @import("../../tls_provider.zig");
@@ -47,7 +47,7 @@ pub const KeyUpdate = struct {
     first_current_pn: ?u64 = null,
     largest_current_pn: ?u64 = null,
 
-    /// Installs first-generation traffic keys. HP keys are never rotated.
+    /// 安装第一代流量密钥。HP 密钥永不轮换。
     pub fn init(prov: cp.CryptoProvider, secrets: *const tp.AppSecrets) !KeyUpdate {
         const suite = secrets.cipher_suite;
         var self = KeyUpdate{ .prov = prov, .suite = suite };
@@ -76,13 +76,13 @@ pub const KeyUpdate = struct {
         self.tx_hp = null;
     }
 
-    /// Caller chooses the retirement time (normally no later than 3 PTO).
+    /// 调用方选择退役时间（通常不晚于 3 个 PTO）。
     pub fn retireOld(self: *KeyUpdate) void {
         if (self.old_rx) |*old| old.destroy(self.prov);
         self.old_rx = null;
     }
 
-    /// ACK eligibility is established by the connection's sent-packet tracker.
+    /// ACK 资格由连接的已发送报文跟踪器确定。
     pub fn initiate(self: *KeyUpdate, handshake_confirmed: bool, current_phase_acked: bool) !void {
         if (!handshake_confirmed or !current_phase_acked or self.rx_phase != self.tx_phase) return error.KeyUpdateNotPermitted;
         const replacement = try Key.derive(self.prov, self.suite, &self.tx);
@@ -96,8 +96,8 @@ pub const KeyUpdate = struct {
         return crypto.protectShortPacketWithPhase(self.prov, &keys, dcid, pn, pn_len, self.tx_phase, plaintext, out);
     }
 
-    /// Header inspection is speculative; no phase or key change occurs before AEAD authentication.
-    /// The input's protected first byte and PN bytes are restored on every error.
+    /// 头部检查是推测性的；在 AEAD 认证前不会改变密钥阶段或密钥。
+    /// 发生任何错误时都会恢复输入受保护的首字节与 PN 字节。
     pub fn unprotect(self: *KeyUpdate, wire: []const u8, largest_rx_pn: u64, dcid_len: u8, plaintext: []u8) !crypto.UnprotectedPacket {
         const pn_offset = 1 + @as(usize, dcid_len);
         if (wire.len < pn_offset + 4 + 16) return error.BufferTooShort;
@@ -125,7 +125,7 @@ pub const KeyUpdate = struct {
         if (decoded_phase != phase or result.packet_number != pn or (hp.unprotected_first & 0x18) != 0) return error.InvalidPacketHeader;
 
         if (candidate == &self.next_rx) {
-            // Prepare all fallible work before changing phases or destroying keys.
+            // 在改变阶段或销毁密钥前，先完成所有可能失败的工作。
             var subsequent = try Key.derive(self.prov, self.suite, &self.next_rx);
             errdefer subsequent.destroy(self.prov);
             var response: ?Key = null;

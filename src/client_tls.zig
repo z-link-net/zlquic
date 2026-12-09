@@ -1,3 +1,4 @@
+//! 客户端 TLS 握手报文与密钥调度实现。
 const std = @import("std");
 const crypto = std.crypto;
 const tls = crypto.tls;
@@ -156,12 +157,12 @@ pub const QuicClientTls = struct {
         buf[0] = 0x01;
         p = 4;
 
-        // Legacy Version: 0x0303 (TLS 1.2)
+        // Legacy Version：0x0303（TLS 1.2）
         buf[p] = 0x03;
         buf[p + 1] = 0x03;
         p += 2;
 
-        // Client Random (32B)
+        // Client Random（32 字节）
         try fillRandom(buf[p .. p + 32]);
         p += 32;
 
@@ -169,13 +170,13 @@ pub const QuicClientTls = struct {
         buf[p] = 0;
         p += 1;
 
-        // Cipher Suites: 1 suite (TLS_AES_128_GCM_SHA256 = 0x1301)
+        // Cipher Suites：1 个套件（TLS_AES_128_GCM_SHA256 = 0x1301）
         std.mem.writeInt(u16, buf[p..][0..2], 2, .big);
         p += 2;
         std.mem.writeInt(u16, buf[p..][0..2], 0x1301, .big);
         p += 2;
 
-        // Legacy Compression: 1 byte (0x00)
+        // Legacy Compression：1 字节（0x00）
         buf[p] = 1;
         p += 1;
         buf[p] = 0;
@@ -186,31 +187,31 @@ pub const QuicClientTls = struct {
         p += 2;
         const ext_start = p;
 
-        // 1. supported_versions (0x002b) -> TLS 1.3 (0x0304)
+        // 1. supported_versions（0x002b）-> TLS 1.3（0x0304）
         if (p + 7 > buf.len) return error.BufferTooSmall;
         std.mem.writeInt(u16, buf[p..][0..2], 0x002b, .big);
         p += 2;
-        std.mem.writeInt(u16, buf[p..][0..2], 3, .big); // ext len
+        std.mem.writeInt(u16, buf[p..][0..2], 3, .big); // 扩展长度
         p += 2;
-        buf[p] = 2; // version list len
+        buf[p] = 2; // 版本列表长度
         p += 1;
         std.mem.writeInt(u16, buf[p..][0..2], 0x0304, .big);
         p += 2;
 
-        // 2. supported_groups (0x000a): X25519MLKEM768 then X25519
+        // 2. supported_groups（0x000a）：先 X25519MLKEM768，后 X25519
         if (p + 10 > buf.len) return error.BufferTooSmall;
         std.mem.writeInt(u16, buf[p..][0..2], 0x000a, .big);
         p += 2;
-        std.mem.writeInt(u16, buf[p..][0..2], 6, .big); // ext len
+        std.mem.writeInt(u16, buf[p..][0..2], 6, .big); // 扩展长度
         p += 2;
-        std.mem.writeInt(u16, buf[p..][0..2], 4, .big); // group list len
+        std.mem.writeInt(u16, buf[p..][0..2], 4, .big); // 组列表长度
         p += 2;
         std.mem.writeInt(u16, buf[p..][0..2], 0x11ec, .big); // X25519MLKEM768
         p += 2;
         std.mem.writeInt(u16, buf[p..][0..2], 0x001d, .big); // X25519
         p += 2;
 
-        // 3. key_share (0x0033): hybrid X25519MLKEM768 and X25519
+        // 3. key_share（0x0033）：混合 X25519MLKEM768 与 X25519
         const hybrid_share = MLKem768.PublicKey.encoded_length + 32;
         const shares_len = 4 + hybrid_share + 4 + 32;
         const key_share_ext_len = 2 + shares_len;
@@ -237,7 +238,7 @@ pub const QuicClientTls = struct {
         @memcpy(buf[p..][0..32], &self.pub_key);
         p += 32;
 
-        // 4. server_name (SNI = 0x0000)
+        // 4. server_name（SNI = 0x0000）
         if (host.len > 0) {
             if (p + 9 + host.len > buf.len) return error.BufferTooSmall;
             std.mem.writeInt(u16, buf[p..][0..2], 0x0000, .big);
@@ -255,7 +256,7 @@ pub const QuicClientTls = struct {
             p += host.len;
         }
 
-        // 5. ALPN (0x0010)
+        // 5. ALPN（0x0010）
         if (self.include_alpn) {
             const alpn_name = self.alpn;
             const alpn_ext_len = 2 + 1 + alpn_name.len;
@@ -275,19 +276,19 @@ pub const QuicClientTls = struct {
         // 6. signature_algorithms (0x000d)：TLS 1.3 服务端据此选择 CertificateVerify 算法
         //    证书不校验，但必须声明支持集合，否则服务端直接握手失败
         if (p + 18 > buf.len) return error.BufferTooSmall;
-        const sig_algs = [_]u16{ 0x0804, 0x0401, 0x0403, 0x0503, 0x0805, 0x0905 }; // ... + draft-ietf-tls-mldsa mldsa65 (0x0905)
+        const sig_algs = [_]u16{ 0x0804, 0x0401, 0x0403, 0x0503, 0x0805, 0x0905 }; // ... + draft-ietf-tls-mldsa 的 mldsa65（0x0905）
         std.mem.writeInt(u16, buf[p..][0..2], 0x000d, .big);
         p += 2;
-        std.mem.writeInt(u16, buf[p..][0..2], @intCast(2 + sig_algs.len * 2), .big); // ext len
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(2 + sig_algs.len * 2), .big); // 扩展长度
         p += 2;
-        std.mem.writeInt(u16, buf[p..][0..2], @intCast(sig_algs.len * 2), .big); // vector len
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(sig_algs.len * 2), .big); // 向量长度
         p += 2;
         for (sig_algs) |alg| {
             std.mem.writeInt(u16, buf[p..][0..2], alg, .big);
             p += 2;
         }
 
-        // 7. quic_transport_parameters (0x39)
+        // 7. quic_transport_parameters（0x39）
         if (local_tp.len > 0) {
             if (p + 4 + local_tp.len > buf.len) return error.BufferTooSmall;
             std.mem.writeInt(u16, buf[p..][0..2], 0x0039, .big);
@@ -390,7 +391,9 @@ pub const QuicClientTls = struct {
         else
             return error.NoServerKeyShare;
 
-        // === 派生 Handshake Secret (RFC 8446 §7.1) ===
+        // ============================================================================
+        // 派生 Handshake Secret (RFC 8446 §7.1)
+        // ============================================================================
         // Early Secret = HKDF-Extract(salt=0, IKM=0)
         const early_secret = HkdfSha256.extract(&self.zero_32, &self.zero_32);
         // Derived Secret = HKDF-Expand-Label(Early Secret, "derived", empty_hash, 32)
@@ -410,8 +413,10 @@ pub const QuicClientTls = struct {
         // 派生客户端 Finished 密钥
         self.c_finished_key = tls.hkdfExpandLabel(HkdfSha256, self.c_hs_traffic, "finished", &.{}, 32);
 
-        // === 派生 QUIC Handshake 数据面密钥 (RFC 9001 §5.1) ===
-        // Client: tx = c_hs_traffic, rx = s_hs_traffic
+        // ============================================================================
+        // 派生 QUIC Handshake 数据面密钥 (RFC 9001 §5.1)
+        // ============================================================================
+        // Client：tx = c_hs_traffic，rx = s_hs_traffic
         self.hs_tx.key = tls.hkdfExpandLabel(HkdfSha256, self.c_hs_traffic, "quic key", &.{}, 16);
         self.hs_tx.iv = tls.hkdfExpandLabel(HkdfSha256, self.c_hs_traffic, "quic iv", &.{}, 12);
         self.hs_tx.hp = tls.hkdfExpandLabel(HkdfSha256, self.c_hs_traffic, "quic hp", &.{}, 16);

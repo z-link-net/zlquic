@@ -1,3 +1,4 @@
+//! zlquic 库根模块。
 const std = @import("std");
 pub const swallowed = @import("swallowed.zig");
 const build_options = @import("build_options");

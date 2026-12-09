@@ -1,4 +1,4 @@
-//! Pending outbound packet queue management for the native QUIC connection.
+//! 待发送报文队列管理。
 const conn_types = @import("connection_types.zig");
 const MAX_PENDING_TX = conn_types.MAX_PENDING_TX;
 const PendingTxPacket = conn_types.PendingTxPacket;
@@ -15,8 +15,8 @@ pub fn peekPendingTx(self: anytype) ?*const PendingTxPacket {
     return &self.pending_tx[self.gate.tx_head];
 }
 
-/// Preflight the complete prefix because several packets may be offered in
-/// one batch before any are committed to the transport.
+/// 预检整个前缀，因为同一批次中可能提交多个
+/// 报文后才会真正写入传输层。
 pub fn canOfferPending(self: anytype, index: usize) bool {
     var initial = recovery.SentNumberHistory.Preflight.init(&self.initial_space.sent_numbers);
     var handshake = recovery.SentNumberHistory.Preflight.init(&self.handshake_space.sent_numbers);

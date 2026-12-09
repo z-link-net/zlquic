@@ -1,4 +1,4 @@
-// http3/server_control.zig
+//! HTTP/3 控制流与优先级帧编解码。
 // RFC 9114 / RFC 9218 HTTP/3 控制流与优先级帧编解码
 const std = @import("std");
 const frames = @import("server_frames.zig");
@@ -32,7 +32,7 @@ pub fn parseGoAway(payload: []const u8) !GoAwayInfo {
 
 /// RFC 9218 §2: 优先级帧字段
 pub const PriorityField = struct {
-    /// 0 = request, 1 = push
+    /// 0 = 请求，1 = 推送
     element_type: u8 = 0,
     /// 请求/推送流 ID
     element_id: u64,
@@ -151,7 +151,7 @@ pub fn parsePeerControlStream(data: []const u8, settings: *PeerSettings) Control
         pos += fr.read_len;
         if (fr.frame_type != FrameType.SETTINGS) return .missing_settings;
 
-        // Validate the entire payload before publishing any peer settings.
+        // 在发布任何对端设置前校验整个载荷。
         var candidate = settings.*;
         var off: usize = 0;
         var identifiers: [256]u64 = undefined;
@@ -162,8 +162,8 @@ pub fn parsePeerControlStream(data: []const u8, settings: *PeerSettings) Control
             const after_id = off + id_res.len;
             if (after_id >= fr.payload.len) return .malformed;
             const val_res = decodeVarInt(fr.payload[after_id..]) catch return .malformed;
-            // Reserved HTTP/2 settings are forbidden; every identifier must be unique,
-            // including unknown extensions.
+            // 禁止保留的 HTTP/2 设置；每个标识符必须唯一，
+            // 包括未知扩展。
             if (id_res.val >= 0x02 and id_res.val <= 0x05) return .settings_error;
             identifiers[count] = id_res.val;
             count += 1;
@@ -318,9 +318,9 @@ test "server: GOAWAY frame parse" {
 }
 
 test "server: GOAWAY frame parse large ID" {
-    // stream ID = 100 encoded as QUIC varint (RFC 9000 §16)
-    // 100 = 0x64, prefix=00 (1 byte), so byte = 0b00_1100100 = 0x64
-    // But 100 > 63, so needs 2 bytes: 0b01_000000 0b0_1100100 = 0x40 0x64
+    // stream ID = 100 编码为 QUIC varint（RFC 9000 §16）
+    // 100 = 0x64，prefix=00（1 字节），因此字节 = 0b00_1100100 = 0x64
+    // 但 100 > 63，因此需要 2 字节：0b01_000000 0b0_1100100 = 0x40 0x64
     const payload = [_]u8{ 0x40, 0x64 };
     const info = try parseGoAway(&payload);
     try std.testing.expectEqual(@as(u64, 100), info.max_id);

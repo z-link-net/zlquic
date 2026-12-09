@@ -5,7 +5,7 @@
 
 const Stream = @import("../../quic/stream.zig").Stream;
 
-/// Allocate the next client-initiated bidirectional stream ID (0, 4, 8, ...).
+/// 分配下一个客户端发起的双向流 ID（0, 4, 8, ...）。
 pub fn openBidiStream(self: anytype) !i64 {
     if (self.is_server) return error.StreamDirectionViolation;
     if (self.gate.state != .established) return error.KeyNotAvailable;
@@ -16,7 +16,7 @@ pub fn openBidiStream(self: anytype) !i64 {
     return id;
 }
 
-/// Allocate the next client-initiated unidirectional stream ID (2, 6, 10, ...).
+/// 分配下一个客户端发起的单向流 ID（2, 6, 10, ...）。
 pub fn openUniStream(self: anytype) !i64 {
     if (self.is_server) return error.StreamDirectionViolation;
     if (self.gate.state != .established) return error.KeyNotAvailable;

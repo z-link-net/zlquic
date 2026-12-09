@@ -1,4 +1,4 @@
-// engine/ngtcp2/binding.zig
+//! ngtcp2 C 绑定与系统 socket 头文件引入。
 // ngtcp2 C 绑定 — 仅引入 ngtcp2 和系统 socket 头文件
 //
 // 加密边界：不引入 openssl/evp.h 和 openssl/ssl.h。

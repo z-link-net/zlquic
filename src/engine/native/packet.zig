@@ -1,4 +1,4 @@
-// engine/native/packet.zig
+//! QUIC v1 报文头与包号编解码。
 // QUIC v1 (RFC 9000) 报文头与包号编解码器
 //
 // 职责：
@@ -156,7 +156,7 @@ pub const Header = union(enum) {
             const version = std.mem.readInt(u32, raw[1..5], .big);
 
             if (version == 0) {
-                // Version Negotiation
+                // 版本协商
                 if (raw.len < 7) return error.BufferTooShort;
                 const dcid_len = raw[5];
                 var pos: usize = 6;
@@ -234,7 +234,7 @@ pub const Header = union(enum) {
                 },
             };
         } else {
-            // Short Header (1-RTT)
+            // 短头（1-RTT）
             if ((first_byte & 0x40) == 0) return error.InvalidFixedBit;
             const spin = (first_byte & 0x20) != 0;
             const key_phase = (first_byte & 0x04) != 0;
@@ -260,59 +260,59 @@ test "packet: VarInt RFC 9000 §16 roundtrip and limits" {
     const testing = std.testing;
     var buf: [8]u8 = undefined;
 
-    // 1-byte limit (63)
+    // 1 字节上限（63）
     const len1 = try VarInt.encode(63, &buf);
     try testing.expectEqual(@as(u8, 1), len1);
     const dec1 = try VarInt.decode(buf[0..len1]);
     try testing.expectEqual(@as(u64, 63), dec1.val);
 
-    // 2-byte limit (16383)
+    // 2 字节上限（16383）
     const len2 = try VarInt.encode(16383, &buf);
     try testing.expectEqual(@as(u8, 2), len2);
     const dec2 = try VarInt.decode(buf[0..len2]);
     try testing.expectEqual(@as(u64, 16383), dec2.val);
 
-    // 4-byte limit (1073741823)
+    // 4 字节上限（1073741823）
     const len4 = try VarInt.encode(1073741823, &buf);
     try testing.expectEqual(@as(u8, 4), len4);
     const dec4 = try VarInt.decode(buf[0..len4]);
     try testing.expectEqual(@as(u64, 1073741823), dec4.val);
 
-    // 8-byte limit ((1 << 62) - 1)
+    // 8 字节上限（(1 << 62) - 1）
     const len8 = try VarInt.encode(VarInt.MAX, &buf);
     try testing.expectEqual(@as(u8, 8), len8);
     const dec8 = try VarInt.decode(buf[0..len8]);
     try testing.expectEqual(VarInt.MAX, dec8.val);
 
-    // Over maximum error
+    // 超过最大值错误
     try testing.expectError(error.ValueTooLarge, VarInt.encode(VarInt.MAX + 1, &buf));
 }
 
 test "packet: PacketNumber reconstruction RFC 9000 Appendix A" {
     const testing = std.testing;
-    // Expected PN = 0xa82f30ea, decoded 16-bit truncated PN = 0x9b32 -> reconstructed = 0xa82f9b32
+    // 期望 PN = 0xa82f30ea，解码的 16 位截断 PN = 0x9b32 -> 重建 = 0xa82f9b32
     const reconstructed = PacketNumber.decode(0xa82f30e9, 0x9b32, 16);
     try testing.expectEqual(@as(u64, 0xa82f9b32), reconstructed);
 }
 
 test "packet: Long Header raw parse (Initial packet)" {
     const testing = std.testing;
-    // Construct valid Initial header
+    // 构造合法的 Initial 头
     var raw_pkt: [64]u8 = undefined;
-    raw_pkt[0] = 0xc0; // Long header + Initial (0x00) + Fixed bit (0x40)
+    raw_pkt[0] = 0xc0; // 长头 + Initial（0x00）+ Fixed bit（0x40）
     std.mem.writeInt(u32, raw_pkt[1..5], QUIC_VERSION_V1, .big);
-    raw_pkt[5] = 4; // DCID len
+    raw_pkt[5] = 4; // DCID 长度
     raw_pkt[6] = 0x01;
     raw_pkt[7] = 0x02;
     raw_pkt[8] = 0x03;
     raw_pkt[9] = 0x04;
-    raw_pkt[10] = 4; // SCID len
+    raw_pkt[10] = 4; // SCID 长度
     raw_pkt[11] = 0x05;
     raw_pkt[12] = 0x06;
     raw_pkt[13] = 0x07;
     raw_pkt[14] = 0x08;
-    raw_pkt[15] = 0x00; // Token length = 0
-    raw_pkt[16] = 0x20; // Payload length = 32
+    raw_pkt[15] = 0x00; // Token 长度 = 0
+    raw_pkt[16] = 0x20; // 载荷长度 = 32
 
     const hdr = try Header.parseRaw(raw_pkt[0..32], 8);
     switch (hdr) {
@@ -329,7 +329,9 @@ test "packet: Long Header raw parse (Initial packet)" {
     }
 }
 
-// ===== T1b 跨仓 golden 向量（与 zlstack runtime/datapath/ingress_parser.zig 的 T1b 逐字节一致）=====
+// ============================================================================
+// T1b 跨仓 golden 向量（与 zlstack runtime/datapath/ingress_parser.zig 的 T1b 逐字节一致）
+// ============================================================================
 // R-6：同一线格式的两份独立实现（zlquic parseRaw / zlstack extractQuicLongHeader）必须同向判定，
 // 任一侧改边界校验而另一侧不动 ⇒ “zlquic 能解、daemon 不能学”默默降级。本测锁定 zlquic 侧：
 //   long-parse：Initial/0-RTT/Handshake 的 (packet_type, dcid, scid) 与 zlstack 全等；

@@ -1,4 +1,4 @@
-// tools/ooo_bench.zig
+//! 乱序接收、ACK 合并与重传收敛微基准。
 // 乱序接收 / ACK 区间合并 / 重传副本链 的端到端收敛微基准。
 //
 // 目的：S3（环回有序）与 S4（合成循环，绕开 connection.onAck 与 Ledger）

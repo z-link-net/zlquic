@@ -1,4 +1,4 @@
-// engine/ngtcp2/callbacks.zig
+//! ngtcp2 C 回调与文件级辅助函数。
 // ngtcp2 C 回调与文件级辅助函数；从 engine.zig 逐字迁出，仅调整可见性与模块别名。
 const std = @import("std");
 const trait = @import("../trait.zig");
@@ -78,7 +78,7 @@ pub fn parseErrorIsIncomplete(err: anyerror, fin_received: bool) bool {
 }
 
 // ============================================================================
-// C callback implementations
+// C 回调实现
 // ============================================================================
 
 /// 编码服务端 QUIC 传输参数（RFC 9000 §18.2）。
@@ -95,7 +95,7 @@ fn extractClientTransportParams(ch_data: []const u8) ?[]const u8 {
     if (ch_data[0] != 0x01) return null; // ClientHello
     var pos: usize = 4;
     if (ch_data.len < pos + 2 + 32 + 1) return null;
-    pos += 2 + 32; // skip legacy_version + random
+    pos += 2 + 32; // 跳过 legacy_version + random
     const sid_len = ch_data[pos];
     pos += 1 + sid_len;
     if (ch_data.len < pos + 2) return null;
@@ -197,7 +197,7 @@ pub fn recvCryptoDataCallback(
         std.log.debug("[H3_HANDSHAKE] flight len={} hex_head={any}", .{ flight.handshake_flight.len, flight.handshake_flight[0..@min(flight.handshake_flight.len, 40)] });
         defer provider.freeFlight(engine.allocator, &flight);
         ctx.handshake_state = flight.state;
-        flight.state = null; // Transfer ownership to ctx.handshake_state so defer freeFlight does not free it early
+        flight.state = null; // 将所有权转移给 ctx.handshake_state，避免 defer freeFlight 提前释放
 
         // 若前置未匹配到，再次尝试从 flight 解码客户端传输参数
         if (flight.client_transport_params) |ctp| {
@@ -554,7 +554,9 @@ pub fn applyConfig(
     params: *c.ngtcp2_transport_params,
     reset_token: ?[c.NGTCP2_STATELESS_RESET_TOKENLEN]u8,
 ) void {
-    // ---- settings（本端协议栈行为）----
+    // ============================================================================
+    // settings（本端协议栈行为）
+    // ============================================================================
     // 协议层日志默认关闭（ngtcp2 每个事件都打一行，压测路径下会淹没日志），
     // 需要时设 ZLQUIC_NGTCP2_LOG=1 打开——联调期定位帧序/错误码的关键手段。
     settings.log_printf = if (ngtcp2LogEnabled()) c.zlquic_ngtcp2_log_printf else null;
@@ -584,7 +586,9 @@ pub fn applyConfig(
         settings.pmtud_probeslen = 0;
     }
 
-    // ---- transport parameters（宣告给对端）----
+    // ============================================================================
+    // transport parameters（宣告给对端）
+    // ============================================================================
     params.initial_max_streams_bidi = cfg.max_streams_bidi;
     params.initial_max_streams_uni = cfg.max_streams_uni;
     params.initial_max_stream_data_bidi_local = cfg.initial_max_stream_data_bidi_local;
@@ -659,7 +663,7 @@ pub fn updateKeyCallback(
     const new_rx_sec = rx_secret[0..secretlen];
     const new_tx_sec = tx_secret[0..secretlen];
 
-    // RFC 9001 §6.1: Next Secrets = HKDF-Expand-Label(secret, "quic ku", "", Hash.length)
+    // RFC 9001 §6.1：Next Secrets = HKDF-Expand-Label(secret, "quic ku", "", Hash.length)
     cp.hkdfExpandLabelWithHash(provider, new_rx_sec, cur_rx_sec, "quic ku", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
     cp.hkdfExpandLabelWithHash(provider, new_tx_sec, cur_tx_sec, "quic ku", "", hash) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
 

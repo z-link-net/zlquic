@@ -63,7 +63,7 @@ pub fn handleInitialPacket(self: anytype, raw_pkt: []const u8, lh: Header.LongHe
                         client_hello_data = complete;
                     }
                 } else if (self.gate.state == .initial) {
-                    // Existing synthetic tests deliberately use a non-TLS CHLO marker.
+                    // 既有合成测试刻意使用非 TLS 的 CHLO 标记。
                     client_hello_data = cf.data;
                 }
             },
@@ -144,8 +144,8 @@ pub fn processClientHelloAndReply(self: anytype, ch: []const u8) !void {
         handshake_flight = "HS_FLIGHT_TEST_OK";
     }
 
-    // Own the TLS output before the provider's flight can be released. The
-    // ledger remains ready if the datagram queue is temporarily full.
+    // 在提供者的 flight 被释放前接管 TLS 输出。若数据报
+    // 队列暂时已满，账本仍保持就绪。
     errdefer {
         self.retransmit_ledger.discardSpace(.initial);
         self.retransmit_ledger.discardSpace(.handshake);

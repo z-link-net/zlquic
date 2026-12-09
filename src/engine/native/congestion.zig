@@ -1,4 +1,4 @@
-// engine/native/congestion.zig
+//! QUIC 拥塞控制与发送节奏。
 // RFC 9002 QUIC 拥塞控制（BBRv1 / BBRv2 / BBRv3 / CUBIC RFC 8312 / NewReno RFC 9002 与 Pacing）
 //
 // 职责：
@@ -68,7 +68,7 @@ const BbrConst = struct {
     pub const MIN_PHASE_DURATION_NS: u64 = 1 * std.time.ns_per_ms;
 };
 
-/// Connection-wide delivery snapshots use actual committed sends, across PN spaces.
+/// 连接级交付快照使用实际已提交的发送，跨所有 PN 空间。
 pub var app_limited_signals: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 pub const DeliverySnapshot = struct {
@@ -135,7 +135,9 @@ pub const CongestionController = struct {
     beta: f64 = 0.7, // RFC 8312 §4.5 beta = 0.7
     fast_convergence: bool = true,
 
-    // ---- BBR 家族模型状态量（v1/v2/v3 共用）----
+    // ============================================================================
+    // BBR 家族模型状态量（v1/v2/v3 共用）
+    // ============================================================================
     bbr_mode: BbrMode = .startup,
     bbr_pacing_gain: f64 = BbrConst.HIGH_GAIN,
     bbr_cwnd_gain: f64 = BbrConst.HIGH_GAIN,
@@ -269,7 +271,7 @@ pub const CongestionController = struct {
                             self.epoch_start_time_ns = now_ns;
                         }
 
-                        // RFC 8312 §4.1: W_cubic(t) = C*(t - K)^3 + W_max
+                        // RFC 8312 §4.1：W_cubic(t) = C*(t - K)^3 + W_max
                         const dt_s: f64 = @as(f64, @floatFromInt(now_ns -| self.epoch_start_time_ns)) / 1e9;
                         const diff = dt_s - self.k_sec;
                         const w_cubic_pkts = self.c * (diff * diff * diff) + self.w_max_pkts;
@@ -330,7 +332,7 @@ pub const CongestionController = struct {
 
         switch (self.algo) {
             .cubic => {
-                // RFC 8312 §4.6 Fast Convergence
+                // RFC 8312 §4.6 快速收敛（Fast Convergence）
                 if (self.fast_convergence and self.congestion_window < self.w_last_max) {
                     self.w_last_max = self.congestion_window;
                     self.w_max = (self.congestion_window * 17) / 20; // 0.85
@@ -349,7 +351,7 @@ pub const CongestionController = struct {
                 self.state = .recovery;
             },
             .reno => {
-                // RFC 9002 §7.3: ssthresh = max(cwnd / 2, min_window)
+                // RFC 9002 §7.3：ssthresh = max(cwnd / 2, min_window)
                 self.ssthresh = @max(self.congestion_window / 2, self.min_window);
                 self.congestion_window = self.ssthresh;
                 self.state = .recovery;
@@ -380,9 +382,9 @@ pub const CongestionController = struct {
         return (smoothed_rtt_ns * @as(u64, @intCast(self.max_datagram_size))) / @as(u64, @intCast(self.congestion_window));
     }
 
-    // ========================================================================
+    // ============================================================================
     // BBR 家族实现（v1/v2/v3 共用 BtlBw/MinRTT 模型，按 bbrVersion() 分化）
-    // ========================================================================
+    // ============================================================================
 
     fn bbrOnPacketAcked(self: *CongestionController, acked_bytes: usize, now_ns: u64, rtt_ns: u64) void {
         if (acked_bytes == 0 and rtt_ns == 0) return;
@@ -804,9 +806,9 @@ test "congestion: congestion recovery uses lost packet send time" {
     var cc = CongestionController.init(.reno, 1200);
     cc.onCongestionEvent(100, 0, 0, 0);
     try testing.expectEqual(@as(usize, 6000), cc.congestion_window);
-    cc.onCongestionEvent(200, 50, 0, 0); // packet sent before recovery started
+    cc.onCongestionEvent(200, 50, 0, 0); // 恢复开始前发送的报文
     try testing.expectEqual(@as(usize, 6000), cc.congestion_window);
-    cc.onCongestionEvent(300, 150, 0, 0); // newly sent packet can start a new recovery period
+    cc.onCongestionEvent(300, 150, 0, 0); // 新发送的报文可开启新的恢复周期
     try testing.expectEqual(@as(usize, 3000), cc.congestion_window);
 }
 
@@ -1016,7 +1018,7 @@ test "congestion: delivery sampler bounds compressed delayed ACK by send interva
     const second = sampler.sent(10_000_000, 1200, 1200, false);
     const sample = sampler.acked(2400, second, 20_000_000).?;
     try std.testing.expectEqual(@as(u64, 120_000), sample.rate);
-    // Following compressed ACK cannot claim bytes/its tiny inter-ACK interval.
+    // 随后的压缩 ACK 不能占用字节数及其极小的 ACK 间隔。
     const third = sampler.sent(20_000_000, 1200, 1200, false);
     const fourth = sampler.sent(30_000_000, 2400, 1200, false);
     _ = sampler.acked(1200, third, 30_000_000);
@@ -1049,7 +1051,7 @@ test "congestion: delivery sampler reordered ACKs and invalid clocks are bounded
 
 test "congestion: delivery rounds use global delivered snapshots across packet number spaces" {
     var cc = CongestionController.init(.bbr, 1200);
-    // Initial and Handshake both start at PN zero, but share delivery accounting.
+    // Initial 与 Handshake 都从 PN 0 开始，但共享交付统计。
     const initial = cc.delivery.sent(0, 0, 1200, false);
     const handshake = cc.delivery.sent(1_000_000, 1200, 1200, false);
     cc.onPacketAckedWithDelivery(1200, 10_000_000, 10_000_000, 10_000_000, handshake);
