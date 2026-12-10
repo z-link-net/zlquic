@@ -57,10 +57,14 @@ pub fn consumePendingTxPacket(self: anytype, now_ts: u64) void {
 pub fn postTxFlush(self: anytype) void {
     if (self.gate.state == .handshaking or self.gate.state == .established) self.flushRetransmissions();
     if (self.close_pending) self.tryQueueClose();
-    if (self.gate.state == .established) self.flushResponses();
-    if (self.gate.state == .established) self.queueAppAck() catch {
-        swallowed.note(.ack_queue);
-    };
+    if (self.gate.state == .established) {
+        // ACK 先占坑：flushResponses 会把 MAX_PENDING_TX 填满，后排队会让 ACK
+        // 在起搏积压期间一直拿不到槽位（ACK 头阻塞）。
+        self.queueAppAck() catch {
+            swallowed.note(.ack_queue);
+        };
+        self.flushResponses();
+    }
     if (self.gate.state == .established) _ = self.queueMtuProbe(self.last_activity_ts);
 }
 

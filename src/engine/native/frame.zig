@@ -623,6 +623,15 @@ pub const FrameIterator = struct {
                 };
             },
             .handshake_done => return Frame{ .handshake_done = {} },
+            .new_token => {
+                const len_res = try VarInt.decode(self.payload[self.pos..]);
+                self.pos += len_res.len;
+                const token_len: usize = @intCast(len_res.val);
+                if (self.pos + token_len > self.payload.len) return error.BufferTooShort;
+                const token = self.payload[self.pos .. self.pos + token_len];
+                self.pos += token_len;
+                return Frame{ .new_token = token };
+            },
             else => return error.UnknownFrameType,
         }
     }

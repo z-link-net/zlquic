@@ -451,6 +451,12 @@ pub const NativeQuicEngine = struct {
                 if (offered_inflight > 0 and now_ts < conn.gate.next_pacing_ts) {
                     _ = g_tx_pacing_gated.fetchAdd(1, .monotonic);
                     if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
+                    // 起搏唤醒合并：被门控连接不留在热轮询队列，避免此后每次 ingest
+                    // 后的 drainQuicTx 都重复门控同一连接（poll_empty 放大器）。
+                    // 由 checkAndHandleAllExpiries 在 next_pacing_ts 准点重新入队；
+                    // 仍持有待发报文，不会丢失，只是不在到期前空转 poll。
+                    conn.gate.in_tx_pending = false;
+                    write_idx -= 1;
                     continue;
                 }
             }
@@ -750,6 +756,18 @@ pub const NativeQuicEngine = struct {
                 }
                 if (conn.recoveryDeadline()) |new_dl| {
                     next_earliest = @min(next_earliest, new_dl);
+                }
+            }
+            // 起搏唤醒合并的配对方：被 v2PollTransmit 移出热轮询队列的连接在此准点
+            // 重新入队。未到期则把 next_pacing_ts 并入本轮最早到期，保持调度器
+            // 的 nextDeadline 精度（否则连接会一直沉睡到别的超时事件）。
+            if (conn.gate.state == .established and conn.gate.tx_count > 0 and
+                !conn.gate.in_tx_pending and conn.gate.next_pacing_ts != 0)
+            {
+                if (now_ts >= conn.gate.next_pacing_ts) {
+                    self.markTxPending(conn);
+                } else {
+                    next_earliest = @min(next_earliest, conn.gate.next_pacing_ts);
                 }
             }
             i += 1;

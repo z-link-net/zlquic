@@ -724,6 +724,7 @@ pub const NativeConnection = struct {
     pub const queueStreamCredits = @import("connection_flow.zig").queueStreamCredits;
     pub const processPeerUniStream = @import("connection_flow.zig").processPeerUniStream;
     pub const consumeStreamData = @import("connection_flow.zig").consumeStreamData;
+    pub const finishClientStream = @import("connection_flow.zig").finishClientStream;
 
     pub fn onPeerClose(self: *NativeConnection) void {
         self.gate.state = .draining;
@@ -753,6 +754,7 @@ pub const NativeConnection = struct {
     pub const queueResponse = @import("connection_response.zig").queueResponse;
     pub const queueResponseOwned = @import("connection_response.zig").queueResponseOwned;
     pub const queueResponseStatic = @import("connection_response.zig").queueResponseStatic;
+    pub const queueResponseBorrowed = @import("connection_response.zig").queueResponseBorrowed;
     pub const flushResponses = @import("connection_response.zig").flushResponses;
     pub const tryQueueClose = @import("connection_response.zig").tryQueueClose;
     pub const close = @import("connection_response.zig").close;

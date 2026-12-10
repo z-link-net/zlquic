@@ -70,6 +70,29 @@ test "connection: initClient submits padded Initial and opens bidi/uni streams" 
     try std.testing.expect(conn.peekPendingTx() != null);
 }
 
+test "connection: client bidi stream is reclaimed after FIN delivery" {
+    const a = std.testing.allocator;
+    var provider = cp.DefaultCryptoProvider.init(a);
+    const conn = try NativeConnection.initClient(a, ConnectionId.init("client01"), ConnectionId.init("origdcid"), .{ .ip = 0x7f000001, .port = 443 }, provider.provider(), null, 4, .cubic);
+    defer conn.deinit();
+    try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
+
+    const id = try conn.openBidiStream();
+    const st = try conn.acquireStream(id);
+    try st.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
+    _ = try st.ingestRxDataAtOffset(0, "ok", true);
+    try conn.streams.put(a, id, st);
+    try conn.stream_rx_delivered.put(a, id, 2);
+
+    try conn.finishClientStream(id);
+    try std.testing.expect(conn.streams.get(id) != null);
+    try std.testing.expect(conn.stream_rx_delivered.get(id) == null);
+
+    conn.sweepReclaimableStreams();
+    try std.testing.expect(conn.streams.get(id) == null);
+    try std.testing.expect(try conn.validateReclaimedStream(id, 0, 2, true));
+}
+
 test "connection: handshake ACK is sent in handshake packet number space" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
@@ -624,6 +647,31 @@ test "connection: HTTP3 response remains owned across queue refill" {
     try testing.expectEqual(@as(usize, 0), conn.pending_responses.count());
     try testing.expectEqual(@as(usize, 0), conn.pending_response_bytes);
     try testing.expectEqual(@as(u64, body.len), conn.stream_tx_offsets.get(0).?);
+}
+
+test "connection: borrowed body streams headers then body without copying" {
+    const testing = std.testing;
+    var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, dcp.provider());
+    defer conn.deinit();
+
+    const body = try testing.allocator.alloc(u8, 2000);
+    defer testing.allocator.free(body);
+    @memset(body, 'b');
+    const headers = try testing.allocator.dupe(u8, "hdr");
+    try conn.queueResponseBorrowed(0, headers, body);
+    const wire_prefix = conn.pending_response_bytes;
+    conn.flushResponses();
+
+    try testing.expectEqual(@as(usize, 0), conn.pending_responses.count());
+    try testing.expectEqual(@as(usize, 0), conn.pending_response_bytes);
+    try testing.expectEqual(@as(u64, wire_prefix + body.len), conn.stream_tx_offsets.get(0).?);
+    var sent: usize = 0;
+    while (conn.popPendingTx()) |_| {
+        sent += 1;
+        if (sent > 20) return error.UnexpectedPacketCount;
+    }
+    try testing.expect(sent >= 2);
 }
 
 test "connection: CRYPTO message reassembles out of order and rejects conflicting replay" {

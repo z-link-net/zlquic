@@ -92,6 +92,8 @@ pub const QuicClientTls = struct {
     pub_key: [32]u8 = undefined,
     mlkem_kp: MLKem768.KeyPair = undefined,
     server_hello_done: bool = false,
+    /// 最近一次 ServerHello 选中的 key_share group（0x11ec=MLKEM768, 0x001d=X25519）。
+    last_server_group: u16 = 0,
     transcript: Sha256,
     empty_hash: [32]u8 = undefined,
     zero_32: [32]u8 = [_]u8{0} ** 32,
@@ -377,18 +379,21 @@ pub const QuicClientTls = struct {
         if (pos != ext_end or !tls13 or !has_server_share) return error.ServerHelloMalformed;
         self.transcript.update(sh);
 
-        const shared_secret: [32]u8 = if (server_group == 0x11ec) blk: {
+        self.last_server_group = server_group;
+        // RFC 10024 §4.3：共享密钥是 mlkem_ss || x25519_ss 的 64B 拼接，
+        // 直接作为 HKDF-Extract 的 IKM；不能再做 SHA-256。
+        var shared_secret_buf: [64]u8 = undefined;
+        const shared_secret: []const u8 = if (server_group == 0x11ec) blk: {
             const mlkem_ss = self.mlkem_kp.secret_key.decaps(&server_mlkem_ct) catch return error.TlsKeyExchangeFailed;
             const x25519_ss = X25519.scalarmult(self.priv_key, server_x25519) catch return error.TlsKeyExchangeFailed;
-            var hybrid_input: [64]u8 = undefined;
-            @memcpy(hybrid_input[0..32], &mlkem_ss);
-            @memcpy(hybrid_input[32..64], &x25519_ss);
-            var output: [32]u8 = undefined;
-            Sha256.hash(&hybrid_input, &output, .{});
-            break :blk output;
-        } else if (server_group == 0x001d)
-            try X25519.scalarmult(self.priv_key, server_x25519)
-        else
+            @memcpy(shared_secret_buf[0..32], &mlkem_ss);
+            @memcpy(shared_secret_buf[32..64], &x25519_ss);
+            break :blk shared_secret_buf[0..64];
+        } else if (server_group == 0x001d) blk: {
+            const x25519_ss = X25519.scalarmult(self.priv_key, server_x25519) catch return error.TlsKeyExchangeFailed;
+            @memcpy(shared_secret_buf[0..32], &x25519_ss);
+            break :blk shared_secret_buf[0..32];
+        } else
             return error.NoServerKeyShare;
 
         // ============================================================================
@@ -399,7 +404,7 @@ pub const QuicClientTls = struct {
         // Derived Secret = HKDF-Expand-Label(Early Secret, "derived", empty_hash, 32)
         const derived_secret = tls.hkdfExpandLabel(HkdfSha256, early_secret, "derived", &self.empty_hash, 32);
         // Handshake Secret = HKDF-Extract(salt=Derived, IKM=shared_secret)
-        self.handshake_secret = HkdfSha256.extract(&derived_secret, &shared_secret);
+        self.handshake_secret = HkdfSha256.extract(&derived_secret, shared_secret);
 
         // 锁定此时的 transcript hash (ClientHello..ServerHello)
         var t_sh = self.transcript;

@@ -128,6 +128,13 @@ test "engine: pollTransmit paces established app data by self-clock" {
     v2.onTxCommitted(1);
     try testing.expectEqual(@as(u64, T + interval), conn.gate.next_pacing_ts);
     try testing.expectEqual(@as(u32, 0), v2.pollTransmit(&out, T));
+    // 唤醒合并：门控连接离开热队列，下一次起搏点由 onTimeout 重新入队。
+    try testing.expectEqual(@as(usize, 0), engine.tx_pending_conns.items.len);
+    try testing.expect(!conn.gate.in_tx_pending);
+    try testing.expectEqual(@as(?u64, T + interval), v2.nextDeadline());
+    try testing.expectEqual(@as(u32, 0), v2.pollTransmit(&out, T));
+    v2.onTimeout(T + interval);
+    try testing.expect(conn.gate.in_tx_pending);
     try testing.expectEqual(@as(u32, 1), v2.pollTransmit(&out, T + interval));
     v2.onTxCommitted(1);
     try testing.expectEqual(@as(u64, T + 2 * interval), conn.gate.next_pacing_ts);

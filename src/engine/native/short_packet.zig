@@ -157,17 +157,31 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
 
                 // 流类型分派 (RFC 9000 §2.1 & RFC 9114 §6.2)
                 if (!self.is_server) {
-                    const rx_all = st.?.getRxData();
+                    const stream_state = st.?;
+                    const consumed = stream_state.rx_bytes_consumed;
+                    const rx_all = stream_state.getRxData();
+                    const total_contiguous = consumed + rx_all.len;
                     const prev_delivered = self.stream_rx_delivered.get(sf.stream_id) orelse 0;
-                    const new_bytes = if (rx_all.len > prev_delivered) rx_all[prev_delivered..] else &.{};
+                    const new_bytes = if (total_contiguous > prev_delivered and prev_delivered >= consumed)
+                        rx_all[prev_delivered - consumed ..]
+                    else
+                        &.{};
+                    var delivered = false;
                     if (new_bytes.len > 0 or sf.fin) {
                         if (new_bytes.len > 0) {
-                            try self.stream_rx_delivered.put(self.allocator, sf.stream_id, rx_all.len);
+                            try self.stream_rx_delivered.put(self.allocator, sf.stream_id, total_contiguous);
                         }
                         if (self.client_callbacks) |cb| {
-                            if (cb.on_stream_data) |cb_fn| try cb_fn(cb.ctx, self, sf.stream_id, new_bytes, sf.fin);
+                            if (cb.on_stream_data) |cb_fn| {
+                                try cb_fn(cb.ctx, self, sf.stream_id, new_bytes, sf.fin);
+                                delivered = true;
+                                // 增量消费并归还流控额度；否则大响应在 initial window
+                                // 用尽后停滞（客户端永远等不到 FIN）。
+                                if (new_bytes.len > 0) try self.consumeStreamData(sf.stream_id, new_bytes.len);
+                            }
                         }
                     }
+                    if (delivered and st.?.fin_received) try self.finishClientStream(sf.stream_id);
                     continue;
                 }
                 const is_uni = (sf.stream_id & 0x02) != 0;
@@ -214,6 +228,7 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
 
                                 var resp_status: u16 = 200;
                                 var resp_body: []const u8 = "Hello Native QUIC HTTP/3!";
+                                var resp_stable = false;
                                 var default_headers = [_]http3_server.Header{
                                     .{ .name = ":status", .value = "200" },
                                     .{ .name = "server", .value = "zlquic-native" },
@@ -226,6 +241,7 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                                     if (disp.dispatch_fn(disp.ctx, &req, &resp, self.allocator)) {
                                         resp_status = resp.status;
                                         resp_body = resp.body;
+                                        resp_stable = resp.body_stable;
                                         if (resp.headers.len > 0) resp_headers = resp.headers;
                                     } else |_| {
                                         resp_status = 500;
@@ -241,6 +257,21 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
 
                                 if (matched_template) |tmpl| {
                                     try self.queueResponseStatic(sf.stream_id, tmpl);
+                                    st.?.response_sent = true;
+                                    dispatched = true;
+                                } else if (resp_stable and resp_body.len > 0) {
+                                    // 大静态文件：只编码 HEADERS，body 借用 mmap 由 flushResponses
+                                    // 按流控分片发送，避免把整文件 encode 进单块堆缓冲。
+                                    var hdr_arr = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                                    defer hdr_arr.deinit(self.allocator);
+                                    const h3_hdr = http3_server.Response{
+                                        .status = resp_status,
+                                        .headers = resp_headers,
+                                        .body = &.{},
+                                    };
+                                    try http3_server.encodeResponse(h3_hdr, &hdr_arr, self.allocator);
+                                    const hdr_owned = try hdr_arr.toOwnedSlice(self.allocator);
+                                    try self.queueResponseBorrowed(sf.stream_id, hdr_owned, resp_body);
                                     st.?.response_sent = true;
                                     dispatched = true;
                                 } else {

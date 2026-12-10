@@ -177,7 +177,14 @@ pub const CryptoLevel = enum { initial, handshake };
 
 pub const MAX_RETAINED_STREAMS: usize = @intCast(transport_params.native_max_retained_streams);
 pub const MAX_PENDING_RESPONSE_BYTES: usize = 1024 * 1024;
-pub const PendingResponse = struct { bytes: []const u8, cursor: usize = 0, owned: bool = false };
+pub const PendingResponse = struct {
+    bytes: []const u8,
+    cursor: usize = 0,
+    owned: bool = false,
+    /// 稳定生命周期的 body（静态 mmap）；bytes 发完后从这里按流控切片发送。
+    body: []const u8 = &.{},
+    body_cursor: usize = 0,
+};
 pub const PeerConnectionId = struct { sequence: u64, cid: ConnectionId, reset_token: [16]u8 };
 
 pub fn InlineStreamSet(comptime CAPACITY: usize) type {

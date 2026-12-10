@@ -80,6 +80,8 @@ pub const Response = struct {
     status: u16 = 200,
     headers: []const Header = &.{},
     body: []const u8 = &.{},
+    /// body 指向稳定内存（静态 mmap）：大响应可只编码 HEADERS，body 由发送侧分片借用。
+    body_stable: bool = false,
 };
 
 /// 预编码标准 HTTP/3 响应模板（仿照 HTTP/1.1 / HTTP/2 静态模板机制）

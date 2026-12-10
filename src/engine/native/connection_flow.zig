@@ -173,3 +173,18 @@ pub fn consumeStreamData(self: anytype, stream_id: i64, count: usize) !void {
     self.data_consumed += count;
     self.flushRetransmissions();
 }
+
+/// 客户端业务流：对端 FIN 且数据已通过 on_stream_data 交付后，消费流控额度并把
+/// 流标记为可回收。否则客户端打开的每条 bidi 流都会永久留在 streams / tx 映射里，
+/// 长跑 RSS 线性增长（zlbench h3 每流约 1–2KB）。
+/// 复用服务器侧 pending_stream_reclaim + sweep 路径，迟到/重传帧由
+/// reclaimed_streams 的 final-size 校验吸收。
+pub fn finishClientStream(self: anytype, stream_id: i64) !void {
+    const stream = self.streams.get(stream_id) orelse return;
+    if (!stream.fin_received) return;
+    const rx_len = stream.getRxData().len;
+    _ = self.stream_rx_delivered.remove(stream_id);
+    try self.consumeStreamData(stream_id, rx_len);
+    if (self.pending_stream_reclaim.count() >= MAX_RETAINED_STREAMS and !self.pending_stream_reclaim.contains(stream_id)) return;
+    self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch return;
+}

@@ -44,6 +44,42 @@ pub fn queueResponseOwned(self: anytype, stream_id: i64, owned: []u8) !void {
     self.pending_response_bytes += owned.len;
 }
 
+/// 大文件流式响应：接管已编码的 HEADERS 字节，body 仅借用稳定切片。
+/// `flushResponses` 先发 HEADERS，再按 QUIC 流控分片发送 body，最后补 FIN。
+/// 无论成功或失败都接管 `owned_headers`。
+pub fn queueResponseBorrowed(self: anytype, stream_id: i64, owned_headers: []u8, body: []const u8) !void {
+    // HTTP/3 流需要 DATA 帧头 (type=0x00 + varint length)，body 本身由发送侧分片。
+    var len_buf: [8]u8 = undefined;
+    const len_n = packet.VarInt.encode(body.len, &len_buf) catch {
+        self.allocator.free(owned_headers);
+        return error.ResponseTooLarge;
+    };
+    const total = owned_headers.len + 1 + len_n;
+    if (total > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) {
+        self.allocator.free(owned_headers);
+        return error.ResponseTooLarge;
+    }
+    const combined = self.allocator.alloc(u8, total) catch |err| {
+        self.allocator.free(owned_headers);
+        return err;
+    };
+    @memcpy(combined[0..owned_headers.len], owned_headers);
+    combined[owned_headers.len] = 0;
+    @memcpy(combined[owned_headers.len + 1 ..][0..len_n], len_buf[0..len_n]);
+    self.allocator.free(owned_headers);
+
+    const gop = self.pending_responses.getOrPut(self.allocator, stream_id) catch |err| {
+        self.allocator.free(combined);
+        return err;
+    };
+    if (gop.found_existing) {
+        self.allocator.free(combined);
+        return error.ResponseAlreadyQueued;
+    }
+    gop.value_ptr.* = .{ .bytes = combined, .cursor = 0, .owned = true, .body = body, .body_cursor = 0 };
+    self.pending_response_bytes += combined.len;
+}
+
 /// 静态预编码模板零拷贝入队（直接借用静态切片，零分配、零拷贝）（P0-opt）
 pub fn queueResponseStatic(self: anytype, stream_id: i64, bytes: []const u8) !void {
     if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
@@ -73,25 +109,43 @@ pub fn flushResponses(self: anytype) void {
         const stream_id = self.pending_responses.items[r_idx].key;
         const pending = &self.pending_responses.items[r_idx].value;
 
-        while (self.gate.tx_count + 1 < MAX_PENDING_TX and pending.cursor < pending.bytes.len) {
-            const remaining = pending.bytes.len - pending.cursor;
-            const chunk_len = @min(remaining, 1200);
-            const is_static = !pending.owned;
-            const send_res = if (is_static)
-                self.sendStreamDataStatic(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len)
-            else
-                self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], pending.cursor + chunk_len == pending.bytes.len);
-            send_res catch |err| {
-                if (err != error.WouldBlock) {
-                    std.log.warn("[NATIVE_CONN_TX] sendStreamData failed: {}", .{err});
-                }
-                send_blocked = true;
-                break;
-            };
-            pending.cursor += chunk_len;
+        while (self.gate.tx_count + 1 < MAX_PENDING_TX) {
+            if (pending.cursor < pending.bytes.len) {
+                const remaining = pending.bytes.len - pending.cursor;
+                const chunk_len = @min(remaining, 1200);
+                const is_last = pending.cursor + chunk_len == pending.bytes.len and pending.body.len == 0;
+                const send_res = if (pending.owned)
+                    self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], is_last)
+                else
+                    self.sendStreamDataStatic(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], is_last);
+                send_res catch |err| {
+                    if (err != error.WouldBlock) {
+                        std.log.warn("[NATIVE_CONN_TX] sendStreamData failed: {}", .{err});
+                    }
+                    send_blocked = true;
+                    break;
+                };
+                pending.cursor += chunk_len;
+                continue;
+            }
+            if (pending.body_cursor < pending.body.len) {
+                const remaining = pending.body.len - pending.body_cursor;
+                const chunk_len = @min(remaining, 1200);
+                const is_last = pending.body_cursor + chunk_len == pending.body.len;
+                self.sendStreamDataStatic(stream_id, pending.body[pending.body_cursor .. pending.body_cursor + chunk_len], is_last) catch |err| {
+                    if (err != error.WouldBlock) {
+                        std.log.warn("[NATIVE_CONN_TX] sendStreamData body failed: {}", .{err});
+                    }
+                    send_blocked = true;
+                    break;
+                };
+                pending.body_cursor += chunk_len;
+                continue;
+            }
+            break;
         }
 
-        if (pending.cursor == pending.bytes.len) {
+        if (pending.cursor == pending.bytes.len and pending.body_cursor == pending.body.len) {
             // 该响应已全部发完：就地释放资源，不复制到 w_idx（即从队列剔除）
             self.pending_response_bytes -= pending.bytes.len;
             if (pending.owned) {
@@ -100,10 +154,15 @@ pub fn flushResponses(self: anytype) void {
             if ((stream_id & 3) == 0) self.peer_bidi_streams_closed +|= 1;
             if (self.streams.get(stream_id)) |rs| {
                 if (rs.fin_received) {
-                    if (self.pending_stream_reclaim.count() < MAX_RETAINED_STREAMS or self.pending_stream_reclaim.contains(stream_id)) {
+                    const can_enqueue = self.pending_stream_reclaim.count() < MAX_RETAINED_STREAMS or self.pending_stream_reclaim.contains(stream_id);
+                    if (can_enqueue) {
                         self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch {
-                            swallowed.note(.stream_reclaim);
+                            // 回收集合（InlineStreamSet(64)）已满：直接释放，
+                            // 否则该 Stream 永远不会进入 sweep，形成每流 ~1KB 的泄漏。
+                            releaseFinReceivedStream(self, stream_id, rs);
                         };
+                    } else {
+                        releaseFinReceivedStream(self, stream_id, rs);
                     }
                 }
             }
@@ -173,6 +232,18 @@ pub fn closeWithKind(self: anytype, is_app: bool, error_code: u64, reason: []con
     self.tryQueueClose();
 }
 
+/// 立即释放已完成且 FIN 已收到的 Stream（回收集合满时的兜底）。
+fn releaseFinReceivedStream(self: anytype, stream_id: i64, st: anytype) void {
+    const final_size = st.rx_final_size orelse return;
+    self.reclaimed_streams.put(self.allocator, stream_id, final_size) catch return;
+    _ = self.streams.fetchRemove(stream_id);
+    self.releaseStream(st);
+    _ = self.stream_rx_delivered.remove(stream_id);
+    _ = self.stream_tx_offsets.remove(stream_id);
+    _ = self.stream_tx_finished.remove(stream_id);
+    _ = self.stream_tx_limits.remove(stream_id);
+}
+
 /// 统一释放已标记完成且对端已 FIN 的流表项（marks-then-sweep 的 sweep 点）。
 /// 在未处理入站包帧时调用，此时不存在指向 Stream 的悬挂局部指针。
 pub fn sweepReclaimableStreams(self: anytype) void {
@@ -196,6 +267,7 @@ pub fn sweepReclaimableStreams(self: anytype) void {
         _ = self.streams.fetchRemove(stream_id);
         // Stream.deinit 内部已自行 allocator.destroy(self)，通过 releaseStream 归还对象池或释放。
         self.releaseStream(st);
+        _ = self.stream_rx_delivered.remove(stream_id);
         _ = self.stream_tx_offsets.remove(stream_id);
         _ = self.stream_tx_finished.remove(stream_id);
         _ = self.stream_tx_limits.remove(stream_id);
