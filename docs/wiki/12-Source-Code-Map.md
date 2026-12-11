@@ -1,5 +1,7 @@
 # 12 · 源码地图与维护指南
 
+状态：CURRENT（2026-12-11 源码核查）
+
 维护者视角：每个文件"管什么、有多大、动它要连带改什么"。行数取自 `wc -l`（不含空行噪声的真实文件长度），用于判断改动半径。
 
 > 默认引擎是 **native**（`src/engine/native/`，约 11,546 行）；ngtcp2（`src/engine/ngtcp2/`，约 3,500 行）是 hybrid 回退路径，处于冻结维护。
@@ -71,7 +73,7 @@
 | [http3/server_frames.zig](../../src/http3/server_frames.zig) | 278 | H3 帧编解码 | — |
 | [http3/client.zig](../../src/http3/client.zig) | 258 | H3 客户端：请求编码/响应解析/流初始化 | — |
 
-合计约 **26,200 行**（不含 `log_helper.c/h` 的 26 行）。改动半径最大的是 native `connection.zig`、`congestion.zig` 与 `http3/qpack.zig`。
+合计约 **26,200 行**（不含 `log_helper.c/h` 的 26 行；2026-12-11 全量重测为 55 个 .zig 文件 / 27,669 行，逐文件行数为旧快照）。改动半径最大的是 native `connection.zig`、`congestion.zig` 与 `http3/qpack.zig`。
 
 ## 2. 引擎主文件内部分区
 
@@ -113,7 +115,7 @@ ngtcp2 路径处于冻结维护，仅在必须修复兼容性缺陷时升级：
 
 ## 4. 测试分层
 
-- **单元/协议回归**：native 默认 **191** 个 `test`；hybrid/both 为 **201** 个（额外含 ngtcp2 专项用例），`zig build test`；
+- **单元/协议回归**：顶层测试共 **287 个命名 + 5 个匿名 = 292**（2026-12-11 源码核查），`zig build test`；
 - **专项门禁**：`-Dtest-filter="QPACK"`（99 项全表 roundtrip + 前缀边界）、`-Dtest-filter="Huffman"`（RFC 7541 向量 + 填充合法性）——CI 第 3、4 阶段单列，失败信号更清晰；
 - **native 协议测试**：`engine/native/` 内约 135 个引擎测试，覆盖乱序/重排、丢包/PTO、密钥更新与模糊输入；
 - **已知向量**：crypto_provider 含 RFC 9001 Appendix A KAT、NIST SP 800-38D、与 `std.crypto` 差分；

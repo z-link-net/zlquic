@@ -1,6 +1,8 @@
 # zlquic Wiki
 
-> 高性能 QUIC / HTTP-3 协议库，基于 Zig 0.16 开发；默认自研原生引擎（纯 Zig、零 C 依赖），ngtcp2 混合引擎作为回退路径保留。
+状态：CURRENT（2026-12-11 源码核查）
+
+QUIC / HTTP/3 协议库，基于 Zig 0.16 开发；默认使用自研原生引擎（纯 Zig、零 C 依赖），ngtcp2 混合引擎作为可选路径保留。
 
 ## 📚 文档导航
 
@@ -25,18 +27,20 @@
 ## 🚀 快速开始
 
 ```bash
-# 1. 构建（默认 native 自研引擎，零 C 依赖；回退 ngtcp2 用 -Dengine=hybrid）
+# 1. 构建（默认 native 自研引擎，零 C 依赖；切换 ngtcp2 用 -Dengine=hybrid）
 zig build
 
 #    （仅 hybrid/both 需要）安装 ngtcp2 1.25.0
 # ./scripts/install_ngtcp2.sh
 
-# 2. 运行全量测试（native 默认 191 个；hybrid/both 为 201 个）
+# 2. 运行全量测试（顶层测试 287 命名 + 5 匿名 = 292）
 zig build test
 
 # 3. 本地 CI 门禁（9 阶段全量验证）
 ./scripts/ci_gate.sh
 ```
+
+构建选项：`-Dengine=native`（默认）/ `hybrid` / `both`；`-Dnative-tracked-packets` 可选 64..256（默认 64，超出范围构建期报错）。
 
 ## 🏗 架构概览
 
@@ -75,3 +79,15 @@ zig build test
 - **zlstack** — 用户态网络栈
 - **zlwebserver** — HTTP 服务器（通过 zlcore 间接使用 zlquic 实现 HTTP/3）
 - **zlbench** — 压测工具
+
+## 项目状态（CURRENT，2026-12-11 源码核查）
+
+- 规模：`src/` 下 55 个 .zig 文件、27,669 行；顶层测试 287 个命名 + 5 个匿名 = 292；本 Wiki 17 页。
+- 引擎：默认 `-Dengine=native`（纯 Zig、零 C 依赖，不链接 ngtcp2）；仅 `-Dengine=hybrid` 才链接 libngtcp2；`-Dnative-tracked-packets` 可选 64..256，默认 64。
+- 2026-12 能力：
+  - 大文件流式响应与客户端流回收（stream 池 `acquire`/`release`，`pending_stream_reclaim`）。
+  - 连接迁移路径校验：`connection_migration.zig` 使用 PATH_CHALLENGE / PATH_RESPONSE，支持主候选与并发候选。
+  - PMTU 探测由 `config.enable_pmtud` 控制（`connection_mtu.zig`）。
+- 协议边界（native）：只支持 QUIC v1；不支持 QUIC v2 / draft、DATAGRAM（RFC 9221，且不宣告 `max_datagram_frame_size`）、0-RTT。
+
+> 注：`src/lib.zig` 末尾保留了一条「已删除死模块」的旧注释，其中称 `native_engine.zig` 不存在、实际只有 ngtcp2。该注释**已滞后**：native 引擎是默认实现（`engine/native/`），文档以此为准。
