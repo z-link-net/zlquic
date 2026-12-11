@@ -9,7 +9,7 @@
 | 分组 | 字段（默认值） | 说明 |
 |------|----------------|------|
 | 流控制 | `max_streams_bidi/uni` (262144)、`initial_max_stream_data_bidi_local/remote/uni` (16MB)、`initial_max_data` (1GB) | 宣告给对端的额度 |
-| 连接参数 | `max_connections` (65536)、`idle_timeout_ms` (30000，0=不宣告)、`keep_alive_interval_ms` (null)、`handshake_timeout_ms` (3000，RFC 9000 §10.4)、`initial_rtt_ms` (2，RFC 9002 §6.2.1；数据中心/100G 局域网设 2ms 使 PTO<6ms 快速重传，消除秒级抖动停顿) | `max_connections` 由上层 worker 侧消费 |
+| 连接参数 | `max_connections` (65536)、`idle_timeout_ms` (30000，0=不宣告)、`keep_alive_interval_ms` (null)、`handshake_timeout_ms` (3000，RFC 9000 §10.4)、`initial_rtt_ms` (2，RFC 9002 §6.2.1；数据中心/100G 局域网设 2ms 使 PTO<6ms 快速重传，消除秒级抖动停顿) | `max_connections` 由 zlcore worker 侧消费 |
 | 拥塞控制 | `congestion_control` (`.cubic`，枚举 cubic/reno/bbr 对齐 `ngtcp2_cc_algo`)、`max_tx_burst` (256，单轮 driveConnectionTx 最大数据报数，原硬编码 128 提升为可配) | ngtcp2 1.25 只暴露算法选择，窗口/pacing 无可调旋钮 |
 | ACK | `ack_delay_exponent` (3)、`max_ack_delay_ms` (1)、`ack_frequency` (2 → `settings.ack_thresh`) | |
 | 连接 ID | `active_connection_id_limit` (2，RFC 最小 2)、`max_connection_id_length` (8，RFC 9000 §5.1.1 允许 1..=20；接线到 `get_new_connection_id` 回调，默认保持 8 不改现网报文格式) | |

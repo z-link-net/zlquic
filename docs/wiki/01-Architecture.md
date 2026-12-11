@@ -15,7 +15,7 @@ zlquic 是一个**纯协议逻辑**的 QUIC/HTTP3 库：
 ## 2. 依赖方向
 
 ```
-zlcore ──引用──▶ zlquic（zlcore 作为上层，注入三个 provider）
+zlcore ──引用──▶ zlquic（zlcore 是引用方，向 zlquic 注入三个 provider）
 ```
 
 - [build.zig.zon](../../build.zig.zon) 的 `dependencies` 为空：zlquic 不依赖 zlcore（依赖方向已反转）。

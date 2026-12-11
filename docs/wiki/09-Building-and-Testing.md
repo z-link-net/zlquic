@@ -4,7 +4,7 @@
 
 - 语言与最低版本：Zig **0.16.0**（[build.zig.zon](../../build.zig.zon) 的 `minimum_zig_version`，`version = 0.16.0`）；
 - 唯一产物：`zlquic` 库模块（`b.addModule("zlquic", ...)`）；根文件按引擎切换——默认 `native` 为 [src/lib_native.zig](../../src/lib_native.zig)，`hybrid`/`both` 为 [src/lib.zig](../../src/lib.zig)，供上游 zlcore 以路径依赖消费；
-- `dependencies` 为空——**依赖方向已反转**：zlquic 不引用 zlcore，加密与传输经 provider 从上层注入，也不直接链接 OpenSSL（见 [01-Architecture.md](01-Architecture.md)、[02-Provider-Interfaces.md](02-Provider-Interfaces.md)）。
+- `dependencies` 为空——**依赖方向已反转**：zlquic 不引用 zlcore；加密与传输经 provider 由引用方 zlcore 注入，也不直接链接 OpenSSL（见 [01-Architecture.md](01-Architecture.md)、[02-Provider-Interfaces.md](02-Provider-Interfaces.md)）。
 
 ### 构建选项
 

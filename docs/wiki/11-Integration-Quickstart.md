@@ -160,6 +160,6 @@ zig build test -Dtest-filter="Huffman"
 - **内部零锁**：`src/` 内无任何 `Mutex` / `std.Thread`（仅 `crypto_provider` 的熵降级序号用了一枚 `atomic`）。同一个引擎实例（`NativeQuicEngine` / `Ngtcp2Engine`）或 `UdpTransport` **不得被多线程并发调用**，也无内部调度。
 - **扩容靠分片**：每个 worker 线程/进程持有自己的 engine + transport；多 worker 共享同一监听端口靠 `SO_REUSEPORT`（见 [05](05-Transport.md) §1），内核按流哈希把同一连接的报文送到固定 worker，单连接状态因此天然不需跨线程共享。
 - **事件循环单线程驱动**：持有某 engine 的那条线程负责跑 RX → TX（native: `pollTransmit`/`onTxCommitted`；hybrid: `driveAllTx`）→ 定时器（native: `nextDeadline`/`onTimeout`；hybrid: `getEarliestExpiry`）全链。
-- **provider 跨线程时由上层串行**：若 zlcore 侧 XDP/DPDK provider 本身跨线程，需自行保证对同一 engine 的回调串行化。（`LogThrottle` 多线程共享只是日志放行的良性竞争，见 [08](08-Config-Errors-Logging.md) §3，**不代表**引擎可并发驱动。）
+- **provider 跨线程时由引用方串行**：若 zlcore 侧 XDP/DPDK provider 本身跨线程，需自行保证对同一 engine 的回调串行化。（`LogThrottle` 多线程共享只是日志放行的良性竞争，见 [08](08-Config-Errors-Logging.md) §3，**不代表**引擎可并发驱动。）
 
 下一步阅读：[12-Source-Code-Map.md](12-Source-Code-Map.md)。

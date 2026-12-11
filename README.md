@@ -85,7 +85,7 @@ zlquic/
 ### 依赖方向
 
 ```
-zlcore ──引用──▶ zlquic（zlcore 作为上层，注入 provider）
+zlcore ──引用──▶ zlquic（zlcore 是引用方，向 zlquic 注入 provider）
 ```
 
 - **zlcore** 引用 zlquic 来执行实际的 QUIC 协议操作
