@@ -1,0 +1,594 @@
+//! 客户端 TLS 握手报文与密钥调度实现。
+const std = @import("std");
+const crypto = std.crypto;
+const tls = crypto.tls;
+const Sha256 = crypto.hash.sha2.Sha256;
+const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
+const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
+const X25519 = crypto.dh.X25519;
+const MLKem768 = crypto.kem.ml_kem.MLKem768;
+const peer_verify = @import("client_peer_verify.zig");
+
+pub fn fillRandom(buf: []u8) !void {
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        const rc = std.os.linux.getrandom(buf[filled..].ptr, buf.len - filled, 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.RandomFailed;
+        const n: usize = @intCast(rc);
+        if (n == 0) return error.RandomFailed;
+        filled += n;
+    }
+}
+
+pub const QuicKeySet = struct {
+    key: [16]u8 = undefined,
+    iv: [12]u8 = undefined,
+    hp: [16]u8 = undefined,
+};
+
+fn parseEncryptedExtensions(
+    data: []const u8,
+    expected_alpn: ?[]const u8,
+    require_transport_params: bool,
+) !?[]const u8 {
+    if (data.len < 2) return error.InvalidEncryptedExtensions;
+    const ext_len = std.mem.readInt(u16, data[0..2], .big);
+    if (ext_len != data.len - 2) return error.InvalidEncryptedExtensions;
+    var pos: usize = 2;
+    var has_alpn = false;
+    var matched_alpn = false;
+    var params: ?[]const u8 = null;
+    while (pos < data.len) {
+        if (data.len - pos < 4) return error.InvalidEncryptedExtensions;
+        const ty = std.mem.readInt(u16, data[pos..][0..2], .big);
+        const len = std.mem.readInt(u16, data[pos + 2 ..][0..2], .big);
+        pos += 4;
+        if (len > data.len - pos) return error.InvalidEncryptedExtensions;
+        const value = data[pos..][0..len];
+        if (ty == 0x10) {
+            if (has_alpn or value.len < 2) return error.InvalidAlpn;
+            has_alpn = true;
+            const list_len = std.mem.readInt(u16, value[0..2], .big);
+            if (@as(usize, list_len) + 2 != value.len) return error.InvalidAlpn;
+            var apos: usize = 2;
+            while (apos < value.len) {
+                const proto_len = value[apos];
+                apos += 1;
+                if (proto_len == 0 or apos + proto_len > value.len) return error.InvalidAlpn;
+                if (expected_alpn) |want| {
+                    if (want.len == proto_len and std.mem.eql(u8, value[apos..][0..proto_len], want))
+                        matched_alpn = true;
+                }
+                apos += proto_len;
+            }
+        } else if (ty == 0x39 or ty == 0xffa5) {
+            if (params != null) return error.InvalidEncryptedExtensions;
+            params = value;
+        }
+        pos += len;
+    }
+    if (expected_alpn) |want| {
+        if (want.len > 0 and (!has_alpn or !matched_alpn)) return error.InvalidAlpn;
+    }
+    if (require_transport_params and params == null) return error.MissingTransportParameters;
+    return params;
+}
+
+pub const QuicClientTls = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    ca_file: ?[]const u8 = null,
+    verify_tls: bool = false,
+    alpn: []const u8 = "doq",
+    /// QUIC 必须收到 transport parameters；TLS-over-TCP 模式应关闭该要求。
+    require_transport_params: bool = true,
+    /// 为 false 时允许服务端不选择 ALPN（DoT/DoH over TCP）。
+    require_alpn: bool = true,
+    /// 为 false 时 ClientHello 不携带 ALPN；DoT 默认不协商 ALPN 以兼容旧服务端。
+    include_alpn: bool = true,
+    policy: peer_verify.Policy = .{},
+    peer_name: []const u8 = "",
+    priv_key: [32]u8 = undefined,
+    pub_key: [32]u8 = undefined,
+    mlkem_kp: MLKem768.KeyPair = undefined,
+    server_hello_done: bool = false,
+    /// 最近一次 ServerHello 选中的 key_share group（0x11ec=MLKEM768, 0x001d=X25519）。
+    last_server_group: u16 = 0,
+    transcript: Sha256,
+    empty_hash: [32]u8 = undefined,
+    zero_32: [32]u8 = [_]u8{0} ** 32,
+
+    handshake_secret: [32]u8 = undefined,
+    c_hs_traffic: [32]u8 = undefined,
+    s_hs_traffic: [32]u8 = undefined,
+    c_finished_key: [32]u8 = undefined,
+    master_secret: [32]u8 = undefined,
+    c_ap_traffic: [32]u8 = undefined,
+    s_ap_traffic: [32]u8 = undefined,
+
+    hs_tx: QuicKeySet = .{},
+    hs_rx: QuicKeySet = .{},
+    app_tx: QuicKeySet = .{},
+    app_rx: QuicKeySet = .{},
+
+    client_finished_buf: [36]u8 = undefined,
+    server_transport_params: ?[]const u8 = null,
+
+    pub fn init(io: std.Io, allocator: std.mem.Allocator, ca_file: ?[]const u8, verify_tls: bool) !QuicClientTls {
+        var self = QuicClientTls{
+            .io = io,
+            .allocator = allocator,
+            .ca_file = ca_file,
+            .verify_tls = verify_tls,
+            .transcript = Sha256.init(.{}),
+        };
+        try self.generateKeys();
+        return self;
+    }
+
+    pub fn initBare() !QuicClientTls {
+        return init(std.Io.Threaded.global_single_threaded.io(), std.heap.page_allocator, null, false);
+    }
+
+    fn generateKeys(self: *QuicClientTls) !void {
+        var seed: [32]u8 = undefined;
+        try fillRandom(&seed);
+        const pair = X25519.KeyPair.generateDeterministic(seed) catch return error.TlsKeyGenFailed;
+        self.priv_key = pair.secret_key;
+        self.pub_key = pair.public_key;
+        var mlkem_seed: [MLKem768.seed_length]u8 = undefined;
+        try fillRandom(&mlkem_seed);
+        self.mlkem_kp = MLKem768.KeyPair.generateDeterministic(mlkem_seed) catch return error.TlsKeyGenFailed;
+
+        // 计算 empty hash
+        Sha256.hash(&.{}, &self.empty_hash, .{});
+    }
+
+    /// 构造包含 QUIC Transport Parameters 的 TLS 1.3 ClientHello 消息
+    pub fn buildClientHello(
+        self: *QuicClientTls,
+        buf: []u8,
+        host: []const u8,
+        local_tp: []const u8,
+    ) !usize {
+        if (host.len > 0xFFFF or local_tp.len > 0xFFFF) return error.BufferTooSmall;
+        if (buf.len < 1024) return error.BufferTooSmall;
+        var p: usize = 0;
+
+        // Handshake Header: Type=0x01 (ClientHello), Length=3 bytes (先留空待回填)
+        buf[0] = 0x01;
+        p = 4;
+
+        // Legacy Version：0x0303（TLS 1.2）
+        buf[p] = 0x03;
+        buf[p + 1] = 0x03;
+        p += 2;
+
+        // Client Random（32 字节）
+        try fillRandom(buf[p .. p + 32]);
+        p += 32;
+
+        // Legacy Session ID（TLS 1.3 要求为空，否则服务端拒绝）
+        buf[p] = 0;
+        p += 1;
+
+        // Cipher Suites：1 个套件（TLS_AES_128_GCM_SHA256 = 0x1301）
+        std.mem.writeInt(u16, buf[p..][0..2], 2, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x1301, .big);
+        p += 2;
+
+        // Legacy Compression：1 字节（0x00）
+        buf[p] = 1;
+        p += 1;
+        buf[p] = 0;
+        p += 1;
+
+        // Extensions 长度留空待回填
+        const ext_len_offset = p;
+        p += 2;
+        const ext_start = p;
+
+        // 1. supported_versions（0x002b）-> TLS 1.3（0x0304）
+        if (p + 7 > buf.len) return error.BufferTooSmall;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x002b, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 3, .big); // 扩展长度
+        p += 2;
+        buf[p] = 2; // 版本列表长度
+        p += 1;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x0304, .big);
+        p += 2;
+
+        // 2. supported_groups（0x000a）：先 X25519MLKEM768，后 X25519
+        if (p + 10 > buf.len) return error.BufferTooSmall;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x000a, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 6, .big); // 扩展长度
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 4, .big); // 组列表长度
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x11ec, .big); // X25519MLKEM768
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x001d, .big); // X25519
+        p += 2;
+
+        // 3. key_share（0x0033）：混合 X25519MLKEM768 与 X25519
+        const hybrid_share = MLKem768.PublicKey.encoded_length + 32;
+        const shares_len = 4 + hybrid_share + 4 + 32;
+        const key_share_ext_len = 2 + shares_len;
+        if (p + 4 + key_share_ext_len > buf.len) return error.BufferTooSmall;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x0033, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(key_share_ext_len), .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(shares_len), .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x11ec, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(hybrid_share), .big);
+        p += 2;
+        const mlkem_public = self.mlkem_kp.public_key.toBytes();
+        @memcpy(buf[p..][0..MLKem768.PublicKey.encoded_length], &mlkem_public);
+        p += MLKem768.PublicKey.encoded_length;
+        @memcpy(buf[p..][0..32], &self.pub_key);
+        p += 32;
+        std.mem.writeInt(u16, buf[p..][0..2], 0x001d, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 32, .big);
+        p += 2;
+        @memcpy(buf[p..][0..32], &self.pub_key);
+        p += 32;
+
+        // 4. server_name（SNI = 0x0000）
+        if (host.len > 0) {
+            if (p + 9 + host.len > buf.len) return error.BufferTooSmall;
+            std.mem.writeInt(u16, buf[p..][0..2], 0x0000, .big);
+            p += 2;
+            const sni_list_len = host.len + 3;
+            std.mem.writeInt(u16, buf[p..][0..2], @intCast(sni_list_len + 2), .big);
+            p += 2;
+            std.mem.writeInt(u16, buf[p..][0..2], @intCast(sni_list_len), .big);
+            p += 2;
+            buf[p] = 0; // host_name
+            p += 1;
+            std.mem.writeInt(u16, buf[p..][0..2], @intCast(host.len), .big);
+            p += 2;
+            @memcpy(buf[p .. p + host.len], host);
+            p += host.len;
+        }
+
+        // 5. ALPN（0x0010）
+        if (self.include_alpn) {
+            const alpn_name = self.alpn;
+            const alpn_ext_len = 2 + 1 + alpn_name.len;
+            if (alpn_name.len == 0 or alpn_name.len > 255 or p + 4 + alpn_ext_len > buf.len) return error.BufferTooSmall;
+            std.mem.writeInt(u16, buf[p..][0..2], 0x0010, .big);
+            p += 2;
+            std.mem.writeInt(u16, buf[p..][0..2], @intCast(alpn_ext_len), .big);
+            p += 2;
+            std.mem.writeInt(u16, buf[p..][0..2], @intCast(1 + alpn_name.len), .big);
+            p += 2;
+            buf[p] = @intCast(alpn_name.len);
+            p += 1;
+            @memcpy(buf[p..][0..alpn_name.len], alpn_name);
+            p += alpn_name.len;
+        }
+
+        // 6. signature_algorithms (0x000d)：TLS 1.3 服务端据此选择 CertificateVerify 算法
+        //    证书不校验，但必须声明支持集合，否则服务端直接握手失败
+        if (p + 18 > buf.len) return error.BufferTooSmall;
+        const sig_algs = [_]u16{ 0x0804, 0x0401, 0x0403, 0x0503, 0x0805, 0x0905 }; // ... + draft-ietf-tls-mldsa 的 mldsa65（0x0905）
+        std.mem.writeInt(u16, buf[p..][0..2], 0x000d, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(2 + sig_algs.len * 2), .big); // 扩展长度
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(sig_algs.len * 2), .big); // 向量长度
+        p += 2;
+        for (sig_algs) |alg| {
+            std.mem.writeInt(u16, buf[p..][0..2], alg, .big);
+            p += 2;
+        }
+
+        // 7. quic_transport_parameters（0x39）
+        if (local_tp.len > 0) {
+            if (p + 4 + local_tp.len > buf.len) return error.BufferTooSmall;
+            std.mem.writeInt(u16, buf[p..][0..2], 0x0039, .big);
+            p += 2;
+            std.mem.writeInt(u16, buf[p..][0..2], @intCast(local_tp.len), .big);
+            p += 2;
+            @memcpy(buf[p .. p + local_tp.len], local_tp);
+            p += local_tp.len;
+        }
+
+        // 回填 extensions 长度
+        const ext_len = p - ext_start;
+        std.mem.writeInt(u16, buf[ext_len_offset..][0..2], @intCast(ext_len), .big);
+
+        // 回填 ClientHello 长度 (不含 4 字节握手头部)
+        const msg_len = p - 4;
+        buf[1] = @intCast((msg_len >> 16) & 0xFF);
+        buf[2] = @intCast((msg_len >> 8) & 0xFF);
+        buf[3] = @intCast(msg_len & 0xFF);
+
+        // 累加到 transcript 滚动哈希
+        self.transcript.update(buf[0..p]);
+
+        return p;
+    }
+
+    /// 解析 ServerHello 并派生 Handshake 密钥
+    pub fn processServerHello(self: *QuicClientTls, sh: []const u8) !void {
+        if (self.server_hello_done) return;
+        if (sh.len < 4 + 2 + 32) return error.ServerHelloTooShort;
+        if (sh[0] != 0x02) return error.NotServerHello;
+        const hs_len = (@as(usize, sh[1]) << 16) | (@as(usize, sh[2]) << 8) | sh[3];
+        if (hs_len != sh.len - 4 or sh[4] != 3 or sh[5] != 3) return error.ServerHelloMalformed;
+
+        // 在 ServerHello 中定位 key_share extension (0x0033) 获取服务端的 X25519 公钥
+        var pos: usize = 4 + 2 + 32; // 跳过 header + version + random
+        if (pos >= sh.len) return error.ServerHelloMalformed;
+        const session_id_len = sh[pos];
+        pos += 1;
+        if (session_id_len != 0 or sh.len - pos < 3) return error.ServerHelloMalformed;
+        if (std.mem.readInt(u16, sh[pos..][0..2], .big) != 0x1301 or sh[pos + 2] != 0) return error.ServerHelloMalformed;
+        pos += 3;
+
+        if (pos + 2 > sh.len) return error.ServerHelloMalformed;
+        const ext_len = std.mem.readInt(u16, sh[pos..][0..2], .big);
+        pos += 2;
+        if (ext_len != sh.len - pos) return error.ServerHelloMalformed;
+        const ext_end = sh.len;
+
+        var server_group: u16 = 0;
+        var server_x25519: [32]u8 = undefined;
+        var server_mlkem_ct: [MLKem768.ciphertext_length]u8 = undefined;
+        var has_server_share = false;
+        var tls13 = false;
+
+        while (pos + 4 <= ext_end) {
+            const ext_type = std.mem.readInt(u16, sh[pos..][0..2], .big);
+            const e_len = std.mem.readInt(u16, sh[pos + 2 ..][0..2], .big);
+            pos += 4;
+            if (pos + e_len > ext_end) return error.ServerHelloMalformed;
+
+            if (ext_type == 0x0033) { // key_share
+                const ks_data = sh[pos .. pos + e_len];
+                if (has_server_share or ks_data.len < 4) return error.ServerHelloMalformed;
+                const group = std.mem.readInt(u16, ks_data[0..2], .big);
+                const key_len = std.mem.readInt(u16, ks_data[2..4], .big);
+                if (@as(usize, key_len) + 4 != ks_data.len) return error.ServerHelloMalformed;
+                if (group == 0x11ec and key_len == MLKem768.ciphertext_length + 32) {
+                    @memcpy(&server_mlkem_ct, ks_data[4..][0..MLKem768.ciphertext_length]);
+                    @memcpy(&server_x25519, ks_data[4 + MLKem768.ciphertext_length ..][0..32]);
+                    server_group = 0x11ec;
+                    has_server_share = true;
+                } else if (group == 0x001d and key_len == 32) {
+                    @memcpy(&server_x25519, ks_data[4..][0..32]);
+                    server_group = 0x001d;
+                    has_server_share = true;
+                }
+            } else if (ext_type == 0x002b) {
+                if (tls13 or e_len != 2 or !std.mem.eql(u8, sh[pos..][0..2], &.{ 3, 4 })) return error.ServerHelloMalformed;
+                tls13 = true;
+            } else {
+                return error.ServerHelloMalformed;
+            }
+            pos += e_len;
+        }
+        if (pos != ext_end or !tls13 or !has_server_share) return error.ServerHelloMalformed;
+        self.transcript.update(sh);
+
+        self.last_server_group = server_group;
+        // RFC 10024 §4.3：共享密钥是 mlkem_ss || x25519_ss 的 64B 拼接，
+        // 直接作为 HKDF-Extract 的 IKM；不能再做 SHA-256。
+        var shared_secret_buf: [64]u8 = undefined;
+        const shared_secret: []const u8 = if (server_group == 0x11ec) blk: {
+            const mlkem_ss = self.mlkem_kp.secret_key.decaps(&server_mlkem_ct) catch return error.TlsKeyExchangeFailed;
+            const x25519_ss = X25519.scalarmult(self.priv_key, server_x25519) catch return error.TlsKeyExchangeFailed;
+            @memcpy(shared_secret_buf[0..32], &mlkem_ss);
+            @memcpy(shared_secret_buf[32..64], &x25519_ss);
+            break :blk shared_secret_buf[0..64];
+        } else if (server_group == 0x001d) blk: {
+            const x25519_ss = X25519.scalarmult(self.priv_key, server_x25519) catch return error.TlsKeyExchangeFailed;
+            @memcpy(shared_secret_buf[0..32], &x25519_ss);
+            break :blk shared_secret_buf[0..32];
+        } else
+            return error.NoServerKeyShare;
+
+        // ============================================================================
+        // 派生 Handshake Secret (RFC 8446 §7.1)
+        // ============================================================================
+        // Early Secret = HKDF-Extract(salt=0, IKM=0)
+        const early_secret = HkdfSha256.extract(&self.zero_32, &self.zero_32);
+        // Derived Secret = HKDF-Expand-Label(Early Secret, "derived", empty_hash, 32)
+        const derived_secret = tls.hkdfExpandLabel(HkdfSha256, early_secret, "derived", &self.empty_hash, 32);
+        // Handshake Secret = HKDF-Extract(salt=Derived, IKM=shared_secret)
+        self.handshake_secret = HkdfSha256.extract(&derived_secret, shared_secret);
+
+        // 锁定此时的 transcript hash (ClientHello..ServerHello)
+        var t_sh = self.transcript;
+        var digest_sh: [32]u8 = undefined;
+        t_sh.final(&digest_sh);
+
+        // 派生 client/server handshake traffic secret
+        self.c_hs_traffic = tls.hkdfExpandLabel(HkdfSha256, self.handshake_secret, "c hs traffic", &digest_sh, 32);
+        self.s_hs_traffic = tls.hkdfExpandLabel(HkdfSha256, self.handshake_secret, "s hs traffic", &digest_sh, 32);
+
+        // 派生客户端 Finished 密钥
+        self.c_finished_key = tls.hkdfExpandLabel(HkdfSha256, self.c_hs_traffic, "finished", &.{}, 32);
+
+        // ============================================================================
+        // 派生 QUIC Handshake 数据面密钥 (RFC 9001 §5.1)
+        // ============================================================================
+        // Client：tx = c_hs_traffic，rx = s_hs_traffic
+        self.hs_tx.key = tls.hkdfExpandLabel(HkdfSha256, self.c_hs_traffic, "quic key", &.{}, 16);
+        self.hs_tx.iv = tls.hkdfExpandLabel(HkdfSha256, self.c_hs_traffic, "quic iv", &.{}, 12);
+        self.hs_tx.hp = tls.hkdfExpandLabel(HkdfSha256, self.c_hs_traffic, "quic hp", &.{}, 16);
+
+        self.hs_rx.key = tls.hkdfExpandLabel(HkdfSha256, self.s_hs_traffic, "quic key", &.{}, 16);
+        self.hs_rx.iv = tls.hkdfExpandLabel(HkdfSha256, self.s_hs_traffic, "quic iv", &.{}, 12);
+        self.hs_rx.hp = tls.hkdfExpandLabel(HkdfSha256, self.s_hs_traffic, "quic hp", &.{}, 16);
+        self.server_hello_done = true;
+    }
+
+    /// 解析服务端 Handshake Flight (EE + Cert + CV + Finished) 并构建 Client Finished
+    pub fn processHandshakeFlight(self: *QuicClientTls, flight: []const u8) ![]const u8 {
+        // 第一遍扫描：确认 Finished (0x14) 消息已完整到达，避免分片时提前更新 transcript
+        var scan_pos: usize = 0;
+        var has_finished = false;
+        while (scan_pos + 4 <= flight.len) {
+            const m_type = flight[scan_pos];
+            const m_len = (@as(usize, flight[scan_pos + 1]) << 16) | (@as(usize, flight[scan_pos + 2]) << 8) | flight[scan_pos + 3];
+            if (scan_pos + 4 + m_len > flight.len) break;
+            scan_pos += 4 + m_len;
+            if (m_type == 0x14) {
+                has_finished = true;
+                break;
+            }
+        }
+        if (!has_finished) return error.ServerFinishedNotFound;
+
+        var pos: usize = 0;
+        var stage: u8 = 0;
+        var certificate: ?[]const u8 = null;
+
+        while (pos + 4 <= flight.len) {
+            const msg_type = flight[pos];
+            const msg_len = (@as(usize, flight[pos + 1]) << 16) | (@as(usize, flight[pos + 2]) << 8) | flight[pos + 3];
+            if (pos + 4 + msg_len > flight.len) break;
+
+            const msg_data = flight[pos .. pos + 4 + msg_len];
+
+            const expected = switch (stage) {
+                0 => @as(u8, 0x08),
+                1 => 0x0b,
+                2 => 0x0f,
+                3 => 0x14,
+                else => return error.InvalidHandshakeOrder,
+            };
+            if (msg_type != expected) return error.InvalidHandshakeOrder;
+            stage += 1;
+            if (msg_type == 0x08) self.server_transport_params = try parseEncryptedExtensions(
+                msg_data[4..],
+                if (self.require_alpn) self.alpn else null,
+                self.require_transport_params,
+            );
+            if (msg_type == 0x0b) certificate = msg_data[4..];
+            if (msg_type == 0x0f and self.verify_tls) {
+                var snapshot = self.transcript;
+                var digest: [32]u8 = undefined;
+                snapshot.final(&digest);
+                peer_verify.verify(
+                    self.io,
+                    self.allocator,
+                    self.ca_file,
+                    certificate orelse return error.InvalidHandshakeOrder,
+                    msg_data[4..],
+                    self.peer_name,
+                    digest,
+                    self.policy,
+                ) catch |err| {
+                    std.log.debug("peer verify error: {s}", .{@errorName(err)});
+                    return err;
+                };
+            }
+
+            // 1. 如果收到 Finished (0x14)，先校验 Server Finished 的 verify_data (RFC 8446 §4.4.4)
+            if (msg_type == 0x14) {
+                var t_before_sf = self.transcript;
+                var digest_before_sf: [32]u8 = undefined;
+                t_before_sf.final(&digest_before_sf);
+
+                const s_finished_key = tls.hkdfExpandLabel(HkdfSha256, self.s_hs_traffic, "finished", &.{}, 32);
+                var expected_server_vd: [32]u8 = undefined;
+                HmacSha256.create(&expected_server_vd, &digest_before_sf, &s_finished_key);
+
+                const actual_server_vd = if (msg_data.len == 36) msg_data[4..36] else return error.InvalidServerFinished;
+                if (!std.mem.eql(u8, &expected_server_vd, actual_server_vd)) {
+                    return error.TlsFinishedVerificationFailed;
+                }
+            }
+
+            // 累加到 transcript 哈希
+            self.transcript.update(msg_data);
+
+            // 2. 如果收到 Finished (0x14)，握手服务端阶段结束，派生 1-RTT 密钥
+            if (msg_type == 0x14) {
+                var t_after_sf = self.transcript;
+                var digest_after_sf: [32]u8 = undefined;
+                t_after_sf.final(&digest_after_sf);
+
+                // Master Secret = HKDF-Extract(salt=derived(Handshake Secret), IKM=0)
+                const derived_hs = tls.hkdfExpandLabel(HkdfSha256, self.handshake_secret, "derived", &self.empty_hash, 32);
+                self.master_secret = HkdfSha256.extract(&derived_hs, &self.zero_32);
+
+                // 派生 1-RTT 应用流量密钥 (Client: tx = c_ap, rx = s_ap)
+                self.c_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, self.master_secret, "c ap traffic", &digest_after_sf, 32);
+                self.s_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, self.master_secret, "s ap traffic", &digest_after_sf, 32);
+
+                self.app_tx.key = tls.hkdfExpandLabel(HkdfSha256, self.c_ap_traffic, "quic key", &.{}, 16);
+                self.app_tx.iv = tls.hkdfExpandLabel(HkdfSha256, self.c_ap_traffic, "quic iv", &.{}, 12);
+                self.app_tx.hp = tls.hkdfExpandLabel(HkdfSha256, self.c_ap_traffic, "quic hp", &.{}, 16);
+
+                self.app_rx.key = tls.hkdfExpandLabel(HkdfSha256, self.s_ap_traffic, "quic key", &.{}, 16);
+                self.app_rx.iv = tls.hkdfExpandLabel(HkdfSha256, self.s_ap_traffic, "quic iv", &.{}, 12);
+                self.app_rx.hp = tls.hkdfExpandLabel(HkdfSha256, self.s_ap_traffic, "quic hp", &.{}, 16);
+
+                // 构造 Client Finished 消息 (Type 0x14, Len 32, HMAC)
+                self.client_finished_buf[0] = 0x14;
+                self.client_finished_buf[1] = 0x00;
+                self.client_finished_buf[2] = 0x00;
+                self.client_finished_buf[3] = 0x20;
+                var verify_data: [32]u8 = undefined;
+                HmacSha256.create(&verify_data, &digest_after_sf, &self.c_finished_key);
+                @memcpy(self.client_finished_buf[4..36], &verify_data);
+
+                // 累加 Client Finished 到 transcript
+                self.transcript.update(self.client_finished_buf[0..36]);
+
+                return self.client_finished_buf[0..36];
+            }
+
+            pos += 4 + msg_len;
+        }
+
+        return error.ServerFinishedNotFound;
+    }
+};
+
+test "quic_client_tls: builds a doq ClientHello" {
+    var client = try QuicClientTls.init(std.testing.io, std.testing.allocator, null, false);
+    var buf: [4096]u8 = undefined;
+    const len = try client.buildClientHello(&buf, "localhost", &.{ 0x04, 0x04, 0x80, 0x10, 0x00, 0x00 });
+    try std.testing.expect(len > 100);
+    try std.testing.expectEqual(@as(u8, 0x01), buf[0]);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..len], "doq") != null);
+
+    var small: [512]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, client.buildClientHello(&small, "localhost", &.{}));
+
+    var no_alpn_client = try QuicClientTls.init(std.testing.io, std.testing.allocator, null, false);
+    no_alpn_client.include_alpn = false;
+    var no_alpn_buf: [4096]u8 = undefined;
+    const no_alpn_len = try no_alpn_client.buildClientHello(&no_alpn_buf, "localhost", &.{});
+    try std.testing.expect(std.mem.indexOf(u8, no_alpn_buf[0..no_alpn_len], "doq") == null);
+}
+
+test "quic_client_tls: encrypted extensions require doq ALPN and transport parameters" {
+    const valid = [_]u8{ 0, 15, 0, 0x10, 0, 6, 0, 4, 3, 'd', 'o', 'q', 0, 0x39, 0, 1, 0 };
+    try std.testing.expectEqualSlices(u8, &.{0}, (try parseEncryptedExtensions(&valid, "doq", true)).?);
+    var bad = valid;
+    bad[10] = 'h';
+    try std.testing.expectError(error.InvalidAlpn, parseEncryptedExtensions(&bad, "doq", true));
+    const missing_tp = [_]u8{ 0, 10, 0, 0x10, 0, 6, 0, 4, 3, 'd', 'o', 'q' };
+    try std.testing.expectError(error.MissingTransportParameters, parseEncryptedExtensions(&missing_tp, "doq", true));
+}
+
+test "quic_client_tls: tls-over-tcp accepts ALPN without transport parameters" {
+    const http11 = [_]u8{ 0, 15, 0, 0x10, 0, 0x0b, 0, 9, 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+    try std.testing.expectEqual(@as(?[]const u8, null), try parseEncryptedExtensions(&http11, "http/1.1", false));
+    const empty = [_]u8{ 0, 0 };
+    try std.testing.expectEqual(@as(?[]const u8, null), try parseEncryptedExtensions(&empty, null, false));
+    try std.testing.expectError(error.MissingTransportParameters, parseEncryptedExtensions(&empty, null, true));
+}
