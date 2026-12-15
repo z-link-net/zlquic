@@ -7,7 +7,12 @@ const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
 const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
 const X25519 = crypto.dh.X25519;
 const MLKem768 = crypto.kem.ml_kem.MLKem768;
+const MLDSA65 = crypto.sign.mldsa.MLDSA65;
 const peer_verify = @import("client_peer_verify.zig");
+
+const client_cert_verify_context = " " ** 64 ++ "TLS 1.3, client CertificateVerify\x00";
+/// 客户端认证飞行（Certificate + CertificateVerify + Finished）单记录明文上限。
+const max_client_auth_flight: usize = 16384; // allow-hardcoded: TLS 1.3 握手记录明文上限
 
 pub fn fillRandom(buf: []u8) !void {
     var filled: usize = 0;
@@ -25,6 +30,29 @@ pub const QuicKeySet = struct {
     iv: [12]u8 = undefined,
     hp: [16]u8 = undefined,
 };
+
+/// 客户端认证签名结果：TL SignatureScheme 与签名长度。
+pub const ClientSignature = struct {
+    scheme: u16,
+    len: usize,
+};
+
+/// 回源 mTLS 客户端凭据：证书链 + 签名回调（跨模块注入，避免 zlquic 依赖 zlcore）。
+pub const ClientAuth = struct {
+    /// TLS Certificate 消息体：1 字节 context 长度(0) + u24 证书列表长度 + 条目。
+    /// 必须覆盖客户端在 `QuicClientTls` 生命周期内的使用。
+    cert_chain: []const u8,
+    sign_ctx: *anyopaque,
+    /// 对 message（client CertificateVerify 上下文串 || Transcript-Hash）签名。
+    /// 将签名写入 out，返回 scheme 与签名长度。
+    signFn: *const fn (ctx: *anyopaque, message: []const u8, out: []u8) anyerror!ClientSignature,
+};
+
+fn writeU24(dst: []u8, value: usize) void {
+    dst[0] = @intCast((value >> 16) & 0xFF);
+    dst[1] = @intCast((value >> 8) & 0xFF);
+    dst[2] = @intCast(value & 0xFF);
+}
 
 fn parseEncryptedExtensions(
     data: []const u8,
@@ -78,6 +106,7 @@ pub const QuicClientTls = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     ca_file: ?[]const u8 = null,
+    trust: ?*const peer_verify.TrustStore = null,
     verify_tls: bool = false,
     alpn: []const u8 = "doq",
     /// QUIC 必须收到 transport parameters；TLS-over-TCP 模式应关闭该要求。
@@ -113,6 +142,9 @@ pub const QuicClientTls = struct {
 
     client_finished_buf: [36]u8 = undefined,
     server_transport_params: ?[]const u8 = null,
+    /// 服务端发送 CertificateRequest 时使用的客户端证书凭据（回源 mTLS）。
+    client_auth: ?ClientAuth = null,
+    client_auth_buf: [max_client_auth_flight]u8 = undefined,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, ca_file: ?[]const u8, verify_tls: bool) !QuicClientTls {
         var self = QuicClientTls{
@@ -449,9 +481,11 @@ pub const QuicClientTls = struct {
         }
         if (!has_finished) return error.ServerFinishedNotFound;
 
+        const Stage = enum { encrypted_extensions, after_encrypted_extensions, certificate_verify, finished };
         var pos: usize = 0;
-        var stage: u8 = 0;
+        var stage: Stage = .encrypted_extensions;
         var certificate: ?[]const u8 = null;
+        var saw_cert_request = false;
 
         while (pos + 4 <= flight.len) {
             const msg_type = flight[pos];
@@ -460,38 +494,61 @@ pub const QuicClientTls = struct {
 
             const msg_data = flight[pos .. pos + 4 + msg_len];
 
-            const expected = switch (stage) {
-                0 => @as(u8, 0x08),
-                1 => 0x0b,
-                2 => 0x0f,
-                3 => 0x14,
-                else => return error.InvalidHandshakeOrder,
-            };
-            if (msg_type != expected) return error.InvalidHandshakeOrder;
-            stage += 1;
-            if (msg_type == 0x08) self.server_transport_params = try parseEncryptedExtensions(
-                msg_data[4..],
-                if (self.require_alpn) self.alpn else null,
-                self.require_transport_params,
-            );
-            if (msg_type == 0x0b) certificate = msg_data[4..];
+            switch (stage) {
+                .encrypted_extensions => {
+                    if (msg_type != 0x08) return error.InvalidHandshakeOrder;
+                    self.server_transport_params = try parseEncryptedExtensions(
+                        msg_data[4..],
+                        if (self.require_alpn) self.alpn else null,
+                        self.require_transport_params,
+                    );
+                    stage = .after_encrypted_extensions;
+                },
+                .after_encrypted_extensions => {
+                    if (msg_type == 0x0d) {
+                        // CertificateRequest（回源 mTLS）：记录后继续等待服务端 Certificate。
+                        saw_cert_request = true;
+                    } else if (msg_type == 0x0b) {
+                        certificate = msg_data[4..];
+                        stage = .certificate_verify;
+                    } else {
+                        return error.InvalidHandshakeOrder;
+                    }
+                },
+                .certificate_verify => {
+                    if (msg_type != 0x0f) return error.InvalidHandshakeOrder;
+                    stage = .finished;
+                },
+                .finished => {
+                    if (msg_type != 0x14) return error.InvalidHandshakeOrder;
+                },
+            }
             if (msg_type == 0x0f and self.verify_tls) {
                 var snapshot = self.transcript;
                 var digest: [32]u8 = undefined;
                 snapshot.final(&digest);
-                peer_verify.verify(
-                    self.io,
-                    self.allocator,
-                    self.ca_file,
-                    certificate orelse return error.InvalidHandshakeOrder,
-                    msg_data[4..],
-                    self.peer_name,
-                    digest,
-                    self.policy,
-                ) catch |err| {
-                    std.log.debug("peer verify error: {s}", .{@errorName(err)});
-                    return err;
-                };
+                if (self.trust) |trust| {
+                    const now = std.Io.Clock.real.now(self.io);
+                    const now_sec: i64 = @intCast(@divTrunc(now.nanoseconds, 1_000_000_000));
+                    peer_verify.verifyTrusted(trust, certificate orelse return error.InvalidHandshakeOrder, msg_data[4..], self.peer_name, digest, now_sec, self.policy) catch |err| {
+                        std.log.debug("peer verify error: {s}", .{@errorName(err)});
+                        return err;
+                    };
+                } else {
+                    peer_verify.verify(
+                        self.io,
+                        self.allocator,
+                        self.ca_file,
+                        certificate orelse return error.InvalidHandshakeOrder,
+                        msg_data[4..],
+                        self.peer_name,
+                        digest,
+                        self.policy,
+                    ) catch |err| {
+                        std.log.debug("peer verify error: {s}", .{@errorName(err)});
+                        return err;
+                    };
+                }
             }
 
             // 1. 如果收到 Finished (0x14)，先校验 Server Finished 的 verify_data (RFC 8446 §4.4.4)
@@ -535,25 +592,73 @@ pub const QuicClientTls = struct {
                 self.app_rx.iv = tls.hkdfExpandLabel(HkdfSha256, self.s_ap_traffic, "quic iv", &.{}, 12);
                 self.app_rx.hp = tls.hkdfExpandLabel(HkdfSha256, self.s_ap_traffic, "quic hp", &.{}, 16);
 
-                // 构造 Client Finished 消息 (Type 0x14, Len 32, HMAC)
-                self.client_finished_buf[0] = 0x14;
-                self.client_finished_buf[1] = 0x00;
-                self.client_finished_buf[2] = 0x00;
-                self.client_finished_buf[3] = 0x20;
+                // 客户端证书（仅当服务端明确请求）：Certificate + CertificateVerify。
+                var out_buf: []u8 = undefined;
+                var out_used: usize = 0;
+                if (self.client_auth != null and saw_cert_request) {
+                    out_buf = self.client_auth_buf[0..];
+                    out_used = try self.buildClientAuthFlight(out_buf);
+                } else {
+                    out_buf = self.client_finished_buf[0..];
+                }
+
+                // Client Finished 基于当前 transcript（含 client Cert/CV 时已更新）。
+                var t_fin = self.transcript;
+                var digest_fin: [32]u8 = undefined;
+                t_fin.final(&digest_fin);
                 var verify_data: [32]u8 = undefined;
-                HmacSha256.create(&verify_data, &digest_after_sf, &self.c_finished_key);
-                @memcpy(self.client_finished_buf[4..36], &verify_data);
+                HmacSha256.create(&verify_data, &digest_fin, &self.c_finished_key);
+                const fin = out_buf[out_used..][0..36];
+                fin[0] = 0x14;
+                fin[1] = 0x00;
+                fin[2] = 0x00;
+                fin[3] = 0x20;
+                @memcpy(fin[4..36], &verify_data);
 
                 // 累加 Client Finished 到 transcript
-                self.transcript.update(self.client_finished_buf[0..36]);
+                self.transcript.update(fin);
 
-                return self.client_finished_buf[0..36];
+                return out_buf[0 .. out_used + 36];
             }
 
             pos += 4 + msg_len;
         }
 
         return error.ServerFinishedNotFound;
+    }
+
+    /// 构造客户端 Certificate + CertificateVerify，返回写入长度；同时推进 transcript。
+    /// 调用前 transcript 已包含服务端 Finished 与 CertificateRequest。
+    fn buildClientAuthFlight(self: *QuicClientTls, out: []u8) !usize {
+        const auth = self.client_auth orelse return 0;
+        const chain = auth.cert_chain;
+        const cert_total = 4 + chain.len;
+        if (cert_total > out.len) return error.BufferTooSmall;
+        out[0] = 0x0b;
+        writeU24(out[1..4], chain.len);
+        @memcpy(out[4..][0..chain.len], chain);
+        self.transcript.update(out[0..cert_total]);
+
+        var digest: [32]u8 = undefined;
+        var snap = self.transcript;
+        snap.final(&digest);
+        var message: [client_cert_verify_context.len + 32]u8 = undefined;
+        @memcpy(message[0..client_cert_verify_context.len], client_cert_verify_context);
+        @memcpy(message[client_cert_verify_context.len..], &digest);
+
+        var sig_buf: [MLDSA65.Signature.encoded_length]u8 = undefined;
+        const sig = try auth.signFn(auth.sign_ctx, &message, &sig_buf);
+        if (sig.len > sig_buf.len) return error.BufferTooSmall;
+        const cv_body = 4 + sig.len;
+        const cv_total = 4 + cv_body;
+        if (cert_total + cv_total > out.len) return error.BufferTooSmall;
+        out[cert_total] = 0x0f;
+        writeU24(out[cert_total + 1 ..][0..3], cv_body);
+        std.mem.writeInt(u16, out[cert_total + 4 ..][0..2], sig.scheme, .big);
+        std.mem.writeInt(u16, out[cert_total + 6 ..][0..2], @intCast(sig.len), .big);
+        @memcpy(out[cert_total + 8 ..][0..sig.len], sig_buf[0..sig.len]);
+        self.transcript.update(out[cert_total .. cert_total + cv_total]);
+        return cert_total + cv_total;
     }
 };
 

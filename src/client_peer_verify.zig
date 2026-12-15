@@ -4,6 +4,7 @@ const Certificate = std.crypto.Certificate;
 const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
 const mldsa_cert = @import("mldsa_cert.zig");
 const tls_context = " " ** 64 ++ "TLS 1.3, server CertificateVerify\x00";
+const client_tls_context = " " ** 64 ++ "TLS 1.3, client CertificateVerify\x00";
 
 pub const Policy = struct {
     min_rsa_bits: u16 = 2048,
@@ -62,7 +63,7 @@ pub fn verify(
     if (count == 0) return error.InvalidCertificateMessage;
 
     if (mldsa_cert.parse(certs[0])) |ml| {
-        return verifyMlDsa(io, allocator, ca_file, certs[0..count], leaf_extensions, ml, certificate_verify, host, transcript_hash, policy);
+        return verifyMlDsa(io, allocator, ca_file, certs[0..count], leaf_extensions, ml, certificate_verify, tls_context, &transcript_hash, host, policy);
     } else |_| {}
 
     const now = std.Io.Clock.real.now(io);
@@ -99,6 +100,97 @@ pub fn verify(
     try key.verify(scheme, signature, &.{ tls_context, &transcript_hash });
 }
 
+/// 服务端校验客户端证书（mTLS）：不校验主机名，CertificateVerify 使用 client 上下文。
+/// 支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65（ML-DSA 需要 CA 文件以解析锚点）。
+pub fn verifyClient(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    ca_file: ?[]const u8,
+    certificate_msg: []const u8,
+    certificate_verify: []const u8,
+    transcript_hash: []const u8,
+    policy: Policy,
+) !void {
+    if (certificate_msg.len < 4) return error.InvalidCertificateMessage;
+    const context_len = certificate_msg[0];
+    var pos: usize = 1 + context_len;
+    if (pos + 3 > certificate_msg.len) return error.InvalidCertificateMessage;
+    const list_len = readU24(certificate_msg[pos..][0..3]);
+    pos += 3;
+    if (pos + list_len != certificate_msg.len) return error.InvalidCertificateMessage;
+
+    var certs: [16][]const u8 = undefined;
+    var leaf_extensions: ?[]const u8 = null;
+    var count: usize = 0;
+    while (pos < certificate_msg.len) {
+        if (count == certs.len or certificate_msg.len - pos < 3) return error.InvalidCertificateMessage;
+        const size = readU24(certificate_msg[pos..][0..3]);
+        pos += 3;
+        if (size == 0 or size > certificate_msg.len - pos) return error.InvalidCertificateMessage;
+        certs[count] = certificate_msg[pos..][0..size];
+        count += 1;
+        pos += size;
+        if (certificate_msg.len - pos < 2) return error.InvalidCertificateMessage;
+        const ext_len = std.mem.readInt(u16, certificate_msg[pos..][0..2], .big);
+        pos += 2;
+        if (ext_len > certificate_msg.len - pos) return error.InvalidCertificateMessage;
+        if (count == 1) leaf_extensions = certificate_msg[pos..][0..ext_len];
+        pos += ext_len;
+    }
+    if (count == 0) return error.ClientCertificateRequired;
+    if (mldsa_cert.parse(certs[0])) |ml| {
+        return verifyMlDsa(io, allocator, ca_file, certs[0..count], leaf_extensions, ml, certificate_verify, client_tls_context, transcript_hash, null, policy);
+    } else |_| {}
+
+    const now = std.Io.Clock.real.now(io);
+    const now_sec: i64 = @intCast(@divTrunc(now.nanoseconds, 1_000_000_000));
+    var bundle: Certificate.Bundle = .empty;
+    defer bundle.deinit(allocator);
+    if (ca_file) |path| {
+        try bundle.addCertsFromFilePath(allocator, io, now, std.Io.Dir.cwd(), path);
+    } else {
+        try bundle.rescan(allocator, io, now);
+    }
+
+    const leaf_cert: Certificate = .{ .buffer = certs[0], .index = 0 };
+    const leaf = try leaf_cert.parse();
+    try enforcePolicy(leaf, policy);
+    var index: usize = 0;
+    while (index + 1 < count) : (index += 1) {
+        try Certificate.verify(
+            .{ .buffer = certs[index], .index = 0 },
+            .{ .buffer = certs[index + 1], .index = 0 },
+            now_sec,
+        );
+    }
+    const last_cert: Certificate = .{ .buffer = certs[count - 1], .index = 0 };
+    try bundle.verify(try last_cert.parse(), now_sec);
+
+    if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
+    const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
+    const sig_len = std.mem.readInt(u16, certificate_verify[2..4], .big);
+    if (certificate_verify.len != 4 + sig_len) return error.InvalidCertificateVerify;
+    var key = CertificatePublicKey.init(leaf.pub_key_algo, leaf.pubKey()) catch return error.InvalidPublicKey;
+    try key.verify(scheme, certificate_verify[4..], &.{ client_tls_context, transcript_hash });
+}
+
+/// 判断 Certificate 消息的叶证书是否为 ML-DSA-65。用于 mTLS 路由：ML-DSA 锚点
+/// 不在 X.509 信任库（`Certificate.Bundle`）内，须走基于 CA 文件的校验路径。
+pub fn clientLeafIsMlDsa(certificate_msg: []const u8) bool {
+    if (certificate_msg.len < 4) return false;
+    const context_len = certificate_msg[0];
+    var pos: usize = 1 + context_len;
+    if (pos + 3 > certificate_msg.len) return false;
+    const list_len = readU24(certificate_msg[pos..][0..3]);
+    pos += 3;
+    if (pos + list_len != certificate_msg.len) return false;
+    if (certificate_msg.len - pos < 3) return false;
+    const size = readU24(certificate_msg[pos..][0..3]);
+    pos += 3;
+    if (size == 0 or size > certificate_msg.len - pos) return false;
+    if (mldsa_cert.parse(certificate_msg[pos..][0..size])) |_| return true else |_| return false;
+}
+
 fn enforcePolicy(leaf: Certificate.Parsed, policy: Policy) !void {
     switch (leaf.pub_key_algo) {
         .X9_62_id_ecPublicKey => {
@@ -124,14 +216,17 @@ fn verifyMlDsa(
     leaf_extensions: ?[]const u8,
     parsed: mldsa_cert.Parsed,
     certificate_verify: []const u8,
-    host: []const u8,
-    transcript_hash: [32]u8,
+    context: []const u8,
+    transcript_hash: []const u8,
+    host: ?[]const u8,
     policy: Policy,
 ) !void {
     if (!policy.allow_mldsa) return error.DisallowedSignatureAlgorithm;
     const now = std.Io.Clock.real.now(io);
     const now_sec: i64 = @intCast(@divTrunc(now.nanoseconds, 1_000_000_000));
-    if (!std.ascii.eqlIgnoreCase(parsed.common_name, host)) return error.CertificateHostMismatch;
+    if (host) |h| {
+        if (!std.ascii.eqlIgnoreCase(parsed.common_name, h)) return error.CertificateHostMismatch;
+    }
 
     const path = ca_file orelse return error.MldsaRequiresCaFile;
     const pem = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
@@ -197,13 +292,15 @@ fn verifyMlDsa(
     const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
     const sig_len = std.mem.readInt(u16, certificate_verify[2..4], .big);
     if (scheme != 0x0905 or certificate_verify.len != 4 + sig_len) return error.InvalidCertificateVerify;
+    if (transcript_hash.len > 48) return error.InvalidCertificateVerify;
 
-    var message: [tls_context.len + 32]u8 = undefined;
-    @memcpy(message[0..tls_context.len], tls_context);
-    @memcpy(message[tls_context.len..], &transcript_hash);
+    var message: [tls_context.len + 48]u8 = undefined;
+    @memcpy(message[0..context.len], context);
+    @memcpy(message[context.len..][0..transcript_hash.len], transcript_hash);
+    const message_len = context.len + transcript_hash.len;
     const public_key = try MLDSA65.PublicKey.fromBytes(parsed.public_key[0..MLDSA65.PublicKey.encoded_length].*);
     const signature = try MLDSA65.Signature.fromBytes(certificate_verify[4..][0..MLDSA65.Signature.encoded_length].*);
-    try signature.verify(&message, public_key);
+    try signature.verify(message[0..message_len], public_key);
 }
 
 fn findOcspStaple(extensions: ?[]const u8) !?[]const u8 {
@@ -408,6 +505,81 @@ test "client_peer_verify: accepts an ML-DSA leaf signed by a trusted CA" {
     );
 }
 
+test "client_peer_verify: ML-DSA client certificate verifies against CA file" {
+    const allocator = std.testing.allocator;
+    const chain = try mldsa_cert.generateChain(
+        allocator,
+        [_]u8{0x81} ** 32,
+        [_]u8{0x82} ** 32,
+        "client-ca",
+        "client.example",
+        "260101000000Z",
+        "300101000000Z",
+    );
+    defer allocator.free(chain.leaf_cert_der);
+    defer allocator.free(chain.ca_cert_der);
+
+    const ca_pem = try mldsa_cert.encodePem(allocator, "CERTIFICATE", chain.ca_cert_der);
+    defer allocator.free(ca_pem);
+    const ca_path: [*:0]const u8 = "/tmp/zlquic-mldsa-client-ca.pem";
+    defer _ = std.os.linux.unlink(ca_path);
+    const rc = std.os.linux.open(ca_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    {
+        const fd: i32 = @intCast(rc);
+        defer _ = std.os.linux.close(fd);
+        _ = std.os.linux.write(fd, ca_pem.ptr, ca_pem.len);
+    }
+
+    const list_len = 3 + chain.leaf_cert_der.len + 2 + 3 + chain.ca_cert_der.len + 2;
+    const message = try allocator.alloc(u8, 1 + 3 + list_len);
+    defer allocator.free(message);
+    message[0] = 0;
+    message[1] = @intCast((list_len >> 16) & 0xff);
+    message[2] = @intCast((list_len >> 8) & 0xff);
+    message[3] = @intCast(list_len & 0xff);
+    var pos = appendCertEntry(message, 4, chain.leaf_cert_der);
+    pos = appendCertEntry(message, pos, chain.ca_cert_der);
+    try std.testing.expectEqual(message.len, pos);
+    try std.testing.expect(clientLeafIsMlDsa(message));
+
+    var transcript: [32]u8 = undefined;
+    for (&transcript, 0..) |*byte, i| byte.* = @intCast(i);
+    const kp = try MLDSA65.KeyPair.generateDeterministic(chain.leaf_key_seed);
+    var signed: [client_tls_context.len + 32]u8 = undefined;
+    @memcpy(signed[0..client_tls_context.len], client_tls_context);
+    @memcpy(signed[client_tls_context.len..], &transcript);
+    const signature = try kp.sign(&signed, null);
+    const signature_bytes = signature.toBytes();
+    var certificate_verify: [4 + MLDSA65.Signature.encoded_length]u8 = undefined;
+    std.mem.writeInt(u16, certificate_verify[0..2], 0x0905, .big);
+    std.mem.writeInt(u16, certificate_verify[2..4], @intCast(signature_bytes.len), .big);
+    @memcpy(certificate_verify[4..][0..signature_bytes.len], &signature_bytes);
+
+    try verifyClient(
+        std.testing.io,
+        allocator,
+        std.mem.span(ca_path),
+        message,
+        &certificate_verify,
+        &transcript,
+        .{ .allow_mldsa = true },
+    );
+
+    try std.testing.expectError(
+        error.DisallowedSignatureAlgorithm,
+        verifyClient(
+            std.testing.io,
+            allocator,
+            std.mem.span(ca_path),
+            message,
+            &certificate_verify,
+            &transcript,
+            .{},
+        ),
+    );
+}
+
 test "client_peer_verify: accepts leaf + intermediate with root CA file" {
     const allocator = std.testing.allocator;
     const hierarchy = try mldsa_cert.generateHierarchy(
@@ -471,4 +643,154 @@ test "client_peer_verify: accepts leaf + intermediate with root CA file" {
         transcript,
         .{ .allow_mldsa = true },
     );
+}
+
+test "client_peer_verify: empty client certificate is rejected" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const empty = [_]u8{ 0, 0, 0, 0 };
+    try std.testing.expectError(
+        error.ClientCertificateRequired,
+        verifyClient(io, std.testing.allocator, null, &empty, &.{}, &([_]u8{0} ** 32), .{}),
+    );
+}
+
+/// 预加载信任库：启动期解析一次 CA，握手中只做内存校验（避免每握手文件 IO）。
+pub const TrustStore = struct {
+    bundle: Certificate.Bundle,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *TrustStore) void {
+        self.bundle.deinit(self.allocator);
+    }
+};
+
+pub fn loadTrust(io: std.Io, allocator: std.mem.Allocator, ca_file: ?[]const u8) !TrustStore {
+    var bundle: Certificate.Bundle = .empty;
+    errdefer bundle.deinit(allocator);
+    const now = std.Io.Clock.real.now(io);
+    if (ca_file) |path| {
+        try bundle.addCertsFromFilePath(allocator, io, now, std.Io.Dir.cwd(), path);
+    } else {
+        try bundle.rescan(allocator, io, now);
+    }
+    return .{ .bundle = bundle, .allocator = allocator };
+}
+
+/// 使用预加载信任库校验服务端证书链与 CertificateVerify（不支持 ML-DSA）。
+pub fn verifyTrusted(
+    trust: *const TrustStore,
+    certificate_msg: []const u8,
+    certificate_verify: []const u8,
+    host: []const u8,
+    transcript_hash: [32]u8,
+    now_sec: i64,
+    policy: Policy,
+) !void {
+    if (host.len == 0 or host.len > 253) return error.InvalidPeerName;
+    if (certificate_msg.len < 4) return error.InvalidCertificateMessage;
+    const context_len = certificate_msg[0];
+    var pos: usize = 1 + context_len;
+    if (pos + 3 > certificate_msg.len) return error.InvalidCertificateMessage;
+    const list_len = readU24(certificate_msg[pos..][0..3]);
+    pos += 3;
+    if (pos + list_len != certificate_msg.len) return error.InvalidCertificateMessage;
+
+    var certs: [16][]const u8 = undefined;
+    var count: usize = 0;
+    while (pos < certificate_msg.len) {
+        if (count == certs.len or certificate_msg.len - pos < 3) return error.InvalidCertificateMessage;
+        const size = readU24(certificate_msg[pos..][0..3]);
+        pos += 3;
+        if (size == 0 or size > certificate_msg.len - pos) return error.InvalidCertificateMessage;
+        certs[count] = certificate_msg[pos..][0..size];
+        count += 1;
+        pos += size;
+        if (certificate_msg.len - pos < 2) return error.InvalidCertificateMessage;
+        const ext_len = std.mem.readInt(u16, certificate_msg[pos..][0..2], .big);
+        pos += 2;
+        if (ext_len > certificate_msg.len - pos) return error.InvalidCertificateMessage;
+        pos += ext_len;
+    }
+    if (count == 0) return error.InvalidCertificateMessage;
+    if (mldsa_cert.parse(certs[0])) |_| return error.UnsupportedCertificateAlgorithm else |_| {}
+
+    const leaf_cert: Certificate = .{ .buffer = certs[0], .index = 0 };
+    const leaf = try leaf_cert.parse();
+    try leaf.verifyHostName(host);
+    try enforcePolicy(leaf, policy);
+    var index: usize = 0;
+    while (index + 1 < count) : (index += 1) {
+        try Certificate.verify(
+            .{ .buffer = certs[index], .index = 0 },
+            .{ .buffer = certs[index + 1], .index = 0 },
+            now_sec,
+        );
+    }
+    const last_cert: Certificate = .{ .buffer = certs[count - 1], .index = 0 };
+    try trust.bundle.verify(try last_cert.parse(), now_sec);
+
+    if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
+    const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
+    const sig_len = std.mem.readInt(u16, certificate_verify[2..4], .big);
+    if (certificate_verify.len != 4 + sig_len) return error.InvalidCertificateVerify;
+    var key = CertificatePublicKey.init(leaf.pub_key_algo, leaf.pubKey()) catch return error.InvalidPublicKey;
+    try key.verify(scheme, certificate_verify[4..], &.{ tls_context, &transcript_hash });
+}
+
+/// 使用预加载信任库校验客户端证书（mTLS）；不支持 ML-DSA 客户端证书。
+pub fn verifyClientTrusted(
+    trust: *const TrustStore,
+    certificate_msg: []const u8,
+    certificate_verify: []const u8,
+    transcript_hash: []const u8,
+    now_sec: i64,
+    policy: Policy,
+) !void {
+    if (certificate_msg.len < 4) return error.InvalidCertificateMessage;
+    const context_len = certificate_msg[0];
+    var pos: usize = 1 + context_len;
+    if (pos + 3 > certificate_msg.len) return error.InvalidCertificateMessage;
+    const list_len = readU24(certificate_msg[pos..][0..3]);
+    pos += 3;
+    if (pos + list_len != certificate_msg.len) return error.InvalidCertificateMessage;
+
+    var certs: [16][]const u8 = undefined;
+    var count: usize = 0;
+    while (pos < certificate_msg.len) {
+        if (count == certs.len or certificate_msg.len - pos < 3) return error.InvalidCertificateMessage;
+        const size = readU24(certificate_msg[pos..][0..3]);
+        pos += 3;
+        if (size == 0 or size > certificate_msg.len - pos) return error.InvalidCertificateMessage;
+        certs[count] = certificate_msg[pos..][0..size];
+        count += 1;
+        pos += size;
+        if (certificate_msg.len - pos < 2) return error.InvalidCertificateMessage;
+        const ext_len = std.mem.readInt(u16, certificate_msg[pos..][0..2], .big);
+        pos += 2;
+        if (ext_len > certificate_msg.len - pos) return error.InvalidCertificateMessage;
+        pos += ext_len;
+    }
+    if (count == 0) return error.ClientCertificateRequired;
+    if (mldsa_cert.parse(certs[0])) |_| return error.UnsupportedClientCertificateAlgorithm else |_| {}
+
+    const leaf_cert: Certificate = .{ .buffer = certs[0], .index = 0 };
+    const leaf = try leaf_cert.parse();
+    try enforcePolicy(leaf, policy);
+    var index: usize = 0;
+    while (index + 1 < count) : (index += 1) {
+        try Certificate.verify(
+            .{ .buffer = certs[index], .index = 0 },
+            .{ .buffer = certs[index + 1], .index = 0 },
+            now_sec,
+        );
+    }
+    const last_cert: Certificate = .{ .buffer = certs[count - 1], .index = 0 };
+    try trust.bundle.verify(try last_cert.parse(), now_sec);
+
+    if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
+    const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
+    const sig_len = std.mem.readInt(u16, certificate_verify[2..4], .big);
+    if (certificate_verify.len != 4 + sig_len) return error.InvalidCertificateVerify;
+    var key = CertificatePublicKey.init(leaf.pub_key_algo, leaf.pubKey()) catch return error.InvalidPublicKey;
+    try key.verify(scheme, certificate_verify[4..], &.{ client_tls_context, transcript_hash });
 }
