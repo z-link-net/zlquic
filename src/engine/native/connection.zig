@@ -218,6 +218,10 @@ pub const NativeConnection = struct {
     next_server_uni_id: i64 = 7,
     /// RFC 9218 请求优先级更新（stream_id → urgency/incremental）。
     stream_priorities: std.AutoHashMapUnmanaged(i64, http3_server.PriorityField) = .{},
+    /// RFC 9218 推送优先级：push_id → PriorityField（PRIORITY_UPDATE_PUSH）。
+    push_priorities: std.AutoHashMapUnmanaged(u64, http3_server.PriorityField) = .{},
+    /// push_id → 服务器单向推送流 ID，用于把推送优先级映射到发送调度键。
+    push_stream_ids: std.AutoHashMapUnmanaged(u64, i64) = .{},
 
     // 入站解保护与解密专用暂存区，消灭上层栈拷贝与巨型栈帧
     rx_scratch: [1500]u8 = undefined,
@@ -457,6 +461,8 @@ pub const NativeConnection = struct {
 
         self.peer_uni_types.deinit(self.allocator);
         self.stream_priorities.deinit(self.allocator);
+        self.push_priorities.deinit(self.allocator);
+        self.push_stream_ids.deinit(self.allocator);
         self.streams.deinit(self.allocator);
         self.stream_tx_offsets.deinit(self.allocator);
         self.stream_tx_finished.deinit(self.allocator);

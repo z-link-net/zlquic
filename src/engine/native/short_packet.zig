@@ -495,6 +495,10 @@ pub fn executeH3PushPromises(
         if (pres.body.len > max_h3_push_body_bytes) continue;
         const push_id = self.next_push_id;
         const push_stream_id = self.next_server_uni_id;
+        self.push_stream_ids.put(self.allocator, push_id, push_stream_id) catch return;
+        if (self.push_priorities.get(push_id)) |pf| {
+            self.stream_priorities.put(self.allocator, push_stream_id, pf) catch return;
+        }
 
         // 1) 推送流字节：StreamType.PUSH + push_id + 响应 HEADERS/DATA。
         var sbuf: std.ArrayListUnmanaged(u8) = .empty;
@@ -859,8 +863,12 @@ fn finishPeerControlFrame(self: anytype, frame_type: u64, payload: []const u8) v
         return;
     }
     if (frame_type == http3_server.FrameType.PRIORITY_UPDATE_PUSH) {
-        // 推送优先级暂只解析校验，不参与推送调度。
-        _ = http3_server.parsePriorityUpdate(payload) catch return;
+        // RFC 9218：push_id 维度优先级；已创建推送流时同步到发送调度键。
+        const pf = http3_server.parsePriorityUpdate(payload) catch return;
+        self.push_priorities.put(self.allocator, pf.element_id, pf) catch return;
+        if (self.push_stream_ids.get(pf.element_id)) |sid| {
+            self.stream_priorities.put(self.allocator, sid, pf) catch return;
+        }
     }
 }
 
@@ -1014,4 +1022,45 @@ pub fn consumePendingTxPacket(self: anytype, now_ts: u64) void {
     self.gate.bytes_sent += pkt.len;
     self.gate.tx_head = (self.gate.tx_head + 1) % MAX_PENDING_TX;
     self.gate.tx_count -= 1;
+}
+
+test "native: PRIORITY_UPDATE_PUSH maps push_id priority onto the push stream" {
+    const Fake = struct {
+        allocator: std.mem.Allocator,
+        peer_max_push_id: ?u64 = null,
+        push_priorities: std.AutoHashMapUnmanaged(u64, http3_server.PriorityField) = .empty,
+        push_stream_ids: std.AutoHashMapUnmanaged(u64, i64) = .empty,
+        stream_priorities: std.AutoHashMapUnmanaged(i64, http3_server.PriorityField) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.push_priorities.deinit(self.allocator);
+            self.push_stream_ids.deinit(self.allocator);
+            self.stream_priorities.deinit(self.allocator);
+        }
+
+        fn closeWithKind(self: *@This(), is_app: bool, code: u64, reason: []const u8) void {
+            _ = self;
+            _ = is_app;
+            _ = code;
+            _ = reason;
+        }
+    };
+    var fake = Fake{ .allocator = std.testing.allocator };
+    defer fake.deinit();
+
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(std.testing.allocator);
+    try http3_server.encodeVarInt(5, &payload, std.testing.allocator);
+    try payload.appendSlice(std.testing.allocator, "u=2, i");
+    finishPeerControlFrame(&fake, http3_server.FrameType.PRIORITY_UPDATE_PUSH, payload.items);
+    try std.testing.expectEqual(@as(u8, 2), fake.push_priorities.get(5).?.urgency);
+    try std.testing.expect(fake.push_priorities.get(5).?.incremental);
+
+    // 推送流创建后，后续 PRIORITY_UPDATE_PUSH 应更新发送调度键。
+    try fake.push_stream_ids.put(std.testing.allocator, 5, 23);
+    payload.clearRetainingCapacity();
+    try http3_server.encodeVarInt(5, &payload, std.testing.allocator);
+    try payload.appendSlice(std.testing.allocator, "u=1");
+    finishPeerControlFrame(&fake, http3_server.FrameType.PRIORITY_UPDATE_PUSH, payload.items);
+    try std.testing.expectEqual(@as(u8, 1), fake.stream_priorities.get(23).?.urgency);
 }

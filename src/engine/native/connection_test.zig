@@ -1339,6 +1339,9 @@ const H3PushFake = struct {
     next_server_uni_id: i64 = 7,
     stream_ids: std.ArrayListUnmanaged(i64) = .empty,
     payloads: std.ArrayListUnmanaged([]u8) = .empty,
+    stream_priorities: std.AutoHashMapUnmanaged(i64, http3_server.PriorityField) = .empty,
+    push_priorities: std.AutoHashMapUnmanaged(u64, http3_server.PriorityField) = .empty,
+    push_stream_ids: std.AutoHashMapUnmanaged(u64, i64) = .empty,
 
     pub fn queueResponseOwned(self: *H3PushFake, stream_id: i64, owned: []u8) !void {
         try self.stream_ids.append(self.allocator, stream_id);
@@ -1349,6 +1352,9 @@ const H3PushFake = struct {
         for (self.payloads.items) |p| self.allocator.free(p);
         self.payloads.deinit(self.allocator);
         self.stream_ids.deinit(self.allocator);
+        self.stream_priorities.deinit(self.allocator);
+        self.push_priorities.deinit(self.allocator);
+        self.push_stream_ids.deinit(self.allocator);
     }
 };
 
@@ -1369,6 +1375,7 @@ test "native: H3 push promise respects MAX_PUSH_ID and 64 KiB body cap" {
     @memcpy(paths[1][0..4], "/big");
     lens[1] = 4;
 
+    try fake.push_priorities.put(std.testing.allocator, 0, .{ .element_id = 0, .urgency = 1, .incremental = false });
     var promises = std.ArrayListUnmanaged(u8).empty;
     defer promises.deinit(std.testing.allocator);
     short_packet.executeH3PushPromises(&fake, &req, &paths, &lens, 2, &promises);
@@ -1377,6 +1384,8 @@ test "native: H3 push promise respects MAX_PUSH_ID and 64 KiB body cap" {
     try std.testing.expectEqual(@as(i64, 7), fake.stream_ids.items[0]);
     try std.testing.expectEqual(@as(u64, 1), fake.next_push_id);
     try std.testing.expectEqual(@as(i64, 11), fake.next_server_uni_id);
+    try std.testing.expectEqual(@as(u8, 1), fake.stream_priorities.get(7).?.urgency);
+    try std.testing.expectEqual(@as(i64, 7), fake.push_stream_ids.get(0).?);
     try std.testing.expect(promises.items.len > 0);
     try std.testing.expectEqual(@as(u8, 0x05), promises.items[0]); // PUSH_PROMISE
     try std.testing.expect(fake.payloads.items[0][0] == 0x01); // StreamType.PUSH
