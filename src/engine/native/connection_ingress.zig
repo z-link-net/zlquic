@@ -41,7 +41,7 @@ pub fn ingestDatagram(self: anytype, raw_pkt: []const u8, now_ts: u64) !void {
             consumed = switch (lh.packet_type) {
                 .initial => try self.handleInitialPacket(remaining, lh),
                 .handshake => try self.handleHandshakePacket(remaining, lh),
-                .zero_rtt => remaining.len,
+                .zero_rtt => try self.handleZeroRttPacket(remaining, lh),
                 .retry, .version_negotiation => remaining.len,
                 .one_rtt => unreachable,
             };

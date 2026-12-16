@@ -14,6 +14,7 @@ const transport_params = @import("transport_params.zig");
 const key_update = @import("key_update.zig");
 const MAX_SERVER_HANDSHAKE_FLIGHT_BYTES = conn_types.MAX_SERVER_HANDSHAKE_FLIGHT_BYTES;
 const MAX_CLIENT_FINISHED_BYTES = conn_types.MAX_CLIENT_FINISHED_BYTES;
+const short_packet = @import("short_packet.zig");
 
 /// 扫描客户端握手 CRYPTO 流，返回直到 Finished(0x14) 完整消息的切片；未收齐返回 null。
 /// 无 mTLS 时首条即 Finished；mTLS 时为 Certificate + CertificateVerify + Finished。
@@ -107,6 +108,37 @@ pub fn handleInitialPacket(self: anytype, raw_pkt: []const u8, lh: Header.LongHe
     return unprotect_res.consumed_bytes;
 }
 
+pub fn handleZeroRttPacket(self: anytype, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
+    const packet_len = blk: {
+        const total = lh.header_len + @as(usize, @intCast(lh.payload_length));
+        break :blk if (total > 0 and total <= raw_pkt.len) total else raw_pkt.len;
+    };
+    // 未接受 early data、非服务端或握手状态不符：按 RFC 9001 §5.6 丢弃 0-RTT 包。
+    if (!self.is_server or !self.early_data_accepted or self.zero_rtt_rx.rx_aead == null) return packet_len;
+    if (self.gate.state != .handshaking and self.gate.state != .established) return packet_len;
+    const unprotect_res = crypto.unprotectPacket(
+        self.crypto_prov,
+        &self.zero_rtt_rx,
+        raw_pkt,
+        self.app_space.largest_rx_pn orelse 0,
+        self.scid.len,
+        &self.plaintext_scratch,
+    ) catch return packet_len;
+    self.last_activity_ts = self.rx_datagram_ts;
+    const pn = unprotect_res.packet_number;
+    const prev_largest = self.app_space.largest_rx_pn;
+    const is_reordering = if (prev_largest) |lpn| pn < lpn or pn > lpn + 1 else false;
+    if (self.app_space.largest_rx_pn == null or pn > self.app_space.largest_rx_pn.?) {
+        self.app_space.largest_rx_pn = pn;
+        self.app_space.largest_rx_ts = self.last_activity_ts;
+    }
+    self.app_space.rx_pns.insert(pn);
+    // 0-RTT 与 1-RTT 共用应用数据 PN 空间；ACK 在 1-RTT 密钥就绪后随下一包发出。
+    self.app_space.ack_needed = true;
+    try short_packet.processAppPayload(self, unprotect_res.payload, true, is_reordering);
+    return unprotect_res.consumed_bytes;
+}
+
 pub fn processClientHelloAndReply(self: anytype, ch: []const u8) !void {
     if (self.tls_flight != null) return error.UnexpectedClientHello;
     errdefer self.close(0x01, "TLS flight failure");
@@ -148,6 +180,17 @@ pub fn processClientHelloAndReply(self: anytype, ch: []const u8) !void {
         self.handshake_space.crypto_keys.tx_hp = try self.crypto_prov.hpCreate(flight.hs_tx_hp[0..flight.cipher_suite.hpKeyLen()]);
         @memcpy(&self.handshake_space.crypto_keys.rx_iv, flight.hs_rx_iv[0..12]);
         @memcpy(&self.handshake_space.crypto_keys.tx_iv, flight.hs_tx_iv[0..12]);
+        // 0-RTT：PSK early_data 被接受时安装 0-RTT 接收密钥（必须在 secureClear 前复制）。
+        if (flight.early_data_accepted) {
+            self.zero_rtt_rx.rx_aead = try self.crypto_prov.aeadCreate(
+                flight.cipher_suite.aeadAlgorithm(),
+                flight.early_rx_key[0..flight.cipher_suite.keyLen()],
+                flight.early_rx_iv[0..12],
+            );
+            self.zero_rtt_rx.rx_hp = try self.crypto_prov.hpCreate(flight.early_rx_hp[0..flight.cipher_suite.hpKeyLen()]);
+            @memcpy(&self.zero_rtt_rx.rx_iv, flight.early_rx_iv[0..12]);
+            self.early_data_accepted = true;
+        }
         self.tls_state = flight.state;
         self.tls_flight = flight;
         if (self.tls_flight) |*owned| owned.secureClear();
@@ -261,6 +304,12 @@ pub fn handleHandshakePacket(self: anytype, raw_pkt: []const u8, lh: Header.Long
                     t_prov.freeSecrets(self.allocator, &app_sec);
                 }
 
+                // 握手完成后签发的 NewSessionTicket 经 1-RTT CRYPTO 流发送（RFC 8446 §4.6.1）。
+                if (app_sec.new_session_ticket.len > 0) {
+                    self.queuePostHandshakeCrypto(app_sec.new_session_ticket) catch |err| {
+                        std.log.warn("[QUIC] queue NewSessionTicket failed: {}", .{err});
+                    };
+                }
                 self.app_key_update = try key_update.KeyUpdate.init(self.crypto_prov, &app_sec);
             }
         }

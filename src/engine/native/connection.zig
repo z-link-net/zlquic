@@ -127,6 +127,9 @@ pub const NativeConnection = struct {
     initial_space: PnSpace = .{},
     handshake_space: PnSpace = .{},
     app_space: PnSpace = .{},
+    /// 0-RTT 接收密钥（服务端接受 early data 时安装；与 1-RTT 共用应用 PN 空间）。
+    zero_rtt_rx: LevelCrypto = .{},
+    early_data_accepted: bool = false,
     app_key_update: ?key_update.KeyUpdate = null,
     old_key_deadline: ?u64 = null,
 
@@ -204,6 +207,17 @@ pub const NativeConnection = struct {
     peer_qpack_decoder_id: ?i64 = null,
     peer_uni_types: std.AutoHashMapUnmanaged(i64, u64) = .{},
     peer_control_skip: u64 = 0,
+    /// HTTP/3 控制流后续帧收集状态（MAX_PUSH_ID / PRIORITY_UPDATE）。
+    peer_control_frame_type: u64 = 0,
+    peer_control_payload_len: u64 = 0,
+    peer_control_payload_got: usize = 0,
+    peer_control_payload_buf: [256]u8 = undefined,
+    /// 对端 MAX_PUSH_ID 与本地下一个 push ID / 推送流 ID（server uni: 3=control）。
+    peer_max_push_id: ?u64 = null,
+    next_push_id: u64 = 0,
+    next_server_uni_id: i64 = 7,
+    /// RFC 9218 请求优先级更新（stream_id → urgency/incremental）。
+    stream_priorities: std.AutoHashMapUnmanaged(i64, http3_server.PriorityField) = .{},
 
     // 入站解保护与解密专用暂存区，消灭上层栈拷贝与巨型栈帧
     rx_scratch: [1500]u8 = undefined,
@@ -353,6 +367,28 @@ pub const NativeConnection = struct {
         self.flushCrypto();
     }
 
+    /// 处理应用数据包载荷（1-RTT 或 0-RTT 解密后的明文帧序列）。
+    pub fn processAppPayload(self: *NativeConnection, payload: []const u8, early: bool, is_reordering: bool) !void {
+        return @import("short_packet.zig").processAppPayload(self, payload, early, is_reordering);
+    }
+
+    /// 握手完成后排入 1-RTT CRYPTO 消息（如 NewSessionTicket）。
+    pub fn queuePostHandshakeCrypto(self: *NativeConnection, data: []const u8) !void {
+        if (data.len == 0) return;
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const end = @min(offset + 1000, data.len);
+            _ = try self.retransmit_ledger.add(.{ .crypto = {} }, .application, self.app_space.crypto_tx_offset + offset, data[offset..end]);
+            offset = end;
+        }
+        self.app_space.crypto_tx_offset += data.len;
+    }
+
+    /// 0-RTT 报文解析与帧分发（服务端接受 early data 时使用）。实现见 connection_handshake.zig。
+    pub fn handleZeroRttPacket(self: *NativeConnection, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
+        return @import("connection_handshake.zig").handleZeroRttPacket(self, raw_pkt, lh);
+    }
+
     /// 在 ServerHello 之后安装客户端握手级加解密密钥。
     pub const installHandshakeKeys = @import("connection_keys.zig").installHandshakeKeys;
 
@@ -405,6 +441,7 @@ pub const NativeConnection = struct {
         self.initial_space.deinit(self.crypto_prov);
         self.handshake_space.deinit(self.crypto_prov);
         self.app_space.deinit(self.crypto_prov);
+        self.zero_rtt_rx.deinit(self.crypto_prov);
         if (self.app_key_update) |*ku| ku.deinit();
 
         if (self.tls_flight) |*flight| {
@@ -419,6 +456,7 @@ pub const NativeConnection = struct {
         self.peer_cids.deinit(self.allocator);
 
         self.peer_uni_types.deinit(self.allocator);
+        self.stream_priorities.deinit(self.allocator);
         self.streams.deinit(self.allocator);
         self.stream_tx_offsets.deinit(self.allocator);
         self.stream_tx_finished.deinit(self.allocator);

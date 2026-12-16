@@ -84,6 +84,12 @@ pub const ServerFlight = struct {
     /// 客户端 QUIC 传输参数（来自 ClientHello 的 quic_transport_parameters 扩展 0x0039）
     client_transport_params: ?[]const u8 = null,
 
+    /// 服务端接受 0-RTT 早期数据：提供 0-RTT 接收密钥（从 ClientHello 的 PSK 派生）。
+    early_data_accepted: bool = false,
+    early_rx_key: [32]u8 = [_]u8{0} ** 32,
+    early_rx_iv: [12]u8 = [_]u8{0} ** 12,
+    early_rx_hp: [32]u8 = [_]u8{0} ** 32,
+
     /// 安全清零所有密钥材料，防止内存残留泄露
     pub fn secureClear(self: *ServerFlight) void {
         @memset(&self.hs_tx_key, 0);
@@ -92,6 +98,9 @@ pub const ServerFlight = struct {
         @memset(&self.hs_rx_key, 0);
         @memset(&self.hs_rx_iv, 0);
         @memset(&self.hs_rx_hp, 0);
+        @memset(&self.early_rx_key, 0);
+        @memset(&self.early_rx_iv, 0);
+        @memset(&self.early_rx_hp, 0);
     }
 };
 
@@ -111,6 +120,10 @@ pub const AppSecrets = struct {
     app_rx_iv: [12]u8 = [_]u8{0} ** 12,
     app_rx_hp: [32]u8 = [_]u8{0} ** 32,
     app_rx_secret: [48]u8 = [_]u8{0} ** 48,
+
+    /// 握手完成后签发的 NewSessionTicket 原始握手消息（1-RTT CRYPTO 流，
+    /// 由 freeSecrets 释放；不需要时为空切片）。
+    new_session_ticket: []const u8 = &.{},
 
     /// 安全清零所有密钥材料，防止内存残留泄露
     pub fn secureClear(self: *AppSecrets) void {

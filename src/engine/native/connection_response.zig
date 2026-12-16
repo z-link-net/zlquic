@@ -9,6 +9,7 @@ const MAX_PENDING_RESPONSE_BYTES = conn_types.MAX_PENDING_RESPONSE_BYTES;
 const MAX_RETAINED_STREAMS = conn_types.MAX_RETAINED_STREAMS;
 const MAX_PENDING_TX = conn_types.MAX_PENDING_TX;
 const FrameWriter = conn_types.FrameWriter;
+const http3_server = @import("../../http3/server.zig");
 
 pub fn queueResponse(self: anytype, stream_id: i64, bytes: []const u8) !void {
     if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
@@ -123,8 +124,30 @@ pub fn appendResponseChunk(self: anytype, stream_id: i64, data: []const u8, fin:
     self.pending_response_bytes += owned.len;
 }
 
+fn responsePriorityLess(self: anytype, a_id: i64, b_id: i64) bool {
+    const da = http3_server.PriorityField{ .element_id = 0, .urgency = 3, .incremental = false };
+    const db = http3_server.PriorityField{ .element_id = 0, .urgency = 3, .incremental = false };
+    const pa = self.stream_priorities.get(a_id) orelse da;
+    const pb = self.stream_priorities.get(b_id) orelse db;
+    if (pa.urgency != pb.urgency) return pa.urgency < pb.urgency;
+    if (pa.incremental != pb.incremental) return !pa.incremental;
+    return a_id < b_id;
+}
+
 pub fn flushResponses(self: anytype) void {
     if (self.gate.state != .established or self.pending_responses.count() == 0) return;
+    // RFC 9218：按 urgency 升序（0 最高）冲刷响应，同 urgency 非 incremental 优先。
+    if (self.stream_priorities.count() != 0 and self.pending_responses.len > 1) {
+        var si: usize = 1;
+        while (si < self.pending_responses.len) : (si += 1) {
+            const key = self.pending_responses.items[si];
+            var sj: usize = si;
+            while (sj > 0 and responsePriorityLess(self, key.key, self.pending_responses.items[sj - 1].key)) : (sj -= 1) {
+                self.pending_responses.items[sj] = self.pending_responses.items[sj - 1];
+            }
+            self.pending_responses.items[sj] = key;
+        }
+    }
     var r_idx: usize = 0;
     var w_idx: usize = 0;
     const total = self.pending_responses.len;
