@@ -124,7 +124,7 @@ pub fn appendResponseChunk(self: anytype, stream_id: i64, data: []const u8, fin:
     self.pending_response_bytes += owned.len;
 }
 
-fn responsePriorityLess(self: anytype, a_id: i64, b_id: i64) bool {
+pub fn responsePriorityLess(self: anytype, a_id: i64, b_id: i64) bool {
     const da = http3_server.PriorityField{ .element_id = 0, .urgency = 3, .incremental = false };
     const db = http3_server.PriorityField{ .element_id = 0, .urgency = 3, .incremental = false };
     const pa = self.stream_priorities.get(a_id) orelse da;

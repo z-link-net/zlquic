@@ -1295,3 +1295,115 @@ test "connection: timed-out migration candidate is cleared so it can restart" {
     try testing.expectEqual(@as(u64, 0), conn.candidate_bytes_sent);
     try testing.expect(conn.startMigrationTo(candidate, 1_000 + 3 * std.time.ns_per_s));
 }
+
+// ============================================================================
+// H3 server push / priority
+// ============================================================================
+
+const short_packet = @import("short_packet.zig");
+const connection_response = @import("connection_response.zig");
+
+const push_headers = [_]http3_server.Header{
+    .{ .name = "content-type", .value = "text/css" },
+};
+
+const PushDispatchCtx = struct {
+    big: []const u8,
+};
+
+fn pushDispatch(
+    ctx: ?*anyopaque,
+    req: *const http3_server.Request,
+    resp: *http3_server.Response,
+    allocator: std.mem.Allocator,
+) anyerror!void {
+    _ = allocator;
+    const c: *const PushDispatchCtx = @ptrCast(@alignCast(ctx.?));
+    if (std.mem.eql(u8, req.path, "/style.css")) {
+        resp.status = 200;
+        resp.headers = &push_headers;
+        resp.body = "body{}";
+    } else if (std.mem.eql(u8, req.path, "/big")) {
+        resp.status = 200;
+        resp.body = c.big;
+    } else {
+        resp.status = 404;
+    }
+}
+
+const H3PushFake = struct {
+    allocator: std.mem.Allocator,
+    http3_dispatcher: ?connection_mod.Http3Dispatcher = null,
+    peer_max_push_id: ?u64 = 16,
+    next_push_id: u64 = 0,
+    next_server_uni_id: i64 = 7,
+    stream_ids: std.ArrayListUnmanaged(i64) = .empty,
+    payloads: std.ArrayListUnmanaged([]u8) = .empty,
+
+    pub fn queueResponseOwned(self: *H3PushFake, stream_id: i64, owned: []u8) !void {
+        try self.stream_ids.append(self.allocator, stream_id);
+        try self.payloads.append(self.allocator, owned);
+    }
+
+    fn deinit(self: *H3PushFake) void {
+        for (self.payloads.items) |p| self.allocator.free(p);
+        self.payloads.deinit(self.allocator);
+        self.stream_ids.deinit(self.allocator);
+    }
+};
+
+test "native: H3 push promise respects MAX_PUSH_ID and 64 KiB body cap" {
+    var fake = H3PushFake{ .allocator = std.testing.allocator };
+    defer fake.deinit();
+    const big = try std.testing.allocator.alloc(u8, 64 * 1024 + 1);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'x');
+    var dctx = PushDispatchCtx{ .big = big };
+    fake.http3_dispatcher = .{ .ctx = @ptrCast(&dctx), .dispatch_fn = &pushDispatch };
+
+    const req = http3_server.Request{ .authority = "example.test", .scheme = "https" };
+    var paths: [2][256]u8 = undefined;
+    var lens: [2]usize = undefined;
+    @memcpy(paths[0][0..10], "/style.css");
+    lens[0] = 10;
+    @memcpy(paths[1][0..4], "/big");
+    lens[1] = 4;
+
+    var promises = std.ArrayListUnmanaged(u8).empty;
+    defer promises.deinit(std.testing.allocator);
+    short_packet.executeH3PushPromises(&fake, &req, &paths, &lens, 2, &promises);
+
+    try std.testing.expectEqual(@as(usize, 1), fake.stream_ids.items.len);
+    try std.testing.expectEqual(@as(i64, 7), fake.stream_ids.items[0]);
+    try std.testing.expectEqual(@as(u64, 1), fake.next_push_id);
+    try std.testing.expectEqual(@as(i64, 11), fake.next_server_uni_id);
+    try std.testing.expect(promises.items.len > 0);
+    try std.testing.expectEqual(@as(u8, 0x05), promises.items[0]); // PUSH_PROMISE
+    try std.testing.expect(fake.payloads.items[0][0] == 0x01); // StreamType.PUSH
+    try std.testing.expect(fake.payloads.items[0][1] == 0x00); // push_id 0
+
+    // 未收到 MAX_PUSH_ID：不得推送。
+    const before = promises.items.len;
+    fake.peer_max_push_id = null;
+    short_packet.executeH3PushPromises(&fake, &req, &paths, &lens, 1, &promises);
+    try std.testing.expectEqual(@as(usize, 1), fake.stream_ids.items.len);
+    try std.testing.expectEqual(before, promises.items.len);
+}
+
+test "native: H3 priority ordering uses urgency then incremental" {
+    var map: std.AutoHashMapUnmanaged(i64, http3_server.PriorityField) = .empty;
+    defer map.deinit(std.testing.allocator);
+    try map.put(std.testing.allocator, 1, .{ .element_id = 1, .urgency = 3, .incremental = false });
+    try map.put(std.testing.allocator, 2, .{ .element_id = 2, .urgency = 1, .incremental = false });
+    try map.put(std.testing.allocator, 3, .{ .element_id = 3, .urgency = 1, .incremental = true });
+    const fake = struct {
+        stream_priorities: *std.AutoHashMapUnmanaged(i64, http3_server.PriorityField),
+    }{ .stream_priorities = &map };
+
+    try std.testing.expect(connection_response.responsePriorityLess(fake, 2, 1));
+    try std.testing.expect(!connection_response.responsePriorityLess(fake, 1, 2));
+    try std.testing.expect(connection_response.responsePriorityLess(fake, 2, 3));
+    try std.testing.expect(!connection_response.responsePriorityLess(fake, 3, 2));
+    // 未知流按 urgency=3、非 incremental，与同为 3 的流 1 比较退化为 id 顺序。
+    try std.testing.expect(connection_response.responsePriorityLess(fake, 1, 9));
+}

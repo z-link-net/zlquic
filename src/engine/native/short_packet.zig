@@ -46,7 +46,6 @@ const Frame = frame.Frame;
 const FrameWriter = frame.FrameWriter;
 const Stream = conn_types.Stream;
 
-
 /// 处理应用数据包载荷（1-RTT 短头或 0-RTT 长头解密后的明文帧序列）。
 /// `early=true` 时按 RFC 9000 §12.4 忽略 0-RTT 中不允许的帧。
 pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reordering: bool) !void {
@@ -323,42 +322,42 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                                             http3_server.getResponseTemplate(resp_status, resp_headers, resp_body);
 
                                         if (matched_template) |tmpl| {
-                                        try self.queueResponseStatic(sf.stream_id, tmpl);
-                                        st.?.response_sent = true;
-                                        dispatched = true;
-                                    } else if (resp_stable and resp_body.len > 0) {
-                                        // 大静态文件：只编码 HEADERS，body 借用 mmap 由 flushResponses
-                                        // 按流控分片发送，避免把整文件 encode 进单块堆缓冲。
-                                        var hdr_arr = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-                                        defer hdr_arr.deinit(self.allocator);
-                                        const h3_hdr = http3_server.Response{
-                                            .status = resp_status,
-                                            .headers = resp_headers,
-                                            .body = &.{},
-                                        };
-                                        try http3_server.encodeResponse(h3_hdr, &hdr_arr, self.allocator);
-                                        const hdr_owned = try hdr_arr.toOwnedSlice(self.allocator);
-                                        try self.queueResponseBorrowed(sf.stream_id, hdr_owned, resp_body);
-                                        st.?.response_sent = true;
-                                        dispatched = true;
-                                    } else {
-                                        var resp_arr = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
-                                        defer resp_arr.deinit(self.allocator);
-                                        const h3_res = http3_server.Response{
-                                            .status = resp_status,
-                                            .headers = resp_headers,
-                                            .body = resp_body,
-                                        };
-                                        try http3_server.encodeResponse(h3_res, &resp_arr, self.allocator);
-                                        // P1-opt: 直接把编码缓冲的所有权移交入队，省去一次 dupe。
-                                        const owned = try resp_arr.toOwnedSlice(self.allocator);
-                                        try self.queueResponseOwned(sf.stream_id, owned);
-                                        st.?.response_sent = true;
-                                        dispatched = true;
+                                            try self.queueResponseStatic(sf.stream_id, tmpl);
+                                            st.?.response_sent = true;
+                                            dispatched = true;
+                                        } else if (resp_stable and resp_body.len > 0) {
+                                            // 大静态文件：只编码 HEADERS，body 借用 mmap 由 flushResponses
+                                            // 按流控分片发送，避免把整文件 encode 进单块堆缓冲。
+                                            var hdr_arr = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                                            defer hdr_arr.deinit(self.allocator);
+                                            const h3_hdr = http3_server.Response{
+                                                .status = resp_status,
+                                                .headers = resp_headers,
+                                                .body = &.{},
+                                            };
+                                            try http3_server.encodeResponse(h3_hdr, &hdr_arr, self.allocator);
+                                            const hdr_owned = try hdr_arr.toOwnedSlice(self.allocator);
+                                            try self.queueResponseBorrowed(sf.stream_id, hdr_owned, resp_body);
+                                            st.?.response_sent = true;
+                                            dispatched = true;
+                                        } else {
+                                            var resp_arr = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+                                            defer resp_arr.deinit(self.allocator);
+                                            const h3_res = http3_server.Response{
+                                                .status = resp_status,
+                                                .headers = resp_headers,
+                                                .body = resp_body,
+                                            };
+                                            try http3_server.encodeResponse(h3_res, &resp_arr, self.allocator);
+                                            // P1-opt: 直接把编码缓冲的所有权移交入队，省去一次 dupe。
+                                            const owned = try resp_arr.toOwnedSlice(self.allocator);
+                                            try self.queueResponseOwned(sf.stream_id, owned);
+                                            st.?.response_sent = true;
+                                            dispatched = true;
                                         }
                                     }
-                                    }
                                 }
+                            }
                         } else |err| {
                             switch (err) {
                                 error.IncompleteFrame => self.closeWithKind(true, 0x106, "incomplete HTTP/3 frame"),
@@ -468,7 +467,7 @@ fn collectH3PushPaths(
 
 /// 为 Link: rel=preload 响应生成 H3 服务器推送：在请求流写 PUSH_PROMISE（追加到
 /// promise_frames），并为每个推送资源开一条 server uni 推送流（StreamType.PUSH）。
-fn executeH3PushPromises(
+pub fn executeH3PushPromises(
     self: anytype,
     req: *const http3_server.Request,
     paths: *const [max_h3_pushes_per_response][256]u8,
