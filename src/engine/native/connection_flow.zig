@@ -181,10 +181,10 @@ pub fn consumeStreamData(self: anytype, stream_id: i64, count: usize) !void {
 /// reclaimed_streams 的 final-size 校验吸收。
 pub fn finishClientStream(self: anytype, stream_id: i64) !void {
     const stream = self.streams.get(stream_id) orelse return;
-    if (!stream.fin_received) return;
+    if (!stream.fin_received and !stream.reset_received) return;
     const rx_len = stream.getRxData().len;
     _ = self.stream_rx_delivered.remove(stream_id);
-    try self.consumeStreamData(stream_id, rx_len);
+    if (rx_len > 0) try self.consumeStreamData(stream_id, rx_len);
     if (self.pending_stream_reclaim.count() >= MAX_RETAINED_STREAMS and !self.pending_stream_reclaim.contains(stream_id)) return;
     self.pending_stream_reclaim.put(self.allocator, stream_id, {}) catch return;
 }

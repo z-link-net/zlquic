@@ -11,6 +11,7 @@ pub const Kind = union(enum) {
     max_stream_data: struct { id: u64, maximum: u64 },
     max_streams: struct { is_bidi: bool, maximum: u64 },
     reset_stream: struct { id: u64, code: u64, final_size: u64 },
+    stop_sending: struct { id: u64, code: u64 },
     retire_connection_id: u64,
     handshake_done: void,
 };
@@ -276,12 +277,16 @@ pub const Ledger = struct {
                 if (space != .application) return error.InvalidSpace;
                 if (frame.id > MAX_VARINT or frame.code > MAX_VARINT or frame.final_size > MAX_VARINT or offset != 0 or payload.len != 0) return error.InvalidRange;
             },
+            .stop_sending => |frame| {
+                if (space != .application) return error.InvalidSpace;
+                if (frame.id > MAX_VARINT or frame.code > MAX_VARINT or offset != 0 or payload.len != 0) return error.InvalidRange;
+            },
             .handshake_done => if (space != .application or offset != 0 or payload.len != 0) return error.InvalidRange,
         }
         if (payload.len == 0) switch (kind) {
             .crypto => return error.EmptyRange,
             .stream => |s| if (!s.fin) return error.EmptyRange,
-            .max_data, .max_stream_data, .max_streams, .reset_stream, .retire_connection_id, .handshake_done => {},
+            .max_data, .max_stream_data, .max_streams, .reset_stream, .stop_sending, .retire_connection_id, .handshake_done => {},
         };
         const end = std.math.add(u64, offset, std.math.cast(u64, payload.len) orelse return error.InvalidRange) catch return error.InvalidRange;
         if (end > MAX_VARINT) return error.InvalidRange;

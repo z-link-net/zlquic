@@ -15,6 +15,20 @@ const key_update = @import("key_update.zig");
 const MAX_SERVER_HANDSHAKE_FLIGHT_BYTES = conn_types.MAX_SERVER_HANDSHAKE_FLIGHT_BYTES;
 const MAX_CLIENT_FINISHED_BYTES = conn_types.MAX_CLIENT_FINISHED_BYTES;
 
+/// 扫描客户端握手 CRYPTO 流，返回直到 Finished(0x14) 完整消息的切片；未收齐返回 null。
+/// 无 mTLS 时首条即 Finished；mTLS 时为 Certificate + CertificateVerify + Finished。
+fn completeClientHandshakeFlight(data: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    while (pos + 4 <= data.len) {
+        const msg_type = data[pos];
+        const body_len = (@as(usize, data[pos + 1]) << 16) | (@as(usize, data[pos + 2]) << 8) | data[pos + 3];
+        if (pos + 4 + body_len > data.len) return null;
+        pos += 4 + body_len;
+        if (msg_type == 0x14) return data[0..pos];
+    }
+    return null;
+}
+
 pub fn handleInitialPacket(self: anytype, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
     // 解除 Initial 保护
     const unprotect_res = try crypto.unprotectPacket(
@@ -206,7 +220,8 @@ pub fn handleHandshakePacket(self: anytype, raw_pkt: []const u8, lh: Header.Long
                 if (!self.is_server) {
                     server_flight_data = try self.client_handshake_rx.append(self.allocator, cf.offset, cf.data, MAX_SERVER_HANDSHAKE_FLIGHT_BYTES);
                 } else if (self.tls_prov != null) {
-                    if (try self.handshake_crypto_rx.append(self.allocator, cf.offset, cf.data, 0x14, MAX_CLIENT_FINISHED_BYTES)) |complete| {
+                    const contiguous = try self.handshake_crypto_rx.append(self.allocator, cf.offset, cf.data, conn_types.MAX_CLIENT_HANDSHAKE_BYTES);
+                    if (completeClientHandshakeFlight(contiguous)) |complete| {
                         client_finished_data = complete;
                     }
                 } else if (self.gate.state != .established) {

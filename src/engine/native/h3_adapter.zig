@@ -23,14 +23,22 @@ pub const NativeH3Handler = struct {
         return .{ .allocator = allocator };
     }
 
-    /// 尝试从流中解析 HTTP/3 请求
+    /// 尝试从流中解析 HTTP/3 请求。
+    /// CONNECT 请求（RFC 9220 扩展 CONNECT 隧道）在 HEADERS 帧齐备时即派发，
+    /// 不等 FIN；其余请求仍需 FIN 后完整解析请求体。
     pub fn tryProcessRequest(
         self: *NativeH3Handler,
         stream: *stream_mod.Stream,
     ) !?http3.Request {
-        // 只有在最终偏移之前的全部字节都重组完成后，
-        // 才会标记 FIN 已接收。合法的 HEADERS 前缀并不代表完整请求。
-        if (!stream.fin_received) return null;
+        if (!stream.fin_received) {
+            const data = stream.getRxData();
+            var head = (try http3.parseRequestHead(data, self.allocator)) orelse return null;
+            if (!std.mem.eql(u8, head.req.method, "CONNECT")) {
+                head.req.deinit(self.allocator);
+                return null;
+            }
+            return head.req;
+        }
         const data = stream.getRxData();
         var req = try http3.parseRequest(data, self.allocator);
         errdefer req.deinit(self.allocator);

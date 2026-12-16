@@ -163,6 +163,10 @@ pub const NativeConnection = struct {
     data_sent: u64 = 0,
     stream_tx_offsets: std.AutoHashMapUnmanaged(i64, u64) = .{},
     stream_tx_finished: std.AutoHashMapUnmanaged(i64, void) = .{},
+    /// 已本地复位（发送过 RESET_STREAM）的流：存错误码，保证幂等并阻止后续写。
+    stream_tx_reset: std.AutoHashMapUnmanaged(i64, u64) = .{},
+    /// 已本地请求停止对端发送（发送过 STOP_SENDING）的流：存错误码。
+    stream_rx_stop_sending: std.AutoHashMapUnmanaged(i64, u64) = .{},
     stream_tx_limits: std.AutoHashMapUnmanaged(i64, u64) = .{},
     pending_responses: PendingResponses = .{},
     pending_response_bytes: usize = 0,
@@ -187,7 +191,7 @@ pub const NativeConnection = struct {
     tls_state: ?*anyopaque = null,
     tls_flight: ?tp.ServerFlight = null,
     initial_crypto_rx: CryptoMessage = .{},
-    handshake_crypto_rx: CryptoMessage = .{},
+    handshake_crypto_rx: CryptoStreamBuffer = .{},
     early_packets: [2]struct { len: u16, data: [1500]u8 } = undefined,
     early_packet_count: u8 = 0,
 
@@ -418,6 +422,8 @@ pub const NativeConnection = struct {
         self.streams.deinit(self.allocator);
         self.stream_tx_offsets.deinit(self.allocator);
         self.stream_tx_finished.deinit(self.allocator);
+        self.stream_tx_reset.deinit(self.allocator);
+        self.stream_rx_stop_sending.deinit(self.allocator);
         self.stream_tx_limits.deinit(self.allocator);
         self.pending_stream_credit.deinit(self.allocator);
         self.pending_message_resets.deinit(self.allocator);
@@ -755,6 +761,7 @@ pub const NativeConnection = struct {
     pub const queueResponseOwned = @import("connection_response.zig").queueResponseOwned;
     pub const queueResponseStatic = @import("connection_response.zig").queueResponseStatic;
     pub const queueResponseBorrowed = @import("connection_response.zig").queueResponseBorrowed;
+    pub const appendResponseChunk = @import("connection_response.zig").appendResponseChunk;
     pub const flushResponses = @import("connection_response.zig").flushResponses;
     pub const tryQueueClose = @import("connection_response.zig").tryQueueClose;
     pub const close = @import("connection_response.zig").close;
@@ -794,7 +801,7 @@ pub const NativeConnection = struct {
         if (self.h3_control_pending) {
             var control = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
             defer control.deinit(self.allocator);
-            http3_server.encodeControlStreamInit(&control, self.allocator) catch {
+            http3_server.encodeControlStreamInitForServer(&control, self.allocator) catch {
                 self.close(0x01, "HTTP/3 control stream failure");
                 return;
             };
@@ -941,6 +948,7 @@ pub const NativeConnection = struct {
         if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
         if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
         if (self.stream_tx_finished.count() > 0 and self.stream_tx_finished.contains(stream_id)) return error.StreamAlreadyFinished;
+        if (self.stream_tx_reset.count() > 0 and self.stream_tx_reset.contains(stream_id)) return error.StreamAlreadyFinished;
         const chunk_size: usize = @max(1200, @as(usize, self.effectiveMaxDatagramSize()) -| 64);
         const needed = if (data.len == 0) @as(usize, @intFromBool(fin)) else 1 + (data.len - 1) / chunk_size;
         if (needed == 0) return;
@@ -1023,6 +1031,69 @@ pub const NativeConnection = struct {
         }
         offset_entry.value_ptr.* = stream_offset + data.len;
         self.data_sent += data.len;
+    }
+
+    /// 本地复位一条本端发起的流：发送 RESET_STREAM（final_size=已发送偏移）。
+    /// 幂等：同一流重复调用不重复入队；复位后禁止继续 sendStreamData。
+    pub fn resetLocalStream(self: *NativeConnection, stream_id: i64, error_code: u64) !void {
+        if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
+        if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
+        const stream_type = stream_mod.StreamType.fromId(stream_id);
+        const local_ok = if (self.is_server)
+            (stream_type == .server_bidi or stream_type == .server_uni)
+        else
+            (stream_type == .client_bidi or stream_type == .client_uni);
+        if (!local_ok) return error.InvalidStreamState;
+        if (self.stream_tx_reset.count() > 0 and self.stream_tx_reset.contains(stream_id)) return;
+        if (self.stream_tx_reset.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+        if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return error.WouldBlock;
+        try self.stream_tx_reset.put(self.allocator, stream_id, error_code);
+        errdefer _ = self.stream_tx_reset.remove(stream_id);
+        const final_size = self.stream_tx_offsets.get(stream_id) orelse 0;
+        const id = self.retransmit_ledger.add(.{
+            .reset_stream = .{ .id = @intCast(stream_id), .code = error_code, .final_size = final_size },
+        }, .application, 0, &.{}) catch |err| switch (err) {
+            error.RangeLimit, error.PayloadLimit => return error.WouldBlock,
+            else => return err,
+        };
+        errdefer self.retransmit_ledger.removeUnsent(id) catch {
+            swallowed.note(.retransmit_cancel);
+        };
+        self.queueStreamRange(id, false) catch |err| switch (err) {
+            error.WouldBlock => return error.WouldBlock,
+            else => return err,
+        };
+    }
+
+    /// 请求对端停止在指定流上发送：发送 STOP_SENDING 帧（幂等）。
+    pub fn sendStopSending(self: *NativeConnection, stream_id: i64, error_code: u64) !void {
+        if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
+        if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
+        const stream_type = stream_mod.StreamType.fromId(stream_id);
+        const recv_ok = switch (stream_type) {
+            .client_bidi, .server_bidi => true,
+            .client_uni => self.is_server,
+            .server_uni => !self.is_server,
+        };
+        if (!recv_ok) return error.InvalidStreamState;
+        if (self.stream_rx_stop_sending.count() > 0 and self.stream_rx_stop_sending.contains(stream_id)) return;
+        if (self.stream_rx_stop_sending.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+        if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return error.WouldBlock;
+        try self.stream_rx_stop_sending.put(self.allocator, stream_id, error_code);
+        errdefer _ = self.stream_rx_stop_sending.remove(stream_id);
+        const id = self.retransmit_ledger.add(.{
+            .stop_sending = .{ .id = @intCast(stream_id), .code = error_code },
+        }, .application, 0, &.{}) catch |err| switch (err) {
+            error.RangeLimit, error.PayloadLimit => return error.WouldBlock,
+            else => return err,
+        };
+        errdefer self.retransmit_ledger.removeUnsent(id) catch {
+            swallowed.note(.retransmit_cancel);
+        };
+        self.queueStreamRange(id, false) catch |err| switch (err) {
+            error.WouldBlock => return error.WouldBlock,
+            else => return err,
+        };
     }
 
     pub fn handleShortPacket(self: *NativeConnection, raw_pkt: []const u8) !usize {

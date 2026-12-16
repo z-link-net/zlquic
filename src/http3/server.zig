@@ -36,6 +36,7 @@ pub const parsePeerControlStream = @import("server_control.zig").parsePeerContro
 pub const QPACK_ENCODER_STREAM_INIT = @import("server_control.zig").QPACK_ENCODER_STREAM_INIT;
 pub const QPACK_DECODER_STREAM_INIT = @import("server_control.zig").QPACK_DECODER_STREAM_INIT;
 pub const encodeControlStreamInit = @import("server_control.zig").encodeControlStreamInit;
+pub const encodeControlStreamInitForServer = @import("server_control.zig").encodeControlStreamInitForServer;
 pub const encodeControlStreamInitWithDyn = @import("server_control.zig").encodeControlStreamInitWithDyn;
 pub const encodeGoaway = @import("server_control.zig").encodeGoaway;
 
@@ -54,6 +55,10 @@ pub const Request = struct {
     path: []const u8 = "/",
     scheme: []const u8 = "https",
     authority: []const u8 = "",
+    /// RFC 9220 扩展 CONNECT 的 `:protocol` 值；空串表示未携带。
+    protocol: []const u8 = "",
+    /// 仅 HEADERS 前缀派发（隧道握手）时记录首个 HEADERS 帧的字节长度。
+    head_len: usize = 0,
     headers: std.ArrayListUnmanaged(Header) = .{ .items = &.{}, .capacity = 0 },
     /// 尾部头部帧（DATA 之后的第二个 HEADERS）。解码出的字符串与 headers 共用
     /// allocated_strings 所有权，因此 deinit 无需额外释放路径。
@@ -65,6 +70,11 @@ pub const Request = struct {
     /// 供应用层 firewall / per-IP guard 做 L3/L4 身份裁决。默认值保证既有字面量向后兼容。
     peer_ip4: u32 = 0,
     peer_known: bool = false,
+    /// 下游连接服务端 CID（异步代理响应回写用；len=0 表示未知）。
+    conn_cid: [20]u8 = [_]u8{0} ** 20,
+    conn_cid_len: u8 = 0,
+    /// 请求所在客户端双向流 ID（异步代理响应回写用）。
+    stream_id: i64 = 0,
 
     pub fn deinit(self: *Request, allocator: std.mem.Allocator) void {
         for (self.allocated_strings.items) |s| {
@@ -82,6 +92,12 @@ pub const Response = struct {
     body: []const u8 = &.{},
     /// body 指向稳定内存（静态 mmap）：大响应可只编码 HEADERS，body 由发送侧分片借用。
     body_stable: bool = false,
+    /// 业务层将异步写回响应（如下游 H3 流级代理）：引擎本次不编码/入队响应，
+    /// 由业务层随后调用 QuicEngineV2.http3Respond 分片或整段写回 H3 响应字节。
+    deferred: bool = false,
+    /// 本流按 RFC 9220 扩展 CONNECT 建立双向字节隧道：派发后客户端 DATA 负载
+    /// 经调度器的 tunnel 回调增量交付业务层，业务层可继续分片写回响应。
+    tunnel: bool = false,
 };
 
 /// 预编码标准 HTTP/3 响应模板（仿照 HTTP/1.1 / HTTP/2 静态模板机制）
@@ -323,6 +339,19 @@ pub fn encodeResponse(
     }
 }
 
+/// 将响应 trailers 编码为 trailing HEADERS 帧并追加到 out（位于 DATA 之后、流结束前）。
+pub fn encodeTrailers(
+    trailers: []const Header,
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    if (trailers.len == 0) return;
+    var block: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer block.deinit(allocator);
+    try qpack.encodeHeaders(trailers, &block, allocator);
+    try encodeFrame(FrameType.HEADERS, block.items, out, allocator);
+}
+
 inline fn isValidHeaderValue(val: []const u8) bool {
     var i: usize = 0;
     while (i + 16 <= val.len) : (i += 16) {
@@ -384,6 +413,75 @@ inline fn isLowerAsciiName(name: []const u8) bool {
     return true;
 }
 
+const HeaderScan = struct {
+    has_method: bool = false,
+    has_path: bool = false,
+    has_scheme: bool = false,
+    has_authority: bool = false,
+    has_protocol: bool = false,
+};
+
+/// 扫描并校验首个 HEADERS 帧（伪头顺序/唯一性/值合法性 + 普通头约束）。
+/// 复用给完整请求解析与「仅 HEADERS 前缀」的隧道握手解析。
+fn scanFirstHeaders(req: *Request, scan: *HeaderScan) !void {
+    var regular_header_seen = false;
+    for (req.headers.items) |h| {
+        if (h.name.len == 0) return error.InvalidMessage;
+        if (h.name[0] == ':') {
+            if (regular_header_seen) return error.InvalidMessage;
+            if (std.mem.eql(u8, h.name, ":path")) {
+                if (scan.has_path) return error.InvalidMessage;
+                if (!std.mem.eql(u8, h.value, "/") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
+                req.path = h.value;
+                scan.has_path = true;
+            } else if (std.mem.eql(u8, h.name, ":method")) {
+                if (scan.has_method) return error.InvalidMessage;
+                if (!std.mem.eql(u8, h.value, "GET") and !std.mem.eql(u8, h.value, "POST") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
+                req.method = h.value;
+                scan.has_method = true;
+            } else if (std.mem.eql(u8, h.name, ":scheme")) {
+                if (scan.has_scheme) return error.InvalidMessage;
+                if (!std.mem.eql(u8, h.value, "https") and !std.mem.eql(u8, h.value, "http") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
+                req.scheme = h.value;
+                scan.has_scheme = true;
+            } else if (std.mem.eql(u8, h.name, ":authority")) {
+                if (scan.has_authority) return error.InvalidMessage;
+                if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
+                req.authority = h.value;
+                scan.has_authority = true;
+            } else if (std.mem.eql(u8, h.name, ":protocol")) {
+                if (scan.has_protocol) return error.InvalidMessage;
+                if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
+                req.protocol = h.value;
+                scan.has_protocol = true;
+            } else {
+                return error.InvalidMessage;
+            }
+        } else {
+            if (!isLowerAsciiName(h.name)) return error.InvalidMessage;
+            if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
+            regular_header_seen = true;
+            if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "proxy-connection") or
+                std.mem.eql(u8, h.name, "keep-alive") or std.mem.eql(u8, h.name, "transfer-encoding") or
+                std.mem.eql(u8, h.name, "upgrade")) return error.InvalidMessage;
+            if (std.mem.eql(u8, h.name, "te") and !std.ascii.eqlIgnoreCase(h.value, "trailers")) return error.InvalidMessage;
+        }
+    }
+}
+
+/// 伪头部完整性验证（RFC 9114 §4.3.1 + RFC 9220 §3）。
+fn validatePseudoHeaders(req: *const Request, scan: HeaderScan) !void {
+    if (!scan.has_method) return error.MissingPseudoHeaderMethod;
+    const is_connect = std.mem.eql(u8, req.method, "CONNECT");
+    if (req.protocol.len > 0) {
+        // RFC 9220 §3：:protocol 只能随 CONNECT 出现，且扩展 CONNECT 必须带 :scheme 与 :path。
+        if (!is_connect) return error.InvalidMessage;
+        if (!scan.has_path or !scan.has_scheme) return error.InvalidMessage;
+    }
+    if (!scan.has_path and !is_connect) return error.MissingPseudoHeaderPath;
+    if (!scan.has_scheme and !is_connect) return error.MissingPseudoHeaderScheme;
+}
+
 /// 从 Stream 字节流中解析 HTTP/3 请求。
 ///
 /// 帧序列按 RFC 9114 §4.1 裁决：HEADERS 必须最先且只允许一次；DATA 可以有任意多帧，
@@ -399,11 +497,7 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
     var total_header_size: u64 = 0;
     var headers_seen = false;
     var trailers_seen = false;
-    var has_method = false;
-    var has_path = false;
-    var has_scheme = false;
-    var has_authority = false;
-    var regular_header_seen = false;
+    var scan = HeaderScan{};
 
     // 请求体：单帧保持零拷贝（指向流重组缓冲），多帧才落到一块拼接缓冲
     var body_first: []const u8 = &.{};
@@ -434,46 +528,7 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                 if (headers_seen) {
                     trailers_seen = true; // trailers 不含伪头部，不再扫描
                 } else {
-                    for (req.headers.items) |h| {
-                        if (h.name.len == 0) return error.InvalidMessage;
-                        if (h.name[0] == ':') {
-                            if (regular_header_seen) return error.InvalidMessage;
-                            if (std.mem.eql(u8, h.name, ":path")) {
-                                if (has_path) return error.InvalidMessage;
-                                if (!std.mem.eql(u8, h.value, "/") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
-                                req.path = h.value;
-                                has_path = true;
-                            } else if (std.mem.eql(u8, h.name, ":method")) {
-                                if (has_method) return error.InvalidMessage;
-                                if (!std.mem.eql(u8, h.value, "GET") and !std.mem.eql(u8, h.value, "POST") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
-                                req.method = h.value;
-                                has_method = true;
-                            } else if (std.mem.eql(u8, h.name, ":scheme")) {
-                                if (has_scheme) return error.InvalidMessage;
-                                if (!std.mem.eql(u8, h.value, "https") and !std.mem.eql(u8, h.value, "http") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
-                                req.scheme = h.value;
-                                has_scheme = true;
-                            } else if (std.mem.eql(u8, h.name, ":authority")) {
-                                if (has_authority) return error.InvalidMessage;
-                                if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
-                                req.authority = h.value;
-                                has_authority = true;
-                            } else if (std.mem.eql(u8, h.name, ":protocol")) {
-                                if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
-                                // 合法的 RFC 8441 扩展 CONNECT 伪头
-                            } else {
-                                return error.InvalidMessage;
-                            }
-                        } else {
-                            if (!isLowerAsciiName(h.name)) return error.InvalidMessage;
-                            if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
-                            regular_header_seen = true;
-                            if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "proxy-connection") or
-                                std.mem.eql(u8, h.name, "keep-alive") or std.mem.eql(u8, h.name, "transfer-encoding") or
-                                std.mem.eql(u8, h.name, "upgrade")) return error.InvalidMessage;
-                            if (std.mem.eql(u8, h.name, "te") and !std.ascii.eqlIgnoreCase(h.value, "trailers")) return error.InvalidMessage;
-                        }
-                    }
+                    try scanFirstHeaders(&req, &scan);
                     headers_seen = true;
                 }
             },
@@ -518,10 +573,7 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
         req.body = body_first;
     }
 
-    // 伪头部完整性验证 (RFC 9114 §4.3.1)；CONNECT 可省略 :path 和 :scheme
-    if (!has_method) return error.MissingPseudoHeaderMethod;
-    if (!has_path and !std.mem.eql(u8, req.method, "CONNECT")) return error.MissingPseudoHeaderPath;
-    if (!has_scheme and !std.mem.eql(u8, req.method, "CONNECT")) return error.MissingPseudoHeaderScheme;
+    try validatePseudoHeaders(&req, scan);
 
     // content-length 与实际 DATA 字节数一致性（框帧矛盾必须判畸形，否则留下请求走私面）
     if (req.headers.items.len > 0) {
@@ -540,6 +592,34 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
     }
 
     return req;
+}
+
+pub const RequestHead = struct {
+    req: Request,
+    consumed: usize,
+};
+
+/// 仅解析流开头的 HEADERS 帧（不等 FIN/body）：用于 RFC 9220 扩展 CONNECT 隧道
+/// 在握手头齐备时立即派发。首帧未完整时返回 null（等待更多字节）。
+pub fn parseRequestHead(data: []const u8, allocator: std.mem.Allocator) !?RequestHead {
+    const frame = decodeFrame(data) catch |err| switch (err) {
+        error.IncompleteFrame, error.UnexpectedEof => return null,
+        else => return err,
+    };
+    if (frame.frame_type != FrameType.HEADERS) return null;
+    if (frame.payload.len > SETTINGS_MAX_HEADER_LIST_SIZE) return error.HeaderListTooLarge;
+    var req: Request = .{};
+    errdefer req.deinit(allocator);
+    qpack.decodeHeaders(frame.payload, &req.headers, &req.allocated_strings, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.QpackDecompressionFailed,
+    };
+    if (req.headers.items.len > MAX_HEADER_COUNT) return error.TooManyHeaders;
+    var scan = HeaderScan{};
+    try scanFirstHeaders(&req, &scan);
+    try validatePseudoHeaders(&req, scan);
+    req.head_len = frame.read_len;
+    return .{ .req = req, .consumed = frame.read_len };
 }
 
 // ============================================================================
@@ -815,6 +895,73 @@ test "server: parseRequest 拒绝在双向请求流上出现控制帧 (RFC 9114 
     try encodeFrame(FrameType.SETTINGS, &[_]u8{ 0x06, 0x00 }, &req_buf, allocator);
 
     try std.testing.expectError(error.FrameUnexpected, parseRequest(req_buf.items, allocator));
+}
+
+test "server: parseRequestHead 解析扩展 CONNECT 且不等 FIN；:protocol 规则受校验" {
+    const allocator = std.testing.allocator;
+    const build = struct {
+        fn reqBytes(a: std.mem.Allocator, fields: []const Header) !std.ArrayListUnmanaged(u8) {
+            var blk: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+            defer blk.deinit(a);
+            try qpack.encodeHeaders(fields, &blk, a);
+            var wire: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+            errdefer wire.deinit(a);
+            try encodeFrame(FrameType.HEADERS, blk.items, &wire, a);
+            return wire;
+        }
+    };
+
+    // 合法扩展 CONNECT：HEADERS 前缀完整即返回，路径/协议均解析出来。
+    const ws_fields = [_]Header{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "websocket" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/chat" },
+        .{ .name = ":authority", .value = "example.test" },
+    };
+    var ws_wire = try build.reqBytes(allocator, &ws_fields);
+    defer ws_wire.deinit(allocator);
+    // 未完整时返回 null，不当作畸形。
+    try std.testing.expect((try parseRequestHead(ws_wire.items[0 .. ws_wire.items.len - 1], allocator)) == null);
+    var head = (try parseRequestHead(ws_wire.items, allocator)).?;
+    defer head.req.deinit(allocator);
+    try std.testing.expectEqualStrings("CONNECT", head.req.method);
+    try std.testing.expectEqualStrings("websocket", head.req.protocol);
+    try std.testing.expectEqualStrings("/chat", head.req.path);
+    try std.testing.expectEqual(ws_wire.items.len, head.consumed);
+    try std.testing.expectEqual(ws_wire.items.len, head.req.head_len);
+
+    // :protocol 出现在非 CONNECT 上：协议错误。
+    const bad_method = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":protocol", .value = "websocket" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+    };
+    var bad_method_wire = try build.reqBytes(allocator, &bad_method);
+    defer bad_method_wire.deinit(allocator);
+    try std.testing.expectError(error.InvalidMessage, parseRequestHead(bad_method_wire.items, allocator));
+
+    // 扩展 CONNECT 缺 :path/:scheme：协议错误。
+    const bad_connect = [_]Header{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "websocket" },
+    };
+    var bad_connect_wire = try build.reqBytes(allocator, &bad_connect);
+    defer bad_connect_wire.deinit(allocator);
+    try std.testing.expectError(error.InvalidMessage, parseRequestHead(bad_connect_wire.items, allocator));
+
+    // 传统 CONNECT（无 :protocol）仍可被完整解析，交给业务层回 501。
+    const plain_connect = [_]Header{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "example.test:443" },
+    };
+    var plain_wire = try build.reqBytes(allocator, &plain_connect);
+    defer plain_wire.deinit(allocator);
+    var plain = try parseRequest(plain_wire.items, allocator);
+    defer plain.deinit(allocator);
+    try std.testing.expectEqualStrings("CONNECT", plain.method);
+    try std.testing.expectEqualStrings("", plain.protocol);
 }
 
 test "server: 恶意字节 fuzz-lite：畸形/截断/位翻转输入不得越界、泄漏或谎报成功" {

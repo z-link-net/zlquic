@@ -209,6 +209,7 @@ pub const NativeQuicEngine = struct {
                 .nextDeadline = v2NextDeadline,
                 .onTimeout = v2OnTimeout,
                 .streamWrite = v2StreamWrite,
+                .http3Respond = v2Http3Respond,
                 .beginDrain = v2BeginDrain,
             },
         };
@@ -638,6 +639,16 @@ pub const NativeQuicEngine = struct {
             self.markTxPending(conn);
         }
         return data.len;
+    }
+
+    fn v2Http3Respond(ctx: *anyopaque, conn_id: trait.ConnectionId, stream_id: i64, data: []const u8, fin: bool) anyerror!void {
+        const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
+        const conn = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
+        if (conn.gate.state != .established) return error.ConnectionNotEstablished;
+        // 复用既有 pending_responses 队列：分片发送、流控/拥塞门控与流回收集成一处置。
+        try conn.appendResponseChunk(stream_id, data, fin);
+        conn.flushResponses();
+        if (conn.gate.tx_count > 0) self.markTxPending(conn);
     }
 
     fn v2BeginDrain(ctx: *anyopaque) void {

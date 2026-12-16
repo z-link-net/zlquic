@@ -141,6 +141,128 @@ test "connection: H3 request is dispatched and consumed only after contiguous FI
     try testing.expectEqual(@as(usize, 0), conn.streams.get(0).?.getRxData().len);
 }
 
+test "connection: RFC 9220 CONNECT tunnel dispatches HEADERS early and streams DATA" {
+    const testing = std.testing;
+    const Mock = struct {
+        dispatches: usize = 0,
+        ends: usize = 0,
+        resets: usize = 0,
+        data: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
+
+        fn dispatch(ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, _: std.mem.Allocator) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try testing.expectEqualStrings("CONNECT", req.method);
+            try testing.expectEqualStrings("websocket", req.protocol);
+            try testing.expectEqualStrings("/chat", req.path);
+            self.dispatches += 1;
+            resp.deferred = true;
+            resp.tunnel = true;
+        }
+        fn onData(ctx: ?*anyopaque, _: []const u8, stream_id: i64, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (stream_id != 0) return;
+            self.data.appendSlice(testing.allocator, data) catch return;
+        }
+        fn onEnd(ctx: ?*anyopaque, _: []const u8, stream_id: i64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (stream_id == 0) self.ends += 1;
+        }
+        fn onReset(ctx: ?*anyopaque, _: []const u8, stream_id: i64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (stream_id == 4) self.resets += 1;
+        }
+    };
+
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = provider.provider();
+    const conn = try testStreamConnection(testing.allocator, prov);
+    defer conn.deinit();
+    var mock = Mock{};
+    defer mock.data.deinit(testing.allocator);
+    conn.http3_dispatcher = .{
+        .ctx = &mock,
+        .dispatch_fn = Mock.dispatch,
+        .tunnel = .{ .on_data = Mock.onData, .on_end = Mock.onEnd, .on_reset = Mock.onReset },
+    };
+
+    const key = [_]u8{0x11} ** 16;
+    const iv = [_]u8{0x22} ** 12;
+    const hp = [_]u8{0x33} ** 16;
+    conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&conn.app_space.crypto_keys.rx_iv, &iv);
+    var client_keys = LevelCrypto{};
+    defer client_keys.deinit(prov);
+    client_keys.tx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    client_keys.tx_hp = try prov.hpCreate(&hp);
+    @memcpy(&client_keys.tx_iv, &iv);
+    client_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    client_keys.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&client_keys.rx_iv, &iv);
+
+    var wire: [2048]u8 = undefined;
+    var payload: [1024]u8 = undefined;
+    var pn: u64 = 0;
+    const sendStream = struct {
+        fn send(c: *NativeConnection, p: cp.CryptoProvider, ck: *LevelCrypto, pp: []u8, w: []u8, seq: *u64, sid: i64, off: u64, bytes: []const u8, fin: bool) !void {
+            const plen = try FrameWriter.writeStream(pp, sid, off, bytes, fin);
+            const wlen = try crypto.protectShortPacket(p, ck, c.scid, seq.*, 2, pp[0..plen], w);
+            seq.* += 1;
+            try c.ingestDatagram(w[0..wlen], 100 + seq.*);
+        }
+    };
+
+    // CONNECT + :protocol=websocket 的 HEADERS 帧：不 FIN 也必须立即派发。
+    const fields = [_]http3_server.Header{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "websocket" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/chat" },
+        .{ .name = ":authority", .value = "unit.test" },
+    };
+    var block = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+    defer block.deinit(testing.allocator);
+    try @import("../../http3/qpack.zig").encodeHeaders(&fields, &block, testing.allocator);
+    var head_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+    defer head_bytes.deinit(testing.allocator);
+    try http3_server.encodeFrame(http3_server.FrameType.HEADERS, block.items, &head_bytes, testing.allocator);
+    try sendStream.send(conn, prov, &client_keys, &payload, &wire, &pn, 0, 0, head_bytes.items, false);
+    try testing.expectEqual(@as(usize, 1), mock.dispatches);
+    try testing.expect(conn.streams.get(0).?.h3_tunnel);
+    try testing.expectEqual(@as(usize, 0), conn.streams.get(0).?.getRxData().len);
+
+    // DATA 帧跨 STREAM 分段到达：帧头与载荷拆开，载荷应增量交付一次 "hello"。
+    var data_frame = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+    defer data_frame.deinit(testing.allocator);
+    try http3_server.encodeFrame(http3_server.FrameType.DATA, "hello", &data_frame, testing.allocator);
+    var off: u64 = head_bytes.items.len;
+    try sendStream.send(conn, prov, &client_keys, &payload, &wire, &pn, 0, off, data_frame.items[0..4], false);
+    off += 4;
+    try sendStream.send(conn, prov, &client_keys, &payload, &wire, &pn, 0, off, data_frame.items[4..], false);
+    off += data_frame.items.len - 4;
+    try testing.expectEqualStrings("hello", mock.data.items);
+    try testing.expectEqual(@as(usize, 0), mock.ends);
+
+    // 未知扩展帧必须跳过，后续 DATA 帧继续交付；空 FIN 触发 end 回调一次。
+    var extra = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
+    defer extra.deinit(testing.allocator);
+    try http3_server.encodeFrame(0x21, "xyz", &extra, testing.allocator);
+    try http3_server.encodeFrame(http3_server.FrameType.DATA, "!", &extra, testing.allocator);
+    try sendStream.send(conn, prov, &client_keys, &payload, &wire, &pn, 0, off, extra.items[0..2], false);
+    off += 2;
+    try sendStream.send(conn, prov, &client_keys, &payload, &wire, &pn, 0, off, extra.items[2..], true);
+    try testing.expectEqualStrings("hello!", mock.data.items);
+    try testing.expectEqual(@as(usize, 1), mock.ends);
+
+    // 第二条隧道流被对端 RESET_STREAM 取消：通知 on_reset。
+    try sendStream.send(conn, prov, &client_keys, &payload, &wire, &pn, 4, 0, head_bytes.items, false);
+    try testing.expectEqual(@as(usize, 2), mock.dispatches);
+    const rlen = try FrameWriter.writeResetStream(&payload, 4, 0x10c, @intCast(head_bytes.items.len));
+    const wlen = try crypto.protectShortPacket(prov, &client_keys, conn.scid, pn, 2, payload[0..rlen], &wire);
+    try conn.ingestDatagram(wire[0..wlen], 500);
+    try testing.expectEqual(@as(usize, 1), mock.resets);
+}
+
 test "connection: application ACK is emitted for data but does not acknowledge an ACK" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
@@ -494,6 +616,42 @@ test "connection: STREAM admission rolls back allocation failure and enforces ca
     try testing.expectError(error.WouldBlock, conn.sendStreamData(0, &body, true));
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
     try testing.expect(conn.stream_tx_offsets.get(0) == null);
+}
+
+test "connection: resetLocalStream sends RESET_STREAM once and blocks further writes" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+    try conn.sendStreamData(3, "abc", false);
+    conn.consumePendingTxAt(100);
+    try conn.resetLocalStream(3, 0x10c);
+    try testing.expect(conn.stream_tx_reset.contains(3));
+    try testing.expectError(error.StreamAlreadyFinished, conn.sendStreamData(3, "d", false));
+    const tx_before = conn.gate.tx_count;
+    const ledger_before = conn.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.application)];
+    try conn.resetLocalStream(3, 0x10c);
+    try testing.expectEqual(tx_before, conn.gate.tx_count);
+    try testing.expectEqual(ledger_before, conn.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.application)]);
+    // 服务端本地连接上，client_bidi(0) 不是本端发起流。
+    try testing.expectError(error.InvalidStreamState, conn.resetLocalStream(0, 0x10c));
+}
+
+test "connection: sendStopSending queues once and validates receive direction" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try testStreamConnection(testing.allocator, provider.provider());
+    defer conn.deinit();
+    // 服务端本地连接：client_uni(2) 是收到的单向流，允许 STOP_SENDING。
+    try conn.sendStopSending(2, 0x10c);
+    try testing.expect(conn.stream_rx_stop_sending.contains(2));
+    const tx_before = conn.gate.tx_count;
+    const ledger_before = conn.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.application)];
+    try conn.sendStopSending(2, 0x10c);
+    try testing.expectEqual(tx_before, conn.gate.tx_count);
+    try testing.expectEqual(ledger_before, conn.retransmit_ledger.space_entry_counts[@intFromEnum(retransmit.Space.application)]);
+    // server_uni(3) 是本端发送方向，禁止对其发 STOP_SENDING。
+    try testing.expectError(error.InvalidStreamState, conn.sendStopSending(3, 0x10c));
 }
 
 test "connection: STREAM FIN-only PTO and close cleanup" {

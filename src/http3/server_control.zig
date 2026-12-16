@@ -203,16 +203,41 @@ pub fn encodeControlStreamInitWithDyn(
     qpack_max_table_capacity: u64,
     qpack_blocked_streams: u64,
 ) !void {
+    try encodeControlStreamInitInternal(out, allocator, qpack_max_table_capacity, qpack_blocked_streams, false);
+}
+
+/// 服务端控制流初始化：额外通告 RFC 9220 扩展 CONNECT（:protocol）能力。
+pub fn encodeControlStreamInitForServer(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    try encodeControlStreamInitInternal(out, allocator, SETTINGS_QPACK_MAX_TABLE_CAPACITY, SETTINGS_QPACK_BLOCKED_STREAMS, true);
+}
+
+fn encodeControlStreamInitInternal(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    qpack_max_table_capacity: u64,
+    qpack_blocked_streams: u64,
+    enable_connect_protocol: bool,
+) !void {
     // 1. 写入 Stream Type = 0x00 (Control Stream)
     try encodeVarInt(StreamType.CONTROL, out, allocator);
 
     // 2. 写入 SETTINGS 帧
-    const default_settings = [_]Setting{
-        .{ .id = SettingId.MAX_FIELD_SECTION_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE },
-        .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = qpack_max_table_capacity },
-        .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = qpack_blocked_streams },
-    };
-    try encodeSettingsFrame(&default_settings, out, allocator);
+    var settings_buf: [4]Setting = undefined;
+    var count: usize = 0;
+    settings_buf[count] = .{ .id = SettingId.MAX_FIELD_SECTION_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE };
+    count += 1;
+    settings_buf[count] = .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = qpack_max_table_capacity };
+    count += 1;
+    settings_buf[count] = .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = qpack_blocked_streams };
+    count += 1;
+    if (enable_connect_protocol) {
+        settings_buf[count] = .{ .id = SettingId.ENABLE_CONNECT_PROTOCOL, .value = 1 };
+        count += 1;
+    }
+    try encodeSettingsFrame(settings_buf[0..count], out, allocator);
 }
 
 /// 编码 HTTP/3 GOAWAY 帧（RFC 9114 §7.2.6：type=0x07，负载为单个 varint 标识符）。

@@ -81,6 +81,8 @@ pub const PendingTxPacket = struct {
 pub const MAX_PENDING_TX: usize = 8;
 pub const MAX_CLIENT_HELLO_BYTES: usize = 16 * 1024;
 pub const MAX_CLIENT_FINISHED_BYTES: usize = 4 * 1024;
+/// mTLS 客户端握手飞行（Certificate + CertificateVerify + Finished）上限。
+pub const MAX_CLIENT_HANDSHAKE_BYTES: usize = 16 * 1024; // allow-hardcoded: 客户端握手飞行上限
 /// 服务端握手飞行可能包含 ML-DSA 叶+CA 链与 OCSP staple，允许 64 KiB。
 pub const MAX_SERVER_HANDSHAKE_FLIGHT_BYTES: usize = 64 * 1024;
 
@@ -184,6 +186,10 @@ pub const PendingResponse = struct {
     /// 稳定生命周期的 body（静态 mmap）；bytes 发完后从这里按流控切片发送。
     body: []const u8 = &.{},
     body_cursor: usize = 0,
+    /// 是否在本条目字节发完后关闭流（FIN）；流式写回会在后续分片到达前保持 false。
+    fin: bool = true,
+    /// FIN 是否已交给传输层。
+    fin_sent: bool = false,
 };
 pub const PeerConnectionId = struct { sequence: u64, cid: ConnectionId, reset_token: [16]u8 };
 

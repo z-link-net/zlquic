@@ -29,6 +29,8 @@ pub const SettingId = struct {
     /// RFC 9204 §4.2.2：对端可接收的压缩字段块上限
     pub const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
     pub const QPACK_BLOCKED_STREAMS: u64 = 0x07;
+    /// RFC 9220 §3：允许对端使用扩展 CONNECT（:protocol）建立隧道。
+    pub const ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 };
 
 pub const Setting = struct {

@@ -12,12 +12,22 @@ const http3_server = @import("../http3/server.zig");
 pub const CryptoProvider = crypto_provider.CryptoProvider;
 pub const TransportProvider = transport_provider.TransportProvider;
 
+/// HTTP/3 扩展 CONNECT 隧道的流事件回调（RFC 9220 双向字节流）。
+/// 数据切片仅在回调调用期间有效，业务层需立即拷贝/入队。
+pub const Http3TunnelCallbacks = struct {
+    on_data: *const fn (ctx: ?*anyopaque, conn_cid: []const u8, stream_id: i64, data: []const u8) void,
+    on_end: *const fn (ctx: ?*anyopaque, conn_cid: []const u8, stream_id: i64) void,
+    on_reset: *const fn (ctx: ?*anyopaque, conn_cid: []const u8, stream_id: i64) void,
+};
+
 /// HTTP/3 应用层请求调度器（统一类型，native / ngtcp2 两引擎共用）。
 /// 由业务层（zlwebserver 经 zlcore facade）在构造期注入，解耦协议帧与业务路由。
 /// 定义在 trait.zig 作为唯一事实源，避免两引擎各声明一份导致工厂需按引擎分叉。
 pub const Http3Dispatcher = struct {
     ctx: ?*anyopaque = null,
     dispatch_fn: *const fn (ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, allocator: std.mem.Allocator) anyerror!void,
+    /// 可选：隧道流事件（未配置时业务层若返回 tunnel 将被视为普通 deferred 流）。
+    tunnel: ?Http3TunnelCallbacks = null,
 };
 
 pub const ConnectionId = struct {
@@ -213,7 +223,16 @@ pub const QuicEngineV2 = struct {
             fin: bool,
         ) anyerror!usize,
 
-        // 6. 排空与关闭
+        // 6. HTTP/3 延迟响应写回（下游 H3 流级代理：派发时返回 deferred，可按片写回并由 fin 结束流）
+        http3Respond: *const fn (
+            ctx: *anyopaque,
+            conn_id: ConnectionId,
+            stream_id: i64,
+            data: []const u8,
+            fin: bool,
+        ) anyerror!void,
+
+        // 7. 排空与关闭
         beginDrain: *const fn (ctx: *anyopaque) void,
     };
 
@@ -243,6 +262,10 @@ pub const QuicEngineV2 = struct {
 
     pub inline fn streamWrite(self: QuicEngineV2, conn_id: ConnectionId, stream_id: i64, data: []const u8, fin: bool) !usize {
         return self.vtable.streamWrite(self.ptr, conn_id, stream_id, data, fin);
+    }
+
+    pub inline fn http3Respond(self: QuicEngineV2, conn_id: ConnectionId, stream_id: i64, data: []const u8, fin: bool) !void {
+        return self.vtable.http3Respond(self.ptr, conn_id, stream_id, data, fin);
     }
 
     pub inline fn beginDrain(self: QuicEngineV2) void {
@@ -347,6 +370,13 @@ test "trait: QuicEngineV2 mock implementation and lifecycle dispatch" {
             _ = fin;
             return data.len;
         }
+        fn http3Respond(ctx: *anyopaque, cid: ConnectionId, sid: i64, data: []const u8, fin: bool) anyerror!void {
+            _ = ctx;
+            _ = cid;
+            _ = sid;
+            _ = data;
+            _ = fin;
+        }
         fn beginDrain(ctx: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.drained = true;
@@ -361,6 +391,7 @@ test "trait: QuicEngineV2 mock implementation and lifecycle dispatch" {
         .nextDeadline = MockEngine.nextDeadline,
         .onTimeout = MockEngine.onTimeout,
         .streamWrite = MockEngine.streamWrite,
+        .http3Respond = MockEngine.http3Respond,
         .beginDrain = MockEngine.beginDrain,
     };
 

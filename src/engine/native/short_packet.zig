@@ -39,6 +39,7 @@ const tp = @import("../../tls_provider.zig");
 const transport_params = @import("transport_params.zig");
 const key_update = @import("key_update.zig");
 const h3_adapter = @import("h3_adapter.zig");
+const h3_tunnel = @import("h3_tunnel.zig");
 const FrameIterator = frame.FrameIterator;
 const Frame = frame.Frame;
 const FrameWriter = frame.FrameWriter;
@@ -205,6 +206,23 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                         }
                         continue;
                     }
+                    // RFC 9220 扩展 CONNECT 隧道流：HEADERS 已派发，后续 STREAM 字节
+                    // 按 HTTP/3 DATA 帧增量交付业务层，并即时归还流控额度。
+                    if (st.?.h3_tunnel) {
+                        const rx_data = st.?.getRxData();
+                        if (rx_data.len > 0) h3_tunnel.feed(self, sf.stream_id, st.?, rx_data);
+                        if (st.?.fin_received) {
+                            h3_tunnel.notifyEnd(self, sf.stream_id, st.?);
+                            if (self.stream_tx_finished.contains(sf.stream_id)) {
+                                self.pending_stream_reclaim.put(self.allocator, sf.stream_id, {}) catch {
+                                    swallowed.note(.deinit_put);
+                                };
+                            }
+                        }
+                        const consumed = st.?.getRxData().len;
+                        if (consumed > 0) try self.consumeStreamData(sf.stream_id, consumed);
+                        continue;
+                    }
                     // 客户端发起的双向业务请求流 (stream_id = 0, 4, 8...)
                     if (!st.?.response_sent and (st.?.fin_received or st.?.getRxData().len > 0)) {
                         var fba = std.heap.FixedBufferAllocator.init(&self.h3_scratch);
@@ -223,12 +241,17 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                         if (req_res) |req_val| {
                             if (req_val) |r| {
                                 var req = r;
+                                req.conn_cid = self.scid.data;
+                                req.conn_cid_len = self.scid.len;
+                                req.stream_id = sf.stream_id;
                                 const req_allocator = if (is_scratch) scratch_allocator else self.allocator;
                                 defer req.deinit(req_allocator);
 
                                 var resp_status: u16 = 200;
                                 var resp_body: []const u8 = "Hello Native QUIC HTTP/3!";
                                 var resp_stable = false;
+                                var resp_deferred = false;
+                                var resp_tunnel = false;
                                 var default_headers = [_]http3_server.Header{
                                     .{ .name = ":status", .value = "200" },
                                     .{ .name = "server", .value = "zlquic-native" },
@@ -242,6 +265,8 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                                         resp_status = resp.status;
                                         resp_body = resp.body;
                                         resp_stable = resp.body_stable;
+                                        resp_deferred = resp.deferred;
+                                        resp_tunnel = resp.tunnel;
                                         if (resp.headers.len > 0) resp_headers = resp.headers;
                                     } else |_| {
                                         resp_status = 500;
@@ -249,13 +274,27 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                                     }
                                 }
 
-                                // P0-opt: 端口感知预编码响应模板快路径（零分配、零压缩、零拷贝）
-                                const matched_template: ?[]const u8 = if (self.h3_tpl) |tpl|
-                                    tpl.get(resp_status, resp_headers, resp_body)
-                                else
-                                    http3_server.getResponseTemplate(resp_status, resp_headers, resp_body);
+                                if (resp_deferred) {
+                                    // 业务层异步写回响应（H3 流级代理）：标记已派发并消费入站流数据，
+                                    // 不排响应；稍后由引擎 http3Respond 写入最终 H3 响应字节。
+                                    st.?.response_sent = true;
+                                    if (resp_tunnel) {
+                                        // RFC 9220 双向隧道：此后 STREAM 字节按 DATA 帧增量交付。
+                                        st.?.h3_tunnel = true;
+                                        const rx_data = st.?.getRxData();
+                                        const head_end = @min(req.head_len, rx_data.len);
+                                        if (rx_data.len > head_end) h3_tunnel.feed(self, sf.stream_id, st.?, rx_data[head_end..]);
+                                        if (st.?.fin_received) h3_tunnel.notifyEnd(self, sf.stream_id, st.?);
+                                    }
+                                    dispatched = true;
+                                } else {
+                                    // P0-opt: 端口感知预编码响应模板快路径（零分配、零压缩、零拷贝）
+                                    const matched_template: ?[]const u8 = if (self.h3_tpl) |tpl|
+                                        tpl.get(resp_status, resp_headers, resp_body)
+                                    else
+                                        http3_server.getResponseTemplate(resp_status, resp_headers, resp_body);
 
-                                if (matched_template) |tmpl| {
+                                    if (matched_template) |tmpl| {
                                     try self.queueResponseStatic(sf.stream_id, tmpl);
                                     st.?.response_sent = true;
                                     dispatched = true;
@@ -288,6 +327,7 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                                     try self.queueResponseOwned(sf.stream_id, owned);
                                     st.?.response_sent = true;
                                     dispatched = true;
+                                    }
                                 }
                             }
                         } else |err| {
@@ -329,6 +369,17 @@ pub fn handleShortPacket(self: anytype, raw_pkt: []const u8) !usize {
                     if (sink.on_reset) |cb| cb(sink.ctx, self, reset.stream_id, reset.app_error_code);
                 }
                 try self.onResetStream(reset);
+                if (self.streams.get(reset.stream_id)) |rst| {
+                    if (rst.h3_tunnel) {
+                        h3_tunnel.notifyReset(self, reset.stream_id);
+                        rst.h3_tunnel = false;
+                    }
+                }
+                if (!self.is_server and
+                    (self.stream_tx_finished.contains(reset.stream_id) or self.stream_tx_reset.contains(reset.stream_id)))
+                {
+                    try self.finishClientStream(reset.stream_id);
+                }
             },
             .connection_close => {
                 self.onPeerClose();
@@ -656,6 +707,7 @@ pub fn queueStreamRange(self: anytype, id: retransmit.RangeId, probe: bool) !voi
         .max_streams => |credit| try FrameWriter.writeMaxStreams(payload[pos..], credit.is_bidi, credit.maximum),
         .retire_connection_id => |sequence| try FrameWriter.writeRetireConnectionId(payload[pos..], sequence),
         .reset_stream => |reset| try FrameWriter.writeResetStream(payload[pos..], reset.id, reset.code, reset.final_size),
+        .stop_sending => |ss| try FrameWriter.writeStopSending(payload[pos..], ss.id, ss.code),
         .handshake_done => try FrameWriter.writeHandshakeDone(payload[pos..]),
         else => return error.InvalidRangeKind,
     };

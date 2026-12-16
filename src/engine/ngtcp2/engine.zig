@@ -509,6 +509,7 @@ pub const Ngtcp2Engine = struct {
                 .nextDeadline = v2NextDeadline,
                 .onTimeout = v2OnTimeout,
                 .streamWrite = v2StreamWrite,
+                .http3Respond = v2Http3Respond,
                 .beginDrain = v2BeginDrain,
             },
         };
@@ -601,6 +602,18 @@ pub const Ngtcp2Engine = struct {
             }
         }
         return error.StreamNotFound;
+    }
+
+    fn v2Http3Respond(ptr: *anyopaque, conn_id: trait.ConnectionId, stream_id: i64, data: []const u8, fin: bool) anyerror!void {
+        const self: *Ngtcp2Engine = @ptrCast(@alignCast(ptr));
+        const ctx = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
+        const qc = ctx.quic_conn orelse return error.ConnectionNotEstablished;
+        const stream = qc.getStream(stream_id) orelse return error.StreamNotFound;
+        if (data.len > 0) _ = try stream.write(data);
+        if (fin) stream.close();
+        stream.response_sent = true;
+        self.markTxBusy(ctx);
+        qc.markStreamTxPending(stream_id);
     }
 
     fn v2BeginDrain(ptr: *anyopaque) void {
@@ -1596,6 +1609,8 @@ pub const Ngtcp2Engine = struct {
         status: u16,
         body: []const u8,
         headers: []const http3_server.Header,
+        /// 业务层将异步写回响应（H3 流级代理）。
+        deferred: bool = false,
         /// 业务方 dispatch 抛出的错误（已按 500 兜底）。日志留给调用点打：
         /// 那里有 stream/连接上下文，且决策函数保持无副作用、可被确定性用例覆盖。
         dispatch_err: ?anyerror = null,
@@ -1611,7 +1626,7 @@ pub const Ngtcp2Engine = struct {
             disp.dispatch_fn(disp.ctx, req, &resp, alloc) catch |err| {
                 return .{ .status = 500, .body = "Internal Server Error", .headers = &.{}, .dispatch_err = err };
             };
-            return .{ .status = resp.status, .body = resp.body, .headers = resp.headers };
+            return .{ .status = resp.status, .body = resp.body, .headers = resp.headers, .deferred = resp.deferred };
         }
         self.counters.h3_no_dispatcher +|= 1;
         return .{ .status = 501, .body = "Not Implemented", .headers = &.{} };
@@ -1734,10 +1749,19 @@ pub const Ngtcp2Engine = struct {
                         req.peer_ip4 = ctx.remote_addr.ipv4NetOrder();
                         req.peer_known = true;
                     }
+                    req.conn_cid = ctx.cid.data;
+                    req.conn_cid_len = ctx.cid.len;
+                    req.stream_id = stream.id;
 
                     const decision = self.decideH3Response(&req, req_alloc);
                     if (decision.dispatch_err) |err| {
                         self.peer_log.h3_dispatch_err.log(.err, "[PROCESS_H3_DISPATCH_ERR] stream_id={} err={}", .{ stream.id, err });
+                    }
+                    if (decision.deferred) {
+                        // 业务层异步写回响应（H3 流级代理）：本次不编码/关闭流。
+                        stream.response_sent = true;
+                        handled_count += 1;
+                        continue;
                     }
                     var resp_status: u16 = decision.status;
                     var resp_body: []const u8 = decision.body;
