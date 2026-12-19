@@ -58,11 +58,16 @@ fn writeU24(dst: []u8, value: usize) void {
     dst[2] = @intCast(value & 0xFF);
 }
 
+const EncryptedExtensionsInfo = struct {
+    params: ?[]const u8 = null,
+    early_data: bool = false,
+};
+
 fn parseEncryptedExtensions(
     data: []const u8,
     expected_alpn: ?[]const u8,
     require_transport_params: bool,
-) !?[]const u8 {
+) !EncryptedExtensionsInfo {
     if (data.len < 2) return error.InvalidEncryptedExtensions;
     const ext_len = std.mem.readInt(u16, data[0..2], .big);
     if (ext_len != data.len - 2) return error.InvalidEncryptedExtensions;
@@ -70,6 +75,7 @@ fn parseEncryptedExtensions(
     var has_alpn = false;
     var matched_alpn = false;
     var params: ?[]const u8 = null;
+    var early_data = false;
     while (pos < data.len) {
         if (data.len - pos < 4) return error.InvalidEncryptedExtensions;
         const ty = std.mem.readInt(u16, data[pos..][0..2], .big);
@@ -96,6 +102,9 @@ fn parseEncryptedExtensions(
         } else if (ty == 0x39 or ty == 0xffa5) {
             if (params != null) return error.InvalidEncryptedExtensions;
             params = value;
+        } else if (ty == 0x002a) {
+            if (value.len != 0) return error.InvalidEncryptedExtensions;
+            early_data = true;
         }
         pos += len;
     }
@@ -103,7 +112,7 @@ fn parseEncryptedExtensions(
         if (want.len > 0 and (!has_alpn or !matched_alpn)) return error.InvalidAlpn;
     }
     if (require_transport_params and params == null) return error.MissingTransportParameters;
-    return params;
+    return .{ .params = params, .early_data = early_data };
 }
 
 /// 客户端保存的会话票据（最多 256B identity，覆盖常见服务端实现）。
@@ -168,6 +177,12 @@ pub const QuicClientTls = struct {
     offered_psk: [32]u8 = undefined,
     offered_psk_valid: bool = false,
     using_psk: bool = false,
+    /// 是否愿意在票据授权时发送 0-RTT early data。
+    enable_early_data: bool = false,
+    early_data_offered: bool = false,
+    early_data_accepted: bool = false,
+    c_early_traffic: [32]u8 = undefined,
+    early_tx: QuicKeySet = .{},
     /// 每次收到/更新 NewSessionTicket 递增，供上层判断是否需要同步缓存。
     ticket_seq: u32 = 0,
     post_hs_buf: [2048]u8 = undefined,
@@ -453,10 +468,23 @@ pub const QuicClientTls = struct {
 
         // 8. 会话恢复：psk_key_exchange_modes + pre_shared_key（必须最后）。
         self.offered_psk_valid = false;
+        self.early_data_offered = false;
         var psk_binder_off: usize = 0;
         var psk_trunc_len: usize = 0;
         if (self.session_ticket) |t| {
             if (self.hasUsableTicket()) {
+                // early_data（0x002a，空扩展）：仅在票据允许且配置开启时提供 0-RTT。
+                if (self.enable_early_data and t.max_early_data > 0) {
+                    if (p + 4 > buf.len) return error.BufferTooSmall;
+                    std.mem.writeInt(u16, buf[p..][0..2], 0x002a, .big);
+                    p += 2;
+                    std.mem.writeInt(u16, buf[p..][0..2], 0, .big);
+                    p += 2;
+                    self.early_data_offered = true;
+                } else {
+                    self.early_data_offered = false;
+                }
+
                 // psk_key_exchange_modes (0x002d): [psk_dhe_ke=1]
                 if (p + 6 > buf.len) return error.BufferTooSmall;
                 std.mem.writeInt(u16, buf[p..][0..2], 0x002d, .big);
@@ -524,6 +552,17 @@ pub const QuicClientTls = struct {
 
         // 累加到 transcript 滚动哈希
         self.transcript.update(buf[0..p]);
+
+        // 0-RTT：c e traffic 使用完整 ClientHello transcript（含 binder）。
+        if (self.early_data_offered) {
+            const early_secret = HkdfSha256.extract(&self.zero_32, &self.offered_psk);
+            var ch_hash: [32]u8 = undefined;
+            Sha256.hash(buf[0..p], &ch_hash, .{});
+            self.c_early_traffic = tls.hkdfExpandLabel(HkdfSha256, early_secret, "c e traffic", &ch_hash, 32);
+            self.early_tx.key = tls.hkdfExpandLabel(HkdfSha256, self.c_early_traffic, "quic key", &.{}, 16);
+            self.early_tx.iv = tls.hkdfExpandLabel(HkdfSha256, self.c_early_traffic, "quic iv", &.{}, 12);
+            self.early_tx.hp = tls.hkdfExpandLabel(HkdfSha256, self.c_early_traffic, "quic hp", &.{}, 16);
+        }
 
         return p;
     }
@@ -689,11 +728,16 @@ pub const QuicClientTls = struct {
             } else switch (stage) {
                 .encrypted_extensions => {
                     if (msg_type != 0x08) return error.InvalidHandshakeOrder;
-                    self.server_transport_params = try parseEncryptedExtensions(
+                    const ee_info = try parseEncryptedExtensions(
                         msg_data[4..],
                         if (self.require_alpn) self.alpn else null,
                         self.require_transport_params,
                     );
+                    if (ee_info.early_data and (!self.early_data_offered or !self.using_psk)) {
+                        return error.UnexpectedEarlyData;
+                    }
+                    self.server_transport_params = ee_info.params;
+                    self.early_data_accepted = ee_info.early_data;
                     stage = .after_encrypted_extensions;
                 },
                 .after_encrypted_extensions => {
@@ -888,7 +932,7 @@ test "quic_client_tls: builds a doq ClientHello" {
 
 test "quic_client_tls: encrypted extensions require doq ALPN and transport parameters" {
     const valid = [_]u8{ 0, 15, 0, 0x10, 0, 6, 0, 4, 3, 'd', 'o', 'q', 0, 0x39, 0, 1, 0 };
-    try std.testing.expectEqualSlices(u8, &.{0}, (try parseEncryptedExtensions(&valid, "doq", true)).?);
+    try std.testing.expectEqualSlices(u8, &.{0}, (try parseEncryptedExtensions(&valid, "doq", true)).params.?);
     var bad = valid;
     bad[10] = 'h';
     try std.testing.expectError(error.InvalidAlpn, parseEncryptedExtensions(&bad, "doq", true));
@@ -898,9 +942,9 @@ test "quic_client_tls: encrypted extensions require doq ALPN and transport param
 
 test "quic_client_tls: tls-over-tcp accepts ALPN without transport parameters" {
     const http11 = [_]u8{ 0, 15, 0, 0x10, 0, 0x0b, 0, 9, 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
-    try std.testing.expectEqual(@as(?[]const u8, null), try parseEncryptedExtensions(&http11, "http/1.1", false));
+    try std.testing.expectEqual(@as(?[]const u8, null), (try parseEncryptedExtensions(&http11, "http/1.1", false)).params);
     const empty = [_]u8{ 0, 0 };
-    try std.testing.expectEqual(@as(?[]const u8, null), try parseEncryptedExtensions(&empty, null, false));
+    try std.testing.expectEqual(@as(?[]const u8, null), (try parseEncryptedExtensions(&empty, null, false)).params);
     try std.testing.expectError(error.MissingTransportParameters, parseEncryptedExtensions(&empty, null, true));
 }
 
