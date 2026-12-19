@@ -195,6 +195,8 @@ pub const NativeConnection = struct {
     tls_flight: ?tp.ServerFlight = null,
     initial_crypto_rx: CryptoMessage = .{},
     handshake_crypto_rx: CryptoStreamBuffer = .{},
+    /// 客户端 1-RTT CRYPTO 流缓冲（后握手 NewSessionTicket 等）。
+    app_crypto_rx: CryptoStreamBuffer = .{},
     early_packets: [2]struct { len: u16, data: [1500]u8 } = undefined,
     early_packet_count: u8 = 0,
 
@@ -354,10 +356,12 @@ pub const NativeConnection = struct {
         const space: retransmit.Space = switch (level) {
             .initial => .initial,
             .handshake => .handshake,
+            .application => .application,
         };
         const pn_space = switch (level) {
             .initial => &self.initial_space,
             .handshake => &self.handshake_space,
+            .application => &self.app_space,
         };
         if (pn_space.crypto_keys.tx_aead == null) return error.KeyNotAvailable;
         var offset: usize = 0;
@@ -455,6 +459,7 @@ pub const NativeConnection = struct {
         }
         self.initial_crypto_rx.deinit(self.allocator);
         self.handshake_crypto_rx.deinit(self.allocator);
+        self.app_crypto_rx.deinit(self.allocator);
         self.client_handshake_rx.deinit(self.allocator);
         self.stream_rx_delivered.deinit(self.allocator);
         self.peer_cids.deinit(self.allocator);

@@ -175,9 +175,11 @@ pub const CryptoStreamBuffer = struct {
     }
 };
 
-pub const CryptoLevel = enum { initial, handshake };
+pub const CryptoLevel = enum { initial, handshake, application };
 
 pub const MAX_RETAINED_STREAMS: usize = @intCast(transport_params.native_max_retained_streams);
+/// 客户端后握手 CRYPTO（NewSessionTicket 等）单连接缓冲上限。
+pub const MAX_APP_CRYPTO_BYTES: usize = 1 << 16;
 pub const MAX_PENDING_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const PendingResponse = struct {
     bytes: []const u8,

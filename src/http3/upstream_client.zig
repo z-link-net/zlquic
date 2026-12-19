@@ -388,6 +388,8 @@ pub const Session = struct {
     tls: client_tls_mod.QuicClientTls,
     conn: ?*NativeConnection = null,
     handshake_done: bool = false,
+    /// 收到过 1-RTT CRYPTO（如 NewSessionTicket），供后续会话恢复使用。
+    post_handshake_crypto_seen: bool = false,
     closed: bool = false,
     ctrl_sent: bool = false,
     remote_ip4: u32 = 0,
@@ -797,6 +799,10 @@ pub const Session = struct {
                     self.tls.app_tx.iv,
                     self.tls.app_tx.hp,
                 );
+            },
+            .application => {
+                // 后握手 CRYPTO（NewSessionTicket 等）暂存；会话恢复后续接入。
+                self.post_handshake_crypto_seen = true;
             },
         }
     }

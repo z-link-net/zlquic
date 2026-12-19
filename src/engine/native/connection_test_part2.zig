@@ -862,3 +862,58 @@ test "connection: CRYPTO copy exhaustion closes instead of stalling" {
     try testing.expectEqual(ConnectionState.closing, conn.gate.state);
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
 }
+
+test "connection: client delivers 1-RTT CRYPTO to application callback" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = provider.provider();
+    const conn = try NativeConnection.initClient(
+        testing.allocator,
+        ConnectionId.init("clientA"),
+        ConnectionId.init("origA"),
+        .{ .ip = 0x7f000001, .port = 443 },
+        prov,
+        null,
+        1,
+        .cubic,
+    );
+    defer conn.deinit();
+    try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
+    // 测试直接注入固定 rx 密钥，绕开派生密钥的 KeyUpdate 封装。
+    conn.app_key_update.?.deinit();
+    conn.app_key_update = null;
+
+    const key = [_]u8{0x11} ** 16;
+    const iv = [_]u8{0x22} ** 12;
+    const hp = [_]u8{0x33} ** 16;
+    conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&conn.app_space.crypto_keys.rx_iv, &iv);
+
+    const Grab = struct {
+        got: [64]u8 = undefined,
+        len: usize = 0,
+        level: connection_mod.CryptoLevel = .initial,
+        fn onCrypto(ctx: ?*anyopaque, _: *NativeConnection, level: connection_mod.CryptoLevel, data: []const u8) anyerror!void {
+            const g: *@This() = @ptrCast(@alignCast(ctx.?));
+            g.level = level;
+            @memcpy(g.got[0..data.len], data);
+            g.len = data.len;
+        }
+    };
+    var grab = Grab{};
+    conn.client_callbacks = .{ .ctx = &grab, .on_crypto_data = &Grab.onCrypto };
+
+    var payload: [64]u8 = undefined;
+    const plen = try FrameWriter.writeCrypto(&payload, 0, "TICKET123");
+    try conn.processAppPayload(payload[0..plen], false, false);
+
+    try testing.expectEqual(@as(usize, 9), conn.app_crypto_rx.contiguous);
+    try testing.expectEqual(connection_mod.CryptoLevel.application, grab.level);
+    try testing.expectEqualStrings("TICKET123", grab.got[0..grab.len]);
+
+    // 重复到达的旧 CRYPTO 不应再次投递。
+    grab.len = 0;
+    try conn.processAppPayload(payload[0..plen], false, false);
+    try testing.expectEqual(@as(usize, 0), grab.len);
+}

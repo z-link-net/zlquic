@@ -421,6 +421,23 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                 if (early) continue;
                 _ = self.onPathResponse(data);
             },
+            .crypto => |cf| {
+                if (early) continue;
+                if (!self.is_server) {
+                    const before = self.app_crypto_rx.contiguous;
+                    const contiguous = try self.app_crypto_rx.append(
+                        self.allocator,
+                        cf.offset,
+                        cf.data,
+                        conn_types.MAX_APP_CRYPTO_BYTES,
+                    );
+                    if (contiguous.len > before) {
+                        if (self.client_callbacks) |cb| {
+                            if (cb.on_crypto_data) |cb_fn| try cb_fn(cb.ctx, self, .application, contiguous[before..]);
+                        }
+                    }
+                }
+            },
             else => {},
         }
     }
