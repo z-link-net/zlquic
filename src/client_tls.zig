@@ -48,6 +48,10 @@ pub const ClientAuth = struct {
     signFn: *const fn (ctx: *anyopaque, message: []const u8, out: []u8) anyerror!ClientSignature,
 };
 
+fn readU24(in: []const u8) usize {
+    return (@as(usize, in[0]) << 16) | (@as(usize, in[1]) << 8) | in[2];
+}
+
 fn writeU24(dst: []u8, value: usize) void {
     dst[0] = @intCast((value >> 16) & 0xFF);
     dst[1] = @intCast((value >> 8) & 0xFF);
@@ -102,6 +106,17 @@ fn parseEncryptedExtensions(
     return params;
 }
 
+/// 客户端保存的会话票据（最多 256B identity，覆盖常见服务端实现）。
+pub const SessionTicket = struct {
+    identity: [256]u8 = undefined,
+    identity_len: usize = 0,
+    psk: [32]u8 = undefined,
+    age_add: u32 = 0,
+    lifetime_sec: u32 = 0,
+    received_ms: u64 = 0,
+    max_early_data: u32 = 0,
+};
+
 pub const QuicClientTls = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -146,6 +161,18 @@ pub const QuicClientTls = struct {
     client_auth: ?ClientAuth = null,
     client_auth_buf: [max_client_auth_flight]u8 = undefined,
 
+    // ── TLS 1.3 会话恢复（NewSessionTicket 解析与缓存）──
+    resumption_master_secret: [32]u8 = undefined,
+    resumption_ready: bool = false,
+    session_ticket: ?SessionTicket = null,
+    offered_psk: [32]u8 = undefined,
+    offered_psk_valid: bool = false,
+    using_psk: bool = false,
+    /// 每次收到/更新 NewSessionTicket 递增，供上层判断是否需要同步缓存。
+    ticket_seq: u32 = 0,
+    post_hs_buf: [2048]u8 = undefined,
+    post_hs_len: usize = 0,
+
     pub fn init(io: std.Io, allocator: std.mem.Allocator, ca_file: ?[]const u8, verify_tls: bool) !QuicClientTls {
         var self = QuicClientTls{
             .io = io,
@@ -174,6 +201,97 @@ pub const QuicClientTls = struct {
 
         // 计算 empty hash
         Sha256.hash(&.{}, &self.empty_hash, .{});
+    }
+
+    pub fn hasUsableTicket(self: *const QuicClientTls) bool {
+        const t = self.session_ticket orelse return false;
+        if (t.identity_len == 0 or t.lifetime_sec == 0) return false;
+        const now = self.nowMs();
+        return now <= t.received_ms + @as(u64, t.lifetime_sec) * 1000;
+    }
+
+    /// 处理 1-RTT CRYPTO 投递的后握手消息（RFC 8446 §4.6.1 NewSessionTicket）。
+    /// 支持跨多次回调的分片重组；未知消息类型忽略。
+    pub fn processPostHandshakeCrypto(self: *QuicClientTls, data: []const u8) !void {
+        if (data.len > self.post_hs_buf.len - self.post_hs_len) return error.PostHandshakeCryptoTooLarge;
+        @memcpy(self.post_hs_buf[self.post_hs_len..][0..data.len], data);
+        self.post_hs_len += data.len;
+
+        var off: usize = 0;
+        while (off + 4 <= self.post_hs_len) {
+            const mlen = readU24(self.post_hs_buf[off + 1 .. off + 4]);
+            if (self.post_hs_len - off - 4 < mlen) break;
+            const msg = self.post_hs_buf[off .. off + 4 + mlen];
+            if (msg[0] == 0x04) {
+                self.parseNewSessionTicket(msg) catch |err| switch (err) {
+                    error.TicketTooLarge => {},
+                    else => return err,
+                };
+            }
+            off += 4 + mlen;
+        }
+        if (off > 0) {
+            std.mem.copyForwards(u8, self.post_hs_buf[0 .. self.post_hs_len - off], self.post_hs_buf[off..self.post_hs_len]);
+            self.post_hs_len -= off;
+        }
+    }
+
+    fn parseNewSessionTicket(self: *QuicClientTls, msg: []const u8) !void {
+        if (msg.len < 4 + 4 + 4 + 1 + 2 + 2) return error.MalformedTicket;
+        if (!self.resumption_ready) return error.NoResumptionSecret;
+        var p: usize = 4;
+        const lifetime_sec = std.mem.readInt(u32, msg[p..][0..4], .big);
+        p += 4;
+        const age_add = std.mem.readInt(u32, msg[p..][0..4], .big);
+        p += 4;
+        const nonce_len = msg[p];
+        p += 1;
+        if (p + nonce_len + 2 > msg.len) return error.MalformedTicket;
+        const nonce = msg[p .. p + nonce_len];
+        p += nonce_len;
+        const ticket_len = std.mem.readInt(u16, msg[p..][0..2], .big);
+        p += 2;
+        if (p + ticket_len + 2 > msg.len) return error.MalformedTicket;
+        const ticket = msg[p .. p + ticket_len];
+        p += ticket_len;
+        const ext_len = std.mem.readInt(u16, msg[p..][0..2], .big);
+        p += 2;
+        if (p + ext_len != msg.len) return error.MalformedTicket;
+
+        var max_early_data: u32 = 0;
+        var q = p;
+        while (q + 4 <= msg.len) {
+            const ext_type = std.mem.readInt(u16, msg[q..][0..2], .big);
+            const e_len = std.mem.readInt(u16, msg[q + 2 ..][0..2], .big);
+            q += 4;
+            if (q + e_len > msg.len) return error.MalformedTicket;
+            if (ext_type == 0x002a and e_len == 4) {
+                max_early_data = std.mem.readInt(u32, msg[q..][0..4], .big);
+            }
+            q += e_len;
+        }
+        if (q != msg.len) return error.MalformedTicket;
+        if (ticket_len == 0) return error.MalformedTicket;
+        if (ticket_len > 256) return error.TicketTooLarge;
+
+        var t = SessionTicket{
+            .identity_len = ticket_len,
+            .age_add = age_add,
+            .lifetime_sec = lifetime_sec,
+            .received_ms = self.nowMs(),
+            .max_early_data = max_early_data,
+        };
+        @memcpy(t.identity[0..ticket_len], ticket);
+        t.psk = tls.hkdfExpandLabel(HkdfSha256, self.resumption_master_secret, "resumption", nonce, 32);
+        self.session_ticket = t;
+        self.ticket_seq +%= 1;
+    }
+
+    fn nowMs(self: *const QuicClientTls) u64 {
+        const now = std.Io.Clock.real.now(self.io);
+        const ns = now.nanoseconds;
+        if (ns <= 0) return 0;
+        return @intCast(@divTrunc(ns, 1_000_000));
     }
 
     /// 构造包含 QUIC Transport Parameters 的 TLS 1.3 ClientHello 消息
@@ -333,6 +451,55 @@ pub const QuicClientTls = struct {
             p += local_tp.len;
         }
 
+        // 8. 会话恢复：psk_key_exchange_modes + pre_shared_key（必须最后）。
+        self.offered_psk_valid = false;
+        var psk_binder_off: usize = 0;
+        var psk_trunc_len: usize = 0;
+        if (self.session_ticket) |t| {
+            if (self.hasUsableTicket()) {
+                // psk_key_exchange_modes (0x002d): [psk_dhe_ke=1]
+                if (p + 6 > buf.len) return error.BufferTooSmall;
+                std.mem.writeInt(u16, buf[p..][0..2], 0x002d, .big);
+                p += 2;
+                std.mem.writeInt(u16, buf[p..][0..2], 2, .big);
+                p += 2;
+                buf[p] = 1;
+                p += 1;
+                buf[p] = 1;
+                p += 1;
+
+                const psk_ext_len = 2 + 2 + t.identity_len + 4 + 2 + 1 + 32;
+                if (p + 4 + psk_ext_len > buf.len) return error.BufferTooSmall;
+                std.mem.writeInt(u16, buf[p..][0..2], 0x0029, .big);
+                p += 2;
+                std.mem.writeInt(u16, buf[p..][0..2], @intCast(psk_ext_len), .big);
+                p += 2;
+                const identities_len: u16 = @intCast(2 + t.identity_len + 4);
+                std.mem.writeInt(u16, buf[p..][0..2], identities_len, .big);
+                p += 2;
+                std.mem.writeInt(u16, buf[p..][0..2], @intCast(t.identity_len), .big);
+                p += 2;
+                @memcpy(buf[p..][0..t.identity_len], t.identity[0..t.identity_len]);
+                p += t.identity_len;
+                const now = self.nowMs();
+                const age_ms = now -| t.received_ms;
+                const obf: u32 = @as(u32, @truncate(age_ms)) +% t.age_add;
+                std.mem.writeInt(u32, buf[p..][0..4], obf, .big);
+                p += 4;
+                // binders 之前即为 truncated ClientHello。
+                psk_trunc_len = p;
+                std.mem.writeInt(u16, buf[p..][0..2], 33, .big); // binders<33..>: 1 个 32B binder
+                p += 2;
+                buf[p] = 32;
+                p += 1;
+                psk_binder_off = p;
+                @memset(buf[p .. p + 32], 0);
+                p += 32;
+                self.offered_psk = t.psk;
+                self.offered_psk_valid = true;
+            }
+        }
+
         // 回填 extensions 长度
         const ext_len = p - ext_start;
         std.mem.writeInt(u16, buf[ext_len_offset..][0..2], @intCast(ext_len), .big);
@@ -342,6 +509,18 @@ pub const QuicClientTls = struct {
         buf[1] = @intCast((msg_len >> 16) & 0xFF);
         buf[2] = @intCast((msg_len >> 8) & 0xFF);
         buf[3] = @intCast(msg_len & 0xFF);
+
+        // pre_shared_key binder：对 truncated ClientHello 的 transcript 计算 HMAC。
+        if (self.offered_psk_valid) {
+            const early_secret = HkdfSha256.extract(&self.zero_32, &self.offered_psk);
+            const binder_key = tls.hkdfExpandLabel(HkdfSha256, early_secret, "res binder", &self.empty_hash, 32);
+            const finished_key = tls.hkdfExpandLabel(HkdfSha256, binder_key, "finished", &.{}, 32);
+            var ch_hash: [32]u8 = undefined;
+            Sha256.hash(buf[0..psk_trunc_len], &ch_hash, .{});
+            var binder: [32]u8 = undefined;
+            HmacSha256.create(&binder, &ch_hash, &finished_key);
+            @memcpy(buf[psk_binder_off..][0..32], &binder);
+        }
 
         // 累加到 transcript 滚动哈希
         self.transcript.update(buf[0..p]);
@@ -377,6 +556,7 @@ pub const QuicClientTls = struct {
         var server_mlkem_ct: [MLKem768.ciphertext_length]u8 = undefined;
         var has_server_share = false;
         var tls13 = false;
+        var selected_psk = false;
 
         while (pos + 4 <= ext_end) {
             const ext_type = std.mem.readInt(u16, sh[pos..][0..2], .big);
@@ -403,6 +583,10 @@ pub const QuicClientTls = struct {
             } else if (ext_type == 0x002b) {
                 if (tls13 or e_len != 2 or !std.mem.eql(u8, sh[pos..][0..2], &.{ 3, 4 })) return error.ServerHelloMalformed;
                 tls13 = true;
+            } else if (ext_type == 0x0029) {
+                if (selected_psk or e_len != 2) return error.ServerHelloMalformed;
+                if (std.mem.readInt(u16, sh[pos..][0..2], .big) != 0) return error.ServerHelloMalformed;
+                selected_psk = true;
             } else {
                 return error.ServerHelloMalformed;
             }
@@ -425,14 +609,20 @@ pub const QuicClientTls = struct {
             const x25519_ss = X25519.scalarmult(self.priv_key, server_x25519) catch return error.TlsKeyExchangeFailed;
             @memcpy(shared_secret_buf[0..32], &x25519_ss);
             break :blk shared_secret_buf[0..32];
-        } else
-            return error.NoServerKeyShare;
+        } else return error.NoServerKeyShare;
 
         // ============================================================================
         // 派生 Handshake Secret (RFC 8446 §7.1)
         // ============================================================================
-        // Early Secret = HKDF-Extract(salt=0, IKM=0)
-        const early_secret = HkdfSha256.extract(&self.zero_32, &self.zero_32);
+        // Early Secret：PSK 恢复时 IKM=PSK，否则全 0（RFC 8446 §7.1）。
+        const early_secret = if (selected_psk) blk: {
+            if (!self.offered_psk_valid) return error.UnexpectedPsk;
+            self.using_psk = true;
+            break :blk HkdfSha256.extract(&self.zero_32, &self.offered_psk);
+        } else blk: {
+            self.using_psk = false;
+            break :blk HkdfSha256.extract(&self.zero_32, &self.zero_32);
+        };
         // Derived Secret = HKDF-Expand-Label(Early Secret, "derived", empty_hash, 32)
         const derived_secret = tls.hkdfExpandLabel(HkdfSha256, early_secret, "derived", &self.empty_hash, 32);
         // Handshake Secret = HKDF-Extract(salt=Derived, IKM=shared_secret)
@@ -494,7 +684,9 @@ pub const QuicClientTls = struct {
 
             const msg_data = flight[pos .. pos + 4 + msg_len];
 
-            switch (stage) {
+            if (stage == .after_encrypted_extensions and self.using_psk and msg_type == 0x14) {
+                stage = .finished;
+            } else switch (stage) {
                 .encrypted_extensions => {
                     if (msg_type != 0x08) return error.InvalidHandshakeOrder;
                     self.server_transport_params = try parseEncryptedExtensions(
@@ -618,6 +810,20 @@ pub const QuicClientTls = struct {
                 // 累加 Client Finished 到 transcript
                 self.transcript.update(fin);
 
+                // RFC 8446 §7.5：resumption_master_secret = Derive-Secret(master_secret,
+                // "res master", ClientHello..client Finished)。
+                var t_res = self.transcript;
+                var digest_res: [32]u8 = undefined;
+                t_res.final(&digest_res);
+                self.resumption_master_secret = tls.hkdfExpandLabel(
+                    HkdfSha256,
+                    self.master_secret,
+                    "res master",
+                    &digest_res,
+                    32,
+                );
+                self.resumption_ready = true;
+
                 return out_buf[0 .. out_used + 36];
             }
 
@@ -696,4 +902,71 @@ test "quic_client_tls: tls-over-tcp accepts ALPN without transport parameters" {
     const empty = [_]u8{ 0, 0 };
     try std.testing.expectEqual(@as(?[]const u8, null), try parseEncryptedExtensions(&empty, null, false));
     try std.testing.expectError(error.MissingTransportParameters, parseEncryptedExtensions(&empty, null, true));
+}
+
+test "quic_client_tls: parses fragmented NewSessionTicket and derives PSK" {
+    const testing = std.testing;
+    var client = try QuicClientTls.init(testing.io, testing.allocator, null, false);
+    client.resumption_master_secret = [_]u8{0x5a} ** 32;
+    client.resumption_ready = true;
+
+    const TicketBuilder = struct {
+        fn build(buf: []u8, ticket: []const u8, nonce: []const u8, age_add: u32, lifetime: u32, early: u32) usize {
+            const body_len = 4 + 4 + 1 + nonce.len + 2 + ticket.len + 2 + 8;
+            buf[0] = 0x04;
+            buf[1] = @intCast((body_len >> 16) & 0xFF);
+            buf[2] = @intCast((body_len >> 8) & 0xFF);
+            buf[3] = @intCast(body_len & 0xFF);
+            var p: usize = 4;
+            std.mem.writeInt(u32, buf[p..][0..4], lifetime, .big);
+            p += 4;
+            std.mem.writeInt(u32, buf[p..][0..4], age_add, .big);
+            p += 4;
+            buf[p] = @intCast(nonce.len);
+            p += 1;
+            @memcpy(buf[p..][0..nonce.len], nonce);
+            p += nonce.len;
+            std.mem.writeInt(u16, buf[p..][0..2], @intCast(ticket.len), .big);
+            p += 2;
+            @memcpy(buf[p..][0..ticket.len], ticket);
+            p += ticket.len;
+            std.mem.writeInt(u16, buf[p..][0..2], 8, .big);
+            p += 2;
+            std.mem.writeInt(u16, buf[p..][0..2], 0x002a, .big);
+            p += 2;
+            std.mem.writeInt(u16, buf[p..][0..2], 4, .big);
+            p += 2;
+            std.mem.writeInt(u32, buf[p..][0..4], early, .big);
+            p += 4;
+            return p;
+        }
+    };
+
+    const nonce = [_]u8{ 0x01, 0x02, 0x03 };
+    const ticket = "ticket-abc";
+    var msg: [128]u8 = undefined;
+    const msg_len = TicketBuilder.build(&msg, ticket, &nonce, 0x12345678, 3600, 4096);
+
+    // 分片投递：先给 3 字节（不足握手头），再给剩余部分。
+    try client.processPostHandshakeCrypto(msg[0..3]);
+    try testing.expect(!client.hasUsableTicket());
+    try client.processPostHandshakeCrypto(msg[3..msg_len]);
+    try testing.expect(client.hasUsableTicket());
+
+    const st = client.session_ticket.?;
+    try testing.expectEqualStrings(ticket, st.identity[0..st.identity_len]);
+    try testing.expectEqual(@as(u32, 0x12345678), st.age_add);
+    try testing.expectEqual(@as(u32, 3600), st.lifetime_sec);
+    try testing.expectEqual(@as(u32, 4096), st.max_early_data);
+    const expected_psk = tls.hkdfExpandLabel(HkdfSha256, client.resumption_master_secret, "resumption", &nonce, 32);
+    try testing.expectEqualSlices(u8, &expected_psk, &st.psk);
+
+    // 新票据覆盖旧票据；第二个分片边界落在消息中间。
+    var msg2: [128]u8 = undefined;
+    const msg2_len = TicketBuilder.build(&msg2, "ticket-new", &nonce, 7, 7200, 0);
+    try client.processPostHandshakeCrypto(msg2[0 .. msg2_len - 4]);
+    try testing.expectEqualStrings(ticket, client.session_ticket.?.identity[0..client.session_ticket.?.identity_len]);
+    try client.processPostHandshakeCrypto(msg2[msg2_len - 4 .. msg2_len]);
+    try testing.expectEqualStrings("ticket-new", client.session_ticket.?.identity[0..client.session_ticket.?.identity_len]);
+    try testing.expectEqual(@as(u32, 0), client.session_ticket.?.max_early_data);
 }

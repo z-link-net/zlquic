@@ -397,6 +397,7 @@ pub const Session = struct {
     server_name: []const u8 = "",
     exchanges: std.ArrayListUnmanaged(*Exchange) = .empty,
     idle_since_ns: u64 = 0,
+    ticket_synced_seq: u32 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -407,6 +408,21 @@ pub const Session = struct {
         ca_file: ?[]const u8,
         client_auth: ?client_tls_mod.ClientAuth,
         now_ns: u64,
+    ) !*Session {
+        return initWithTicket(allocator, ip4, port, server_name, verify_tls, ca_file, client_auth, now_ns, null);
+    }
+
+    /// 使用调用方缓存的会话票据发起握手（命中则走 PSK 恢复）。
+    pub fn initWithTicket(
+        allocator: std.mem.Allocator,
+        ip4: u32,
+        port: u16,
+        server_name: []const u8,
+        verify_tls: bool,
+        ca_file: ?[]const u8,
+        client_auth: ?client_tls_mod.ClientAuth,
+        now_ns: u64,
+        initial_ticket: ?client_tls_mod.SessionTicket,
     ) !*Session {
         const self = try allocator.create(Session);
         errdefer allocator.destroy(self);
@@ -421,6 +437,7 @@ pub const Session = struct {
             .server_name = server_name,
         };
         self.tls.client_auth = client_auth;
+        self.tls.session_ticket = initial_ticket;
 
         const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
         if (linux.errno(rc) != .SUCCESS) return error.SocketCreateFailed;
@@ -472,6 +489,16 @@ pub const Session = struct {
         try self.conn.?.submitCryptoData(.initial, ch_buf[0..ch_len]);
         self.conn.?.postTxFlush();
         return self;
+    }
+
+    /// 有新票据时返回副本（每次票据更新仅返回一次），供 worker 缓存复用。
+    pub fn pollTicket(self: *Session) ?client_tls_mod.SessionTicket {
+        if (!self.tls.resumption_ready) return null;
+        const seq = self.tls.ticket_seq;
+        if (seq == self.ticket_synced_seq) return null;
+        const t = self.tls.session_ticket orelse return null;
+        self.ticket_synced_seq = seq;
+        return t;
     }
 
     pub fn matches(self: *const Session, ip4: u32, port: u16, server_name: []const u8) bool {
@@ -801,7 +828,10 @@ pub const Session = struct {
                 );
             },
             .application => {
-                // 后握手 CRYPTO（NewSessionTicket 等）暂存；会话恢复后续接入。
+                // 后握手 CRYPTO（NewSessionTicket 等）：解析并缓存票据，失败不杀连接。
+                self.tls.processPostHandshakeCrypto(data) catch |err| {
+                    std.log.debug("post-handshake crypto ignored: {}", .{err});
+                };
                 self.post_handshake_crypto_seen = true;
             },
         }
