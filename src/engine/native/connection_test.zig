@@ -1337,6 +1337,7 @@ const H3PushFake = struct {
     peer_max_push_id: ?u64 = 16,
     next_push_id: u64 = 0,
     next_server_uni_id: i64 = 7,
+    max_streams_remote_uni: u64 = 100,
     stream_ids: std.ArrayListUnmanaged(i64) = .empty,
     payloads: std.ArrayListUnmanaged([]u8) = .empty,
     stream_priorities: std.AutoHashMapUnmanaged(i64, http3_server.PriorityField) = .empty,
@@ -1397,6 +1398,12 @@ test "native: H3 push promise respects MAX_PUSH_ID and 64 KiB body cap" {
     short_packet.executeH3PushPromises(&fake, &req, &paths, &lens, 1, &promises);
     try std.testing.expectEqual(@as(usize, 1), fake.stream_ids.items.len);
     try std.testing.expectEqual(before, promises.items.len);
+
+    // 对端 server-uni 流额度不足：next_server_uni_id=11 → stream index 2。
+    fake.peer_max_push_id = 16;
+    fake.max_streams_remote_uni = 2;
+    short_packet.executeH3PushPromises(&fake, &req, &paths, &lens, 1, &promises);
+    try std.testing.expectEqual(@as(usize, 1), fake.stream_ids.items.len);
 }
 
 test "native: H3 priority ordering uses urgency then incremental" {

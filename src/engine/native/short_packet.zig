@@ -497,6 +497,7 @@ pub fn executeH3PushPromises(
     for (0..count) |pi| {
         if (self.next_push_id > max_push) return;
         if (self.next_server_uni_id > (1 << 62) - 1) return;
+        if (@as(u64, @intCast(@divTrunc(self.next_server_uni_id, 4))) >= self.max_streams_remote_uni) return;
         const ppath = paths[pi][0..lens[pi]];
         var preq = http3_server.Request{
             .method = "GET",
