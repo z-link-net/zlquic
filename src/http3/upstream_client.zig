@@ -486,6 +486,9 @@ pub const Session = struct {
         const tp_bytes = try transport_params.encodeClient(&tp_buf, .{}, scid);
         var ch_buf: [4096]u8 = undefined; // allow-hardcoded: ClientHello 缓冲
         const ch_len = try self.tls.buildClientHello(&ch_buf, server_name, tp_bytes);
+        if (self.tls.early_data_offered) {
+            try self.conn.?.installEarlyKeys(self.tls.early_tx.key, self.tls.early_tx.iv, self.tls.early_tx.hp);
+        }
         try self.conn.?.submitCryptoData(.initial, ch_buf[0..ch_len]);
         self.conn.?.postTxFlush();
         return self;

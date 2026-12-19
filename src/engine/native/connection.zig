@@ -129,6 +129,8 @@ pub const NativeConnection = struct {
     app_space: PnSpace = .{},
     /// 0-RTT 接收密钥（服务端接受 early data 时安装；与 1-RTT 共用应用 PN 空间）。
     zero_rtt_rx: LevelCrypto = .{},
+    /// 0-RTT 发送密钥（客户端持有可用票据并协商 early_data 时安装）。
+    zero_rtt_tx: LevelCrypto = .{},
     early_data_accepted: bool = false,
     app_key_update: ?key_update.KeyUpdate = null,
     old_key_deadline: ?u64 = null,
@@ -450,6 +452,7 @@ pub const NativeConnection = struct {
         self.handshake_space.deinit(self.crypto_prov);
         self.app_space.deinit(self.crypto_prov);
         self.zero_rtt_rx.deinit(self.crypto_prov);
+        self.zero_rtt_tx.deinit(self.crypto_prov);
         if (self.app_key_update) |*ku| ku.deinit();
 
         if (self.tls_flight) |*flight| {
@@ -515,6 +518,8 @@ pub const NativeConnection = struct {
     pub const reservePendingTxSlot = @import("connection_tx.zig").reservePendingTxSlot;
     pub const rollbackPendingTxSlot = @import("connection_tx.zig").rollbackPendingTxSlot;
     pub const appKeysReady = @import("connection_tx.zig").appKeysReady;
+    pub const installEarlyKeys = @import("connection_tx.zig").installEarlyKeys;
+    pub const earlyDataReady = @import("connection_tx.zig").earlyDataReady;
     pub const countQueued = @import("connection_tx.zig").countQueued;
     pub const reserveSpace = @import("connection_tx.zig").reserveSpace;
     pub const reserveSpaceFor = @import("connection_tx.zig").reserveSpaceFor;

@@ -112,6 +112,24 @@ pub fn appKeysReady(self: anytype) bool {
     return self.app_key_update != null or self.app_space.crypto_keys.tx_aead != null;
 }
 
+/// 客户端安装 0-RTT 发送密钥（由 TLS 0-RTT early traffic secret 派生）。
+pub fn installEarlyKeys(self: anytype, key: [16]u8, iv: [12]u8, hp: [16]u8) !void {
+    if (self.is_server) return error.StreamDirectionViolation;
+    if (self.zero_rtt_tx.tx_aead != null) self.zero_rtt_tx.deinit(self.crypto_prov);
+    self.zero_rtt_tx.tx_aead = try self.crypto_prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    errdefer {
+        if (self.zero_rtt_tx.tx_aead) |a| self.crypto_prov.aeadDestroy(a);
+        self.zero_rtt_tx.tx_aead = null;
+    }
+    self.zero_rtt_tx.tx_hp = try self.crypto_prov.hpCreate(&hp);
+    @memcpy(&self.zero_rtt_tx.tx_iv, &iv);
+}
+
+/// 客户端是否具备发送 0-RTT 的密钥。
+pub fn earlyDataReady(self: anytype) bool {
+    return !self.is_server and self.zero_rtt_tx.tx_aead != null and self.zero_rtt_tx.tx_hp != null;
+}
+
 pub fn countQueued(self: anytype, space: TxSpace) usize {
     var count: usize = 0;
     for (0..self.gate.tx_count) |i| {

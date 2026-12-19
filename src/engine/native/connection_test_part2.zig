@@ -917,3 +917,27 @@ test "connection: client delivers 1-RTT CRYPTO to application callback" {
     try conn.processAppPayload(payload[0..plen], false, false);
     try testing.expectEqual(@as(usize, 0), grab.len);
 }
+
+test "connection: client installs 0-RTT early keys and reports readiness" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.initClient(
+        testing.allocator,
+        ConnectionId.init("clientE"),
+        ConnectionId.init("origE"),
+        .{ .ip = 0x7f000001, .port = 443 },
+        provider.provider(),
+        null,
+        1,
+        .cubic,
+    );
+    defer conn.deinit();
+    try testing.expect(!conn.earlyDataReady());
+    try conn.installEarlyKeys([_]u8{0x21} ** 16, [_]u8{0x22} ** 12, [_]u8{0x23} ** 16);
+    try testing.expect(conn.earlyDataReady());
+
+    // 服务端角色不得安装客户端 0-RTT 发送密钥。
+    const server = try testStreamConnection(testing.allocator, provider.provider());
+    defer server.deinit();
+    try testing.expectError(error.StreamDirectionViolation, server.installEarlyKeys([_]u8{1} ** 16, [_]u8{2} ** 12, [_]u8{3} ** 16));
+}
