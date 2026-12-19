@@ -536,7 +536,10 @@ pub const Session = struct {
         try self.exchanges.append(self.allocator, ex);
         self.idle_since_ns = 0;
         if (self.handshake_done and self.ctrl_sent) {
-            self.startExchange(ex) catch |err| ex.setError(err);
+            self.startExchange(ex) catch |err| switch (err) {
+                error.WouldBlock => {},
+                else => ex.setError(err),
+            };
         }
         return ex;
     }
@@ -631,6 +634,15 @@ pub const Session = struct {
         return null;
     }
 
+    fn flushPendingTx(self: *Session, conn: *NativeConnection, now_ns: u64) void {
+        while (conn.peekPendingTx()) |pkt| {
+            const sent = linux.sendto(self.fd, pkt.data[0..pkt.len].ptr, pkt.len, 0, null, 0);
+            if (linux.errno(sent) != .SUCCESS) break;
+            conn.consumePendingTxAt(now_ns);
+        }
+        conn.postTxFlush();
+    }
+
     /// 每轮驱动：超时检查、握手后开流、重传定时器、发送待发数据报、收包。
     pub fn service(self: *Session, now_ns: u64) void {
         if (self.closed) {
@@ -641,12 +653,7 @@ pub const Session = struct {
         if (conn.recoveryDeadline()) |deadline| {
             if (now_ns >= deadline) conn.handleTimeout(now_ns);
         }
-        while (conn.peekPendingTx()) |pkt| {
-            const sent = linux.sendto(self.fd, pkt.data[0..pkt.len].ptr, pkt.len, 0, null, 0);
-            if (linux.errno(sent) != .SUCCESS) break;
-            conn.consumePendingTxAt(now_ns);
-        }
-        conn.postTxFlush();
+        self.flushPendingTx(conn, now_ns);
 
         // 响应暂存超过上限时暂停收包，等待调用方消费事件（QUIC 流控/重传兜底）。
         if (!self.hasBackpressure()) {
@@ -678,6 +685,8 @@ pub const Session = struct {
             self.failAll(error.ConnectionClosed);
             return;
         }
+        // 先排空握手/ACK 队列，避免紧接着的控制流与请求撞上 MAX_PENDING_TX 上限。
+        self.flushPendingTx(conn, now_ns);
         if ((self.handshake_done or self.canSendEarly()) and !self.ctrl_sent) {
             self.startControlStreams() catch |err| {
                 self.markClosed(err);
@@ -692,7 +701,10 @@ pub const Session = struct {
                 continue;
             }
             if (!ex.started and (self.handshake_done or self.canSendEarly()) and self.ctrl_sent) {
-                self.startExchange(ex) catch |err| ex.setError(err);
+                self.startExchange(ex) catch |err| switch (err) {
+                    error.WouldBlock => {}, // 队列暂满：下轮重试，不把请求判死
+                    else => ex.setError(err),
+                };
             }
             if (ex.started and ex.isTunnel() and
                 (ex.pendingTunnelOut() > 0 or (ex.tunnel_end_req and !ex.tunnel_end_sent)))
