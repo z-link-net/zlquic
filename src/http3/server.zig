@@ -11,6 +11,9 @@ pub const SettingId = @import("server_frames.zig").SettingId;
 pub const Setting = @import("server_frames.zig").Setting;
 pub const SETTINGS_MAX_HEADER_LIST_SIZE = @import("server_frames.zig").SETTINGS_MAX_HEADER_LIST_SIZE;
 pub const MAX_FRAME_PAYLOAD = @import("server_frames.zig").MAX_FRAME_PAYLOAD;
+
+/// RFC 9218 / 控制流映射表硬上限，防止对端无限 PRIORITY_UPDATE 造成内存耗尽。
+pub const max_priority_entries: usize = 1024;
 pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY = @import("server_frames.zig").SETTINGS_QPACK_MAX_TABLE_CAPACITY;
 pub const SETTINGS_QPACK_BLOCKED_STREAMS = @import("server_frames.zig").SETTINGS_QPACK_BLOCKED_STREAMS;
 pub const encodeVarInt = @import("server_frames.zig").encodeVarInt;
@@ -353,33 +356,37 @@ pub fn encodeTrailers(
 }
 
 inline fn isValidHeaderValue(val: []const u8) bool {
-    var i: usize = 0;
-    while (i + 16 <= val.len) : (i += 16) {
-        const chunk: @Vector(16, u8) = val[i..][0..16].*;
-        const has_zero = chunk == @as(@Vector(16, u8), @splat(0));
-        const has_cr = chunk == @as(@Vector(16, u8), @splat('\r'));
-        const has_lf = chunk == @as(@Vector(16, u8), @splat('\n'));
-        if (@reduce(.Or, has_zero | has_cr | has_lf)) return false;
+    for (val) |ch| {
+        if (ch == 0x7f) return false;
+        if (ch < 0x20 and ch != '\t') return false;
     }
-    if (i + 8 <= val.len) {
-        const chunk8: @Vector(8, u8) = val[i..][0..8].*;
-        const has_zero8 = chunk8 == @as(@Vector(8, u8), @splat(0));
-        const has_cr8 = chunk8 == @as(@Vector(8, u8), @splat('\r'));
-        const has_lf8 = chunk8 == @as(@Vector(8, u8), @splat('\n'));
-        if (@reduce(.Or, has_zero8 | has_cr8 | has_lf8)) return false;
-        i += 8;
+    return true;
+}
+
+inline fn isPseudoToken(v: []const u8) bool {
+    if (v.len == 0) return false;
+    for (v) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or switch (ch) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+        if (!ok) return false;
     }
-    if (i + 4 <= val.len) {
-        const chunk4: @Vector(4, u8) = val[i..][0..4].*;
-        const has_zero4 = chunk4 == @as(@Vector(4, u8), @splat(0));
-        const has_cr4 = chunk4 == @as(@Vector(4, u8), @splat('\r'));
-        const has_lf4 = chunk4 == @as(@Vector(4, u8), @splat('\n'));
-        if (@reduce(.Or, has_zero4 | has_cr4 | has_lf4)) return false;
-        i += 4;
+    return true;
+}
+
+inline fn isValidPathValue(v: []const u8) bool {
+    if (v.len == 0 or v[0] != '/') return false;
+    for (v) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return false;
     }
-    while (i < val.len) : (i += 1) {
-        const ch = val[i];
-        if (ch == 0 or ch == '\r' or ch == '\n') return false;
+    return true;
+}
+
+inline fn isValidPseudoValue(v: []const u8) bool {
+    if (v.len == 0) return false;
+    for (v) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return false;
     }
     return true;
 }
@@ -431,27 +438,27 @@ fn scanFirstHeaders(req: *Request, scan: *HeaderScan) !void {
             if (regular_header_seen) return error.InvalidMessage;
             if (std.mem.eql(u8, h.name, ":path")) {
                 if (scan.has_path) return error.InvalidMessage;
-                if (!std.mem.eql(u8, h.value, "/") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
+                if (!isValidPathValue(h.value)) return error.InvalidMessage;
                 req.path = h.value;
                 scan.has_path = true;
             } else if (std.mem.eql(u8, h.name, ":method")) {
                 if (scan.has_method) return error.InvalidMessage;
-                if (!std.mem.eql(u8, h.value, "GET") and !std.mem.eql(u8, h.value, "POST") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
+                if (!isPseudoToken(h.value)) return error.InvalidMessage;
                 req.method = h.value;
                 scan.has_method = true;
             } else if (std.mem.eql(u8, h.name, ":scheme")) {
                 if (scan.has_scheme) return error.InvalidMessage;
-                if (!std.mem.eql(u8, h.value, "https") and !std.mem.eql(u8, h.value, "http") and !isValidHeaderValue(h.value)) return error.InvalidMessage;
+                if (!isPseudoToken(h.value)) return error.InvalidMessage;
                 req.scheme = h.value;
                 scan.has_scheme = true;
             } else if (std.mem.eql(u8, h.name, ":authority")) {
                 if (scan.has_authority) return error.InvalidMessage;
-                if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
+                if (h.value.len > 0 and !isValidPseudoValue(h.value)) return error.InvalidMessage;
                 req.authority = h.value;
                 scan.has_authority = true;
             } else if (std.mem.eql(u8, h.name, ":protocol")) {
                 if (scan.has_protocol) return error.InvalidMessage;
-                if (!isValidHeaderValue(h.value)) return error.InvalidMessage;
+                if (!isPseudoToken(h.value)) return error.InvalidMessage;
                 req.protocol = h.value;
                 scan.has_protocol = true;
             } else {
@@ -526,7 +533,15 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                 if (dst.items.len > MAX_HEADER_COUNT) return error.TooManyHeaders;
 
                 if (headers_seen) {
-                    trailers_seen = true; // trailers 不含伪头部，不再扫描
+                    // trailers 不含伪头部，且需满足普通头字段约束。
+                    for (dst.items) |th| {
+                        if (th.name.len == 0 or th.name[0] == ':' or !isLowerAsciiName(th.name) or !isValidHeaderValue(th.value)) return error.InvalidMessage;
+                        if (std.mem.eql(u8, th.name, "connection") or std.mem.eql(u8, th.name, "proxy-connection") or
+                            std.mem.eql(u8, th.name, "keep-alive") or std.mem.eql(u8, th.name, "transfer-encoding") or
+                            std.mem.eql(u8, th.name, "upgrade")) return error.InvalidMessage;
+                        if (std.mem.eql(u8, th.name, "te") and !std.ascii.eqlIgnoreCase(th.value, "trailers")) return error.InvalidMessage;
+                    }
+                    trailers_seen = true;
                 } else {
                     req.head_len = frame.read_len;
                     try scanFirstHeaders(&req, &scan);

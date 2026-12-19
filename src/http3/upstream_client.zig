@@ -40,6 +40,48 @@ pub const max_tunnel_out_buffered: usize = 1 << 20;
 /// 单次隧道 DATA 帧载荷上限。
 const max_tunnel_data_chunk: usize = 1 << 14;
 
+fn validH3HeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |ch| {
+        if (ch >= 'A' and ch <= 'Z') return false;
+        const ok = std.ascii.isAlphanumeric(ch) or switch (ch) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn validH3HeaderValue(value: []const u8) bool {
+    for (value) |ch| {
+        if (ch == 0x7f) return false;
+        if (ch < 0x20 and ch != '\t') return false;
+    }
+    return true;
+}
+
+fn validateH3ResponseHeaders(headers: []const qpack.Header, allow_pseudo: bool) !u16 {
+    var status: u16 = 0;
+    var seen_status = false;
+    for (headers) |h| {
+        if (h.name.len == 0) return error.InvalidHeaderField;
+        if (h.name[0] == ':') {
+            if (!allow_pseudo or !std.mem.eql(u8, h.name, ":status") or seen_status) return error.InvalidHeaderField;
+            if (h.value.len != 3) return error.InvalidStatusCode;
+            for (h.value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidStatusCode;
+            status = std.fmt.parseInt(u16, h.value, 10) catch return error.InvalidStatusCode;
+            seen_status = true;
+            continue;
+        }
+        if (!validH3HeaderName(h.name) or !validH3HeaderValue(h.value)) return error.InvalidHeaderField;
+        if (std.mem.eql(u8, h.name, "connection") or std.mem.eql(u8, h.name, "proxy-connection") or
+            std.mem.eql(u8, h.name, "keep-alive") or std.mem.eql(u8, h.name, "transfer-encoding") or
+            std.mem.eql(u8, h.name, "upgrade")) return error.InvalidHeaderField;
+    }
+    return status;
+}
+
 pub const Request = struct {
     method: []const u8 = "GET",
     path: []const u8 = "/",
@@ -294,11 +336,11 @@ pub const Exchange = struct {
                 self.setError(err);
                 return;
             };
-            for (resp.headers.items) |h| {
-                if (std.mem.eql(u8, h.name, ":status")) {
-                    resp.status = std.fmt.parseInt(u16, h.value, 10) catch 0;
-                }
-            }
+            resp.status = validateH3ResponseHeaders(resp.headers.items, true) catch |err| {
+                resp.deinit(self.allocator);
+                self.setError(err);
+                return;
+            };
             // RFC 9220：2xx 响应表示隧道建立，此后按长连接处理，不再受请求超时限制。
             if (self.isTunnel() and resp.status >= 200 and resp.status < 300) self.deadline_ns = 0;
             self.headers_event = resp;
@@ -309,6 +351,11 @@ pub const Exchange = struct {
         if (!self.trailers_seen) {
             var tr: h3.ClientResponse = .{};
             qpack.decodeHeaders(self.headers_buf.items, &tr.trailers, &tr.allocated_strings, self.allocator) catch |err| {
+                tr.deinit(self.allocator);
+                self.setError(err);
+                return;
+            };
+            _ = validateH3ResponseHeaders(tr.trailers.items, false) catch |err| {
                 tr.deinit(self.allocator);
                 self.setError(err);
                 return;

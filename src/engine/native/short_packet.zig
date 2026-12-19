@@ -517,9 +517,13 @@ pub fn executeH3PushPromises(
         if (pres.body.len > max_h3_push_body_bytes) continue;
         const push_id = self.next_push_id;
         const push_stream_id = self.next_server_uni_id;
-        self.push_stream_ids.put(self.allocator, push_id, push_stream_id) catch return;
-        if (self.push_priorities.get(push_id)) |pf| {
-            self.stream_priorities.put(self.allocator, push_stream_id, pf) catch return;
+        if (self.push_stream_ids.get(push_id) != null or self.push_stream_ids.count() < http3_server.max_priority_entries) {
+            self.push_stream_ids.put(self.allocator, push_id, push_stream_id) catch return;
+            if (self.push_priorities.get(push_id)) |pf| {
+                if (self.stream_priorities.get(push_stream_id) != null or self.stream_priorities.count() < http3_server.max_priority_entries) {
+                    self.stream_priorities.put(self.allocator, push_stream_id, pf) catch return;
+                }
+            }
         }
 
         // 1) 推送流字节：StreamType.PUSH + push_id + 响应 HEADERS/DATA。
@@ -881,14 +885,23 @@ fn finishPeerControlFrame(self: anytype, frame_type: u64, payload: []const u8) v
         if (pf.element_id > std.math.maxInt(i64)) return;
         const sid: i64 = @intCast(pf.element_id);
         if ((sid & 3) != 0) return; // 仅客户端双向请求流
+        if (self.stream_priorities.get(sid) == null and self.stream_priorities.count() >= http3_server.max_priority_entries) {
+            self.stream_priorities.clearAndFree(self.allocator);
+        }
         self.stream_priorities.put(self.allocator, sid, pf) catch return;
         return;
     }
     if (frame_type == http3_server.FrameType.PRIORITY_UPDATE_PUSH) {
         // RFC 9218：push_id 维度优先级；已创建推送流时同步到发送调度键。
         const pf = http3_server.parsePriorityUpdate(payload) catch return;
+        if (self.push_priorities.get(pf.element_id) == null and self.push_priorities.count() >= http3_server.max_priority_entries) {
+            self.push_priorities.clearAndFree(self.allocator);
+        }
         self.push_priorities.put(self.allocator, pf.element_id, pf) catch return;
         if (self.push_stream_ids.get(pf.element_id)) |sid| {
+            if (self.stream_priorities.get(sid) == null and self.stream_priorities.count() >= http3_server.max_priority_entries) {
+                self.stream_priorities.clearAndFree(self.allocator);
+            }
             self.stream_priorities.put(self.allocator, sid, pf) catch return;
         }
     }

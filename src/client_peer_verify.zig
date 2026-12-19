@@ -146,11 +146,8 @@ pub fn verifyClient(
     const now_sec: i64 = @intCast(@divTrunc(now.nanoseconds, 1_000_000_000));
     var bundle: Certificate.Bundle = .empty;
     defer bundle.deinit(allocator);
-    if (ca_file) |path| {
-        try bundle.addCertsFromFilePath(allocator, io, now, std.Io.Dir.cwd(), path);
-    } else {
-        try bundle.rescan(allocator, io, now);
-    }
+    const path = ca_file orelse return error.ClientCaFileMissing;
+    try bundle.addCertsFromFilePath(allocator, io, now, std.Io.Dir.cwd(), path);
 
     const leaf_cert: Certificate = .{ .buffer = certs[0], .index = 0 };
     const leaf = try leaf_cert.parse();

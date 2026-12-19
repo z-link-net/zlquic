@@ -183,8 +183,13 @@ pub fn executePushPromises(
         };
         qc.markStreamTxPending(push_stream_id);
 
-        ctx.push_stream_ids.put(allocator, push_id, push_stream_id) catch return;
+        if (ctx.push_stream_ids.get(push_id) != null or ctx.push_stream_ids.count() < http3_server.max_priority_entries) {
+            ctx.push_stream_ids.put(allocator, push_id, push_stream_id) catch return;
+        }
         if (ctx.push_priorities.get(push_id)) |pf| {
+            if (ctx.stream_priorities.get(push_stream_id) == null and ctx.stream_priorities.count() >= http3_server.max_priority_entries) {
+                ctx.stream_priorities.clearAndFree(allocator);
+            }
             ctx.stream_priorities.put(allocator, push_stream_id, pf) catch {
                 return;
             };
@@ -221,13 +226,23 @@ fn applyPeerControlFrame(ctx: anytype, stream_id: i64, frame_type: u64, payload:
             if (pf.element_id > std.math.maxInt(i64)) return true;
             const sid: i64 = @intCast(pf.element_id);
             if ((sid & 3) != 0) return true;
+            if (ctx.stream_priorities.get(sid) == null and ctx.stream_priorities.count() >= http3_server.max_priority_entries) {
+                ctx.stream_priorities.clearAndFree(ctx.engine.allocator);
+            }
             ctx.stream_priorities.put(ctx.engine.allocator, sid, pf) catch return true;
             return true;
         },
+        http3_server.FrameType.DATA, http3_server.FrameType.HEADERS => return false,
         http3_server.FrameType.PRIORITY_UPDATE_PUSH => {
             const pf = http3_server.parsePriorityUpdate(payload) catch return true;
+            if (ctx.push_priorities.get(pf.element_id) == null and ctx.push_priorities.count() >= http3_server.max_priority_entries) {
+                ctx.push_priorities.clearAndFree(ctx.engine.allocator);
+            }
             ctx.push_priorities.put(ctx.engine.allocator, pf.element_id, pf) catch return true;
             if (ctx.push_stream_ids.get(pf.element_id)) |sid| {
+                if (ctx.stream_priorities.get(sid) == null and ctx.stream_priorities.count() >= http3_server.max_priority_entries) {
+                    ctx.stream_priorities.clearAndFree(ctx.engine.allocator);
+                }
                 ctx.stream_priorities.put(ctx.engine.allocator, sid, pf) catch return true;
             }
             return true;
@@ -240,6 +255,7 @@ fn markControlMalformed(ctx: anytype, stream: *Stream, stream_id: i64) void {
     ctx.engine.peer_log.h3_peer_ctrl_malformed.log(.warn, "[H3_PEER_CTRL_MALFORMED] stream_id={} rx_len={}", .{ stream_id, stream.getRxData().len });
     stream.h3_drop_rx = true;
     stream.discardRx();
+    if (comptime @hasField(@TypeOf(ctx.*), "h3_control_error")) ctx.h3_control_error = true;
 }
 
 /// 增量消费对端控制流：首帧必须是 SETTINGS，后续消费 MAX_PUSH_ID 与

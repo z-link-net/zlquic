@@ -117,6 +117,7 @@ pub const ConnectionContext = struct {
     /// 对端控制流增量解析状态（SETTINGS 之后的 MAX_PUSH_ID / PRIORITY_UPDATE）。
     peer_ctrl_stream_id: ?i64 = null,
     peer_ctrl_type_consumed: bool = false,
+    h3_control_error: bool = false,
     peer_max_push_id: ?u64 = null,
     next_push_id: u64 = 0,
     stream_priorities: h3_support.StreamPriorityMap = .{},

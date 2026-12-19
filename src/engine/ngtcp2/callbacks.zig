@@ -346,6 +346,10 @@ pub fn streamResetCallback(
     _ = app_error_code;
     if (user_data == null) return 0;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
+    if (ctx.peer_ctrl_stream_id != null and ctx.peer_ctrl_stream_id.? == stream_id) {
+        ctx.h3_control_error = true;
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     if (ctx.quic_conn) |qc| {
         const s: ?*Stream = if (stream_user_data) |sud|
             @ptrCast(@alignCast(sud))
@@ -376,6 +380,20 @@ pub fn streamCloseCallback(
     _ = app_error_code;
     if (user_data == null) return 0;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
+    _ = ctx.stream_priorities.remove(stream_id);
+    while (true) {
+        var stale_push_id: ?u64 = null;
+        var push_it = ctx.push_stream_ids.iterator();
+        while (push_it.next()) |entry| {
+            if (entry.value_ptr.* == stream_id) {
+                stale_push_id = entry.key_ptr.*;
+                break;
+            }
+        }
+        const pid = stale_push_id orelse break;
+        _ = ctx.push_stream_ids.remove(pid);
+        _ = ctx.push_priorities.remove(pid);
+    }
     if (ctx.quic_conn) |qc| {
         const s: ?*Stream = if (stream_user_data) |sud|
             @ptrCast(@alignCast(sud))
@@ -463,6 +481,7 @@ pub fn recvStreamDataCallback(
                             ctx.peer_ctrl_stream_id = stream_id;
                         } else if (ctx.peer_ctrl_stream_id.? != stream_id) {
                             stream.h3_drop_rx = true;
+                            ctx.h3_control_error = true;
                         }
                     } else {
                         stream.h3_drop_rx = true;
@@ -470,12 +489,18 @@ pub fn recvStreamDataCallback(
                 }
                 if (stream.h3_drop_rx) {
                     creditRxFlowControl(conn, datalen, stream_id);
+                    if (ctx.h3_control_error) return c.NGTCP2_ERR_CALLBACK_FAILURE;
                     return 0;
                 }
                 stream.ingestRxDataAtOffset(offset, slice, fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
                 creditRxFlowControl(conn, datalen, stream_id);
                 if (stream.h3_uni_type == 0x00) {
                     h3_support.consumeControlStream(ctx, stream_id, stream);
+                    if (ctx.h3_control_error) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+                    if (fin) {
+                        ctx.h3_control_error = true;
+                        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+                    }
                 }
                 return 0;
             }
@@ -483,6 +508,13 @@ pub fn recvStreamDataCallback(
             creditRxFlowControl(conn, datalen, stream_id);
         } else if (fin) {
             stream.ingestRxDataAtOffset(offset, &[_]u8{}, true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            // RFC 9114 §7.2.7：纯 FIN（无载荷）关闭控制流同样是 H3_CLOSED_CRITICAL_STREAM。
+            if ((stream_id & 0x02) != 0 and
+                (stream.h3_uni_type == 0x00 or (ctx.peer_ctrl_stream_id != null and ctx.peer_ctrl_stream_id.? == stream_id)))
+            {
+                ctx.h3_control_error = true;
+                return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            }
         }
         // L-4: 标记特定流有待解析的 H3 请求数据，避免 processConnectionHttp3Streams 全量遍历
         // 仅对客户端发起的双向流 (stream_id & 0x03 == 0) 标记，过滤控制流/QPACK 流
