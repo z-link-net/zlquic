@@ -7,7 +7,7 @@
 // 或 failed，响应体不再整段缓存（背压时暂停收包，等待调用方消费）。
 // Client 为单请求兼容包装（内部同样复用 Session，聚合成 ClientResponse）。
 // 支持服务端 CertificateRequest 时出示客户端证书（回源 mTLS，凭据由调用方持有）。
-// 限制：仅 IPv4；请求方法暂只支持 GET/HEAD/POST 等已编码 H1 请求集合。
+// 限制：支持 IPv4/IPv6（由调用方给地址族与地址）；请求方法暂只支持 GET/HEAD/POST 等已编码 H1 请求集合。
 // ============================================================================
 const std = @import("std");
 const linux = std.os.linux;
@@ -25,6 +25,7 @@ const NativeConnection = conn_mod.NativeConnection;
 const CryptoLevel = conn_mod.CryptoLevel;
 const ConnectionId = trait.ConnectionId;
 const RemoteAddr = trait.RemoteAddr;
+pub const AddrFamily = trait.AddrFamily;
 
 /// 单流响应暂存上限：超过后 Session 暂停 recvfrom，直到调用方消费事件。
 pub const max_stream_buffered_bytes: usize = 1 << 18;
@@ -392,7 +393,9 @@ pub const Session = struct {
     post_handshake_crypto_seen: bool = false,
     closed: bool = false,
     ctrl_sent: bool = false,
+    remote_family: trait.AddrFamily = .ipv4,
     remote_ip4: u32 = 0,
+    remote_ip6: [16]u8 = [_]u8{0} ** 16,
     remote_port: u16 = 0,
     server_name: []const u8 = "",
     exchanges: std.ArrayListUnmanaged(*Exchange) = .empty,
@@ -424,6 +427,23 @@ pub const Session = struct {
         now_ns: u64,
         initial_ticket: ?client_tls_mod.SessionTicket,
     ) !*Session {
+        return initWithTarget(allocator, .ipv4, ip4, [_]u8{0} ** 16, port, server_name, verify_tls, ca_file, client_auth, now_ns, initial_ticket);
+    }
+
+    /// 指定 IPv4/IPv6 目标地址与可选会话票据。
+    pub fn initWithTarget(
+        allocator: std.mem.Allocator,
+        family: trait.AddrFamily,
+        ip4: u32,
+        ip6: [16]u8,
+        port: u16,
+        server_name: []const u8,
+        verify_tls: bool,
+        ca_file: ?[]const u8,
+        client_auth: ?client_tls_mod.ClientAuth,
+        now_ns: u64,
+        initial_ticket: ?client_tls_mod.SessionTicket,
+    ) !*Session {
         const self = try allocator.create(Session);
         errdefer allocator.destroy(self);
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -432,7 +452,9 @@ pub const Session = struct {
             .io = io,
             .crypto = crypto_provider.DefaultCryptoProvider.init(allocator),
             .tls = try client_tls_mod.QuicClientTls.init(io, allocator, ca_file, verify_tls),
+            .remote_family = family,
             .remote_ip4 = ip4,
+            .remote_ip6 = ip6,
             .remote_port = port,
             .server_name = server_name,
         };
@@ -440,17 +462,30 @@ pub const Session = struct {
         self.tls.session_ticket = initial_ticket;
         if (initial_ticket) |t| self.tls.enable_early_data = t.max_early_data > 0;
 
-        const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        const af: u16 = if (family == .ipv6) linux.AF.INET6 else linux.AF.INET;
+        const rc = linux.socket(af, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
         if (linux.errno(rc) != .SUCCESS) return error.SocketCreateFailed;
         self.fd = @intCast(rc);
         errdefer self.closeFd();
-        var sin: linux.sockaddr.in = .{
-            .port = std.mem.nativeToBig(u16, port),
-            .addr = std.mem.nativeToBig(u32, ip4),
-            .zero = [_]u8{0} ** 8,
-        };
-        const cr = linux.connect(self.fd, @ptrCast(&sin), @sizeOf(linux.sockaddr.in));
-        if (linux.errno(cr) != .SUCCESS) return error.SocketConnectFailed;
+        if (family == .ipv6) {
+            var sin6 = std.posix.sockaddr.in6{
+                .family = std.posix.AF.INET6,
+                .port = std.mem.nativeToBig(u16, port),
+                .flowinfo = 0,
+                .addr = ip6,
+                .scope_id = 0,
+            };
+            const cr = linux.connect(self.fd, @ptrCast(&sin6), @sizeOf(std.posix.sockaddr.in6));
+            if (linux.errno(cr) != .SUCCESS) return error.SocketConnectFailed;
+        } else {
+            var sin: linux.sockaddr.in = .{
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = std.mem.nativeToBig(u32, ip4),
+                .zero = [_]u8{0} ** 8,
+            };
+            const cr = linux.connect(self.fd, @ptrCast(&sin), @sizeOf(linux.sockaddr.in));
+            if (linux.errno(cr) != .SUCCESS) return error.SocketConnectFailed;
+        }
 
         var dcid_bytes: [8]u8 = undefined;
         var scid_bytes: [8]u8 = undefined;
@@ -466,7 +501,7 @@ pub const Session = struct {
             allocator,
             scid,
             dcid,
-            RemoteAddr{ .ip = ip4, .port = port, .family = .ipv4 },
+            RemoteAddr{ .ip = ip4, .ip6 = ip6, .port = port, .family = family },
             self.crypto.provider(),
             .{
                 .ctx = self,
@@ -511,7 +546,16 @@ pub const Session = struct {
     }
 
     pub fn matches(self: *const Session, ip4: u32, port: u16, server_name: []const u8) bool {
-        return self.remote_ip4 == ip4 and self.remote_port == port and std.mem.eql(u8, self.server_name, server_name);
+        return self.remote_family == .ipv4 and self.remote_ip4 == ip4 and self.remote_port == port and std.mem.eql(u8, self.server_name, server_name);
+    }
+
+    /// 按地址族 + 地址 + 端口 + SNI 匹配会话。
+    pub fn matchesTarget(self: *const Session, family: trait.AddrFamily, ip4: u32, ip6: [16]u8, port: u16, server_name: []const u8) bool {
+        if (self.remote_family != family or self.remote_port != port or !std.mem.eql(u8, self.server_name, server_name)) return false;
+        return switch (family) {
+            .ipv4 => self.remote_ip4 == ip4,
+            .ipv6 => std.mem.eql(u8, &self.remote_ip6, &ip6),
+        };
     }
 
     pub fn isClosed(self: *const Session) bool {
@@ -949,7 +993,24 @@ pub const Client = struct {
         now_ns: u64,
         req: Request,
     ) !*Client {
-        const session = try Session.init(allocator, ip4, port, server_name, verify_tls, ca_file, client_auth, now_ns);
+        return initTarget(allocator, .ipv4, ip4, [_]u8{0} ** 16, port, server_name, verify_tls, ca_file, client_auth, timeout_ns, now_ns, req);
+    }
+
+    pub fn initTarget(
+        allocator: std.mem.Allocator,
+        family: trait.AddrFamily,
+        ip4: u32,
+        ip6: [16]u8,
+        port: u16,
+        server_name: []const u8,
+        verify_tls: bool,
+        ca_file: ?[]const u8,
+        client_auth: ?client_tls_mod.ClientAuth,
+        timeout_ns: u64,
+        now_ns: u64,
+        req: Request,
+    ) !*Client {
+        const session = try Session.initWithTarget(allocator, family, ip4, ip6, port, server_name, verify_tls, ca_file, client_auth, now_ns, null);
         errdefer session.destroy();
         const exchange = try session.submit(req, timeout_ns, now_ns);
         errdefer session.releaseExchange(exchange);
