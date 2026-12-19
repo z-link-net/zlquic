@@ -250,9 +250,11 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                                 };
                                 var resp_headers: []const http3_server.Header = &default_headers;
 
+                                var resp_arena = std.heap.ArenaAllocator.init(self.allocator);
+                                defer resp_arena.deinit();
                                 if (self.http3_dispatcher) |disp| {
                                     var resp = http3_server.Response{};
-                                    if (disp.dispatch_fn(disp.ctx, &req, &resp, self.allocator)) {
+                                    if (disp.dispatch_fn(disp.ctx, &req, &resp, resp_arena.allocator())) {
                                         resp_status = resp.status;
                                         resp_body = resp.body;
                                         resp_stable = resp.body_stable;
@@ -507,8 +509,10 @@ pub fn executeH3PushPromises(
             .peer_ip4 = req.peer_ip4,
             .peer_known = req.peer_known,
         };
+        var pres_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer pres_arena.deinit();
         var pres = http3_server.Response{};
-        if (disp.dispatch_fn(disp.ctx, &preq, &pres, self.allocator)) |_| {} else |_| continue;
+        if (disp.dispatch_fn(disp.ctx, &preq, &pres, pres_arena.allocator())) |_| {} else |_| continue;
         if (pres.deferred or pres.tunnel or pres.status != 200) continue;
         if (pres.body.len > max_h3_push_body_bytes) continue;
         const push_id = self.next_push_id;

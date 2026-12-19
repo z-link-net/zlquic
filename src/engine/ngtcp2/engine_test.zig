@@ -208,6 +208,13 @@ fn h3DispatchBoom(ctx: ?*anyopaque, req: *const http3_server.Request, resp: *htt
     return error.InternalError;
 }
 
+fn h3DispatchTunnel(ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, allocator: std.mem.Allocator) anyerror!void {
+    _ = ctx;
+    _ = req;
+    _ = allocator;
+    resp.* = .{ .status = 200, .body = "", .headers = &.{}, .deferred = true, .tunnel = true, .body_stable = true };
+}
+
 test "engine: 路由决策：无 dispatcher 一律 501 并计数，业务方结果原样透传、抛错给 500" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -235,6 +242,14 @@ test "engine: 路由决策：无 dispatcher 一律 501 并计数，业务方结�
     try std.testing.expectEqual(@as(u16, 500), d2.status);
     try std.testing.expectEqualStrings("Internal Server Error", d2.body);
     try std.testing.expectEqual(@as(?anyerror, error.InternalError), d2.dispatch_err);
+
+    // 扩展 CONNECT 隧道与静态正文标记必须透传给流状态机
+    eng.setHttp3Dispatcher(.{ .ctx = null, .dispatch_fn = h3DispatchTunnel });
+    const d3 = eng.decideH3Response(&req, alloc);
+    try std.testing.expectEqual(@as(u16, 200), d3.status);
+    try std.testing.expect(d3.deferred);
+    try std.testing.expect(d3.tunnel);
+    try std.testing.expect(d3.body_stable);
 }
 
 test "engine: V2 offer-then-consume：未 commit 前禁止再入站，commit 后恢复（与 native 对称）" {

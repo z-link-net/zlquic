@@ -15,6 +15,7 @@ const Config = @import("../../config.zig").QuicConfig;
 const engine_mod = @import("engine.zig");
 const ConnectionContext = engine_mod.ConnectionContext;
 const Ngtcp2Engine = engine_mod.Ngtcp2Engine;
+const h3_support = @import("h3_support.zig");
 
 /// PMTUD 探测载荷尺寸表（ngtcp2_settings.pmtud_probes）。必须是文件级常量：
 /// ngtcp2 只在 settings 里保存指针，生命周期短于 conn 的栈数组会悬垂。
@@ -232,6 +233,18 @@ pub fn recvCryptoDataCallback(
         const rv2 = c.ngtcp2_conn_install_tx_handshake_key(conn.?, &tx_aead, &flight.hs_tx_iv, flight.hs_tx_iv.len, &tx_hp);
         if (rv2 != 0) return rv2;
         ctx.handshake_keys_installed = true;
+
+        // 0-RTT：TLS 提供者接受早期数据时安装 0-RTT 接收密钥，ngtcp2 才能解密
+        // 后续 0-RTT 长头报文并回调 recv_stream_data（RFC 9001 §4.6）。
+        if (flight.early_data_accepted) {
+            const early_algo = flight.cipher_suite.aeadAlgorithm();
+            const early_aead = crypto.createAeadCtxAlgo(engine.crypto_provider, flight.early_rx_key[0..flight.cipher_suite.keyLen()], false, early_algo) orelse return c.NGTCP2_ERR_CRYPTO;
+            const early_hp = crypto.createHpCtx(engine.crypto_provider, flight.early_rx_hp[0..flight.cipher_suite.hpKeyLen()]) orelse return c.NGTCP2_ERR_CRYPTO;
+            c.ngtcp2_conn_set_0rtt_crypto_ctx(conn.?, &engine_mod.global_initial_crypto_ctx);
+            const early_rv = c.ngtcp2_conn_install_0rtt_key(conn.?, &early_aead, &flight.early_rx_iv, flight.early_rx_iv.len, &early_hp);
+            if (early_rv != 0) return early_rv;
+            ctx.early_data_accepted = true;
+        }
         flight.secureClear(); // 密钥已安装到 ngtcp2，清零本地副本防止泄露
 
         // 提交 EE + Cert + CV + Finished 到 HANDSHAKE 级 CRYPTO 流
@@ -279,6 +292,15 @@ pub fn recvCryptoDataCallback(
         const rv2 = c.ngtcp2_conn_install_tx_key(conn.?, &secrets.app_tx_secret, ap_sec_len, &tx_aead, &secrets.app_tx_iv, secrets.app_tx_iv.len, &tx_hp);
         if (rv2 != 0) return rv2;
 
+        if (secrets.new_session_ticket.len > 0) {
+            const trv = c.ngtcp2_conn_submit_crypto_data(
+                conn.?,
+                c.NGTCP2_ENCRYPTION_LEVEL_1RTT,
+                secrets.new_session_ticket.ptr,
+                secrets.new_session_ticket.len,
+            );
+            if (trv != 0) return trv;
+        }
         secrets.secureClear(); // 密钥已安装到 ngtcp2，清零本地副本防止泄露
 
         ctx.handshake_complete = true;
@@ -306,6 +328,37 @@ pub fn streamOpenCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*an
         const s = qc.getOrCreateStream(stream_id) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
         if (conn) |c_conn| {
             _ = c.ngtcp2_conn_set_stream_user_data(c_conn, stream_id, s);
+        }
+    }
+    return 0;
+}
+
+pub fn streamResetCallback(
+    conn: ?*c.ngtcp2_conn,
+    stream_id: i64,
+    final_size: u64,
+    app_error_code: u64,
+    user_data: ?*anyopaque,
+    stream_user_data: ?*anyopaque,
+) callconv(.c) c_int {
+    _ = conn;
+    _ = final_size;
+    _ = app_error_code;
+    if (user_data == null) return 0;
+    const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
+    if (ctx.quic_conn) |qc| {
+        const s: ?*Stream = if (stream_user_data) |sud|
+            @ptrCast(@alignCast(sud))
+        else
+            qc.getStream(stream_id);
+        if (s) |st| {
+            st.reset_received = true;
+            st.state = .reset;
+            if (st.h3_tunnel) {
+                st.h3_tunnel = false;
+                st.h3_tun_ended = true;
+                h3_support.notifyTunnelReset(ctx, stream_id);
+            }
         }
     }
     return 0;
@@ -405,8 +458,15 @@ pub fn recvStreamDataCallback(
                         return 0;
                     }
                     stream.h3_uni_type = slice[0];
-                    // 每端只允许一条控制流；SETTINGS 已到手则后续同类流不再解析（RFC 9114 §7.2.4.1）
-                    if (slice[0] != 0x00 or ctx.peer_h3_settings.parsed) stream.h3_drop_rx = true;
+                    if (slice[0] == 0x00) {
+                        if (ctx.peer_ctrl_stream_id == null) {
+                            ctx.peer_ctrl_stream_id = stream_id;
+                        } else if (ctx.peer_ctrl_stream_id.? != stream_id) {
+                            stream.h3_drop_rx = true;
+                        }
+                    } else {
+                        stream.h3_drop_rx = true;
+                    }
                 }
                 if (stream.h3_drop_rx) {
                     creditRxFlowControl(conn, datalen, stream_id);
@@ -414,24 +474,8 @@ pub fn recvStreamDataCallback(
                 }
                 stream.ingestRxDataAtOffset(offset, slice, fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
                 creditRxFlowControl(conn, datalen, stream_id);
-                switch (http3_server.parsePeerControlStream(stream.getRxData(), &ctx.peer_h3_settings)) {
-                    .parsed => {
-                        stream.h3_drop_rx = true;
-                        stream.discardRx();
-                        std.log.debug("[H3_PEER_SETTINGS] qpack_cap={} max_field_section={} max_header_list={}", .{
-                            ctx.peer_h3_settings.qpack_max_table_capacity,
-                            ctx.peer_h3_settings.max_field_section_size,
-                            ctx.peer_h3_settings.max_header_list_size,
-                        });
-                    },
-                    .incomplete => {},
-                    .malformed, .missing_settings, .settings_error, .excessive_load => {
-                        // 对端控制流违例。本端响应路径不依赖对端 SETTINGS，故降级为
-                        // 丢弃 + 记日志，而不是断链（避免畸形帧成为远程 DoS 触发点）。
-                        ctx.engine.peer_log.h3_peer_ctrl_malformed.log(.warn, "[H3_PEER_CTRL_MALFORMED] stream_id={} rx_len={}", .{ stream_id, stream.getRxData().len });
-                        stream.h3_drop_rx = true;
-                        stream.discardRx();
-                    },
+                if (stream.h3_uni_type == 0x00) {
+                    h3_support.consumeControlStream(ctx, stream_id, stream);
                 }
                 return 0;
             }

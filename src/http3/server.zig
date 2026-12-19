@@ -528,6 +528,7 @@ pub fn parseRequest(data: []const u8, allocator: std.mem.Allocator) !Request {
                 if (headers_seen) {
                     trailers_seen = true; // trailers 不含伪头部，不再扫描
                 } else {
+                    req.head_len = frame.read_len;
                     try scanFirstHeaders(&req, &scan);
                     headers_seen = true;
                 }

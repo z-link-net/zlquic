@@ -30,6 +30,7 @@ const Config = @import("../../config.zig").QuicConfig;
 const swallowed = @import("../../swallowed.zig");
 
 const callbacks = @import("callbacks.zig");
+const h3_support = @import("h3_support.zig");
 
 pub var global_initial_crypto_ctx: c.ngtcp2_crypto_ctx = blk: {
     var ctx = std.mem.zeroes(c.ngtcp2_crypto_ctx);
@@ -112,8 +113,16 @@ pub const ConnectionContext = struct {
     last_keepalive_ts: c.ngtcp2_tstamp = 0,
 
     /// 对端 HTTP/3 控制流 SETTINGS 解析结果（RFC 9114 §7.2.4.1）。
-    /// 解析完成后即停止缓存该控制流数据，后续帧本端不消费。
     peer_h3_settings: http3_server.PeerSettings = .{},
+    /// 对端控制流增量解析状态（SETTINGS 之后的 MAX_PUSH_ID / PRIORITY_UPDATE）。
+    peer_ctrl_stream_id: ?i64 = null,
+    peer_ctrl_type_consumed: bool = false,
+    peer_max_push_id: ?u64 = null,
+    next_push_id: u64 = 0,
+    stream_priorities: h3_support.StreamPriorityMap = .{},
+    push_priorities: h3_support.PushPriorityMap = .{},
+    push_stream_ids: h3_support.PushStreamMap = .{},
+    early_data_accepted: bool = false,
     /// 本端 QPACK 编码器/解码器流是否已发起（RFC 9204 §4.2/§4.3：两端各自发起）。
     /// 分开记录：一条成功另一条失败时，下一轮只补失败的那条，避免重复开流。
     qpack_encoder_stream_opened: bool = false,
@@ -134,6 +143,12 @@ pub const ConnectionContext = struct {
     reset_token: [c.NGTCP2_STATELESS_RESET_TOKENLEN]u8 = [_]u8{0} ** c.NGTCP2_STATELESS_RESET_TOKENLEN,
     /// token 是否已登记（决定关连接/路径迁移时是否需要撤销登记）。
     reset_token_registered: bool = false,
+
+    pub fn deinitH3Support(self: *ConnectionContext, allocator: std.mem.Allocator) void {
+        self.stream_priorities.deinit(allocator);
+        self.push_priorities.deinit(allocator);
+        self.push_stream_ids.deinit(allocator);
+    }
 
     pub fn getMonotonicTs(self: *ConnectionContext) c.ngtcp2_tstamp {
         const now = self.engine.getTimestamp();
@@ -321,6 +336,7 @@ pub const Ngtcp2Engine = struct {
         h3_encode_tp: logging.LogThrottle = .{},
         h3_client_hello: logging.LogThrottle = .{},
         h3_peer_ctrl_malformed: logging.LogThrottle = .{},
+        h3_tunnel_malformed: logging.LogThrottle = .{},
         version_unsupported: logging.LogThrottle = .{},
         stateless_reset_recv: logging.LogThrottle = .{},
     };
@@ -446,6 +462,7 @@ pub const Ngtcp2Engine = struct {
         self.callbacks.recv_stream_data = recvStreamDataCallback;
         self.callbacks.stream_open = streamOpenCallback;
         self.callbacks.stream_close = streamCloseCallback;
+        self.callbacks.stream_reset = callbacks.streamResetCallback;
 
         // 连接 ID 管理
         self.callbacks.rand = randCallback;
@@ -630,6 +647,7 @@ pub const Ngtcp2Engine = struct {
             if (ctx.tx_key) |*km| km.secureClear();
             ctx.ch_buf.deinit(self.allocator);
             ctx.client_finished_buf.deinit(self.allocator);
+            ctx.deinitH3Support(self.allocator);
             if (ctx.owned_quic_conn and ctx.quic_conn != null) {
                 ctx.quic_conn.?.deinit();
             }
@@ -823,6 +841,7 @@ pub const Ngtcp2Engine = struct {
             if (ctx.tx_key) |*km| km.secureClear();
             ctx.ch_buf.deinit(self.allocator);
             ctx.client_finished_buf.deinit(self.allocator);
+            ctx.deinitH3Support(self.allocator);
             if (ctx.handshake_state) |st| {
                 if (self.tls_handshake_provider) |prov| {
                     var flight = tp.ServerFlight{
@@ -1120,6 +1139,7 @@ pub const Ngtcp2Engine = struct {
         // 旧实现是"取到第一条有数据的流就立刻产包返回"，N 条并发流 ⇒ N 个数据报，
         // 每包只有 1 个 STREAM 帧：包数、AEAD 开销与 completion 压力被成倍放大。
         if (ctx.quic_conn) |qc| {
+            h3_support.sortStreamsByPriority(qc.tx_pending_streams.items, &ctx.stream_priorities);
             var stream_attempts = qc.tx_pending_streams.items.len;
             while (stream_attempts > 0) : (stream_attempts -= 1) {
                 const stream_id = qc.getNextTxStream() orelse break;
@@ -1605,31 +1625,14 @@ pub const Ngtcp2Engine = struct {
     /// 旧实现在这里内置 "/"→"Hello Final"、"/api/status"→"UP-AND-OK"，把协议库当成应用：
     /// 接线缺失的部署会返回一个"看起来正常"的 200，故障被掩盖成特性。
     /// 现在一律 501 Not Implemented（RFC 9114 §5.4）并计数，让"请求到了但没人处理"可见。
-    const H3RouteDecision = struct {
-        status: u16,
-        body: []const u8,
-        headers: []const http3_server.Header,
-        /// 业务层将异步写回响应（H3 流级代理）。
-        deferred: bool = false,
-        /// 业务方 dispatch 抛出的错误（已按 500 兜底）。日志留给调用点打：
-        /// 那里有 stream/连接上下文，且决策函数保持无副作用、可被确定性用例覆盖。
-        dispatch_err: ?anyerror = null,
-    };
+    const H3RouteDecision = h3_support.RouteDecision;
 
     pub fn decideH3Response(
         self: *Ngtcp2Engine,
         req: *const http3_server.Request,
         alloc: std.mem.Allocator,
     ) H3RouteDecision {
-        if (self.http3_dispatcher) |disp| {
-            var resp = http3_server.Response{};
-            disp.dispatch_fn(disp.ctx, req, &resp, alloc) catch |err| {
-                return .{ .status = 500, .body = "Internal Server Error", .headers = &.{}, .dispatch_err = err };
-            };
-            return .{ .status = resp.status, .body = resp.body, .headers = resp.headers, .deferred = resp.deferred };
-        }
-        self.counters.h3_no_dispatcher +|= 1;
-        return .{ .status = 501, .body = "Not Implemented", .headers = &.{} };
+        return h3_support.decideResponse(self, req, alloc);
     }
 
     fn respondTerminal(self: *Ngtcp2Engine, ctx: *ConnectionContext, qc: *Connection, stream: *Stream, status: u16, body: []const u8) void {
@@ -1665,7 +1668,7 @@ pub const Ngtcp2Engine = struct {
                     if (qc.initHttp3ControlStream(stream_id)) |ctrl_stream| {
                         var ctrl_bytes = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
                         defer ctrl_bytes.deinit(self.allocator);
-                        if (http3_server.encodeControlStreamInit(&ctrl_bytes, self.allocator)) {
+                        if (http3_server.encodeControlStreamInitForServer(&ctrl_bytes, self.allocator)) {
                             _ = ctrl_stream.write(ctrl_bytes.items) catch |err| {
                                 std.log.debug("[H3_CTRL_STREAM] write failed: {any}", .{err});
                             };
@@ -1697,6 +1700,11 @@ pub const Ngtcp2Engine = struct {
                 if (qc.control_stream_id != null and stream.id == qc.control_stream_id.?) {
                     continue;
                 }
+                if (stream.h3_tunnel) {
+                    try h3_support.pumpTunnel(ctx, stream, 0);
+                    handled_count += 1;
+                    continue;
+                }
                 // 优雅停机已发起：落在 GOAWAY 标识符及以上的请求不再受理（RFC 9114 §5.2）。
                 // 规范首选 RESET_STREAM(H3_REQUEST_REJECTED)，本仓库尚无流复位能力，
                 // 这里用 503 给对端确定终态 —— 客户端据此重试到别的连接，而不是干等。
@@ -1714,6 +1722,7 @@ pub const Ngtcp2Engine = struct {
 
                     var req: http3_server.Request = undefined;
                     var req_alloc: std.mem.Allocator = undefined;
+                    var connect_head = false;
 
                     if (http3_server.parseRequest(rx_data, parse_alloc)) |parsed| {
                         req = parsed;
@@ -1721,24 +1730,41 @@ pub const Ngtcp2Engine = struct {
                     } else |err| {
                         if (err != error.OutOfMemory) {
                             if (parseErrorIsIncomplete(err, stream.fin_received)) {
-                                continue; // 等后续数据重新标记本流，不谎报 400
-                            }
-                            self.counters.h3_malformed_request +|= 1;
-                            std.log.debug("[PROCESS_H3_PARSE_ERR] stream_id={} err={}", .{ stream.id, err });
-                            self.respondTerminal(ctx, qc, stream, 400, "Bad Request");
-                            continue;
-                        }
-                        // FBA 溢出，回退到引擎 allocator 处理大请求
-                        req = http3_server.parseRequest(rx_data, self.allocator) catch |err2| {
-                            if (parseErrorIsIncomplete(err2, stream.fin_received)) {
+                                if (!stream.fin_received) {
+                                    if (h3_support.parseConnectHead(rx_data, parse_alloc)) |head_req| {
+                                        req = head_req;
+                                        req_alloc = parse_alloc;
+                                        connect_head = true;
+                                    }
+                                }
+                                if (!connect_head) continue; // 等后续数据重新标记本流，不谎报 400
+                            } else {
+                                self.counters.h3_malformed_request +|= 1;
+                                std.log.debug("[PROCESS_H3_PARSE_ERR] stream_id={} err={}", .{ stream.id, err });
+                                self.respondTerminal(ctx, qc, stream, 400, "Bad Request");
                                 continue;
                             }
-                            self.counters.h3_malformed_request +|= 1;
-                            std.log.debug("[PROCESS_H3_PARSE_ERR_FALLBACK] stream_id={} err={}", .{ stream.id, err2 });
-                            self.respondTerminal(ctx, qc, stream, 400, "Bad Request");
-                            continue;
-                        };
-                        req_alloc = self.allocator;
+                        } else {
+                            // FBA 溢出，回退到引擎 allocator 处理大请求
+                            fallback_parse: {
+                                req = http3_server.parseRequest(rx_data, self.allocator) catch |err2| {
+                                    if (parseErrorIsIncomplete(err2, stream.fin_received)) {
+                                        if (!stream.fin_received) if (h3_support.parseConnectHead(rx_data, self.allocator)) |head_req| {
+                                            req = head_req;
+                                            req_alloc = self.allocator;
+                                            connect_head = true;
+                                        };
+                                        if (!connect_head) continue;
+                                        break :fallback_parse;
+                                    }
+                                    self.counters.h3_malformed_request +|= 1;
+                                    std.log.debug("[PROCESS_H3_PARSE_ERR_FALLBACK] stream_id={} err={}", .{ stream.id, err2 });
+                                    self.respondTerminal(ctx, qc, stream, 400, "Bad Request");
+                                    continue;
+                                };
+                                req_alloc = self.allocator;
+                            }
+                        }
                     }
                     defer req.deinit(req_alloc);
 
@@ -1753,13 +1779,19 @@ pub const Ngtcp2Engine = struct {
                     req.conn_cid_len = ctx.cid.len;
                     req.stream_id = stream.id;
 
-                    const decision = self.decideH3Response(&req, req_alloc);
+                    var resp_arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer resp_arena.deinit();
+                    const decision = self.decideH3Response(&req, resp_arena.allocator());
                     if (decision.dispatch_err) |err| {
                         self.peer_log.h3_dispatch_err.log(.err, "[PROCESS_H3_DISPATCH_ERR] stream_id={} err={}", .{ stream.id, err });
                     }
                     if (decision.deferred) {
                         // 业务层异步写回响应（H3 流级代理）：本次不编码/关闭流。
                         stream.response_sent = true;
+                        if (decision.tunnel) {
+                            stream.h3_tunnel = true;
+                            try h3_support.pumpTunnel(ctx, stream, req.head_len);
+                        }
                         handled_count += 1;
                         continue;
                     }
@@ -1788,8 +1820,15 @@ pub const Ngtcp2Engine = struct {
                         resp_headers_slice = resp_headers_buf[0..1];
                     }
 
+                    // 服务器推送：响应头 `Link: rel=preload` 且对端 MAX_PUSH_ID 已授权时，
+                    // 生成 PUSH_PROMISE 与推送流；promises 需写在请求流响应之前。
+                    var promises: std.ArrayListUnmanaged(u8) = .empty;
+                    defer promises.deinit(self.allocator);
+                    h3_support.executePushPromises(ctx, qc, &req, resp_headers_slice, &promises);
+
                     // 预编码模板快路径：若匹配标准模板，直接向 stream 零拷贝直通写入模板，零分配、零拷贝
-                    if (self.h3_tpl.get(resp_status, resp_headers_slice, resp_body)) |tmpl| {
+                    const tmpl_opt = if (promises.items.len == 0) self.h3_tpl.get(resp_status, resp_headers_slice, resp_body) else null;
+                    if (tmpl_opt) |tmpl| {
                         // 逐流隔离：drainH3PendingStreams 已清掉本轮快照里所有流的 flag，
                         // 这里 try 上抛会让快照里尚未处理的流永久失联（响应不再发也无人
                         // 重新标记）。写失败改为计数 + 重新标记本流，下一轮重试。
@@ -1834,6 +1873,13 @@ pub const Ngtcp2Engine = struct {
                     };
                     defer if (!resp_used_fba) resp_bytes.deinit(self.allocator);
 
+                    if (promises.items.len > 0) {
+                        _ = stream.write(promises.items) catch {
+                            self.counters.noteDrop(&self.counters.h3_response_write_failed, "H3_RESP_WRITE_FAIL");
+                            qc.markH3StreamPending(stream.id);
+                            continue;
+                        };
+                    }
                     _ = stream.write(resp_bytes.items) catch {
                         self.counters.noteDrop(&self.counters.h3_response_write_failed, "H3_RESP_WRITE_FAIL");
                         qc.markH3StreamPending(stream.id);

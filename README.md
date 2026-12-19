@@ -96,7 +96,7 @@ zlquic 定义三个 provider 接口，生产集成由 zlcore 注入实现；库�
 | 引擎选择 | 默认 native；hybrid / both 才编入 ngtcp2，需要 libngtcp2 1.25.0 |
 | QUIC 版本 | 仅 v1，不支持 v2 与草案版本 |
 | DATAGRAM | 未实现 RFC 9221，也不宣告 `max_datagram_frame_size` |
-| 0-RTT | 没有 early data 发送/接收路径 |
+| 0-RTT | 服务端（native 与 hybrid/ngtcp2）及 native 内置客户端已接入 early data；`h3://` 上游客户端 0-RTT 仍为 native |
 | AEAD 套件 | Initial 密钥固定 AES-128-GCM（RFC 9001）。`DefaultCryptoProvider` 数据面支持 AES-128/256-GCM、ChaCha20-Poly1305 与 HKDF-SHA256/384/512，但不支持 ChaCha20 Header Protection。服务端握手按 `TlsHandshakeProvider` 协商的套件安装密钥；native 内置客户端 TLS 与 `connection_keys` 辅助函数仍按 16 字节 key 固定 AES-128-GCM |
 | 地址族 | 单 socket AF_INET6 + `IPV6_V6ONLY=0` 双栈；内核无 IPv6 时回退 AF_INET |
 | QPACK 动态表 | `qpack_dyn.zig` 已有实现，但主路径 `dyn_table=null`；收到 0x80~0xbf 动态索引时失败关闭 |

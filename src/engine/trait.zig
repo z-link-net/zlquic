@@ -25,6 +25,7 @@ pub const Http3TunnelCallbacks = struct {
 /// 定义在 trait.zig 作为唯一事实源，避免两引擎各声明一份导致工厂需按引擎分叉。
 pub const Http3Dispatcher = struct {
     ctx: ?*anyopaque = null,
+    /// allocator 需覆盖本次响应编码生命周期（引擎传入请求级 arena）。
     dispatch_fn: *const fn (ctx: ?*anyopaque, req: *const http3_server.Request, resp: *http3_server.Response, allocator: std.mem.Allocator) anyerror!void,
     /// 可选：隧道流事件（未配置时业务层若返回 tunnel 将被视为普通 deferred 流）。
     tunnel: ?Http3TunnelCallbacks = null,

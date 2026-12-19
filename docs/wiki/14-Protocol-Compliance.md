@@ -39,8 +39,8 @@
 | 项 | 状态 | 原因 / 影响 | 位置 |
 |----|------|-------------|------|
 | **DATAGRAM（RFC 9221）** | 未实现 | 缺 `recv_datagram/send_datagram` 回调与写接口；**绝不宣告** `max_datagram_frame_size`（宣告能力 > 实现能力是互操作硬伤）。测试断言该值为 0 | [ngtcp2/engine.zig](../../src/engine/ngtcp2/engine.zig) `applyConfig` |
-| **0-RTT / early data** | 删除 | 无 early data 路径，ngtcp2 侧未开启；`zero_rtt.zig` 已作为死模块移除 | [lib.zig](../../src/lib.zig) |
-| **HTTP/3 Push** | 不实现 | 仅定义 `PUSH_PROMISE`/`MAX_PUSH_ID` 帧类型与 Push 流类型常量；控制帧可被识别但不消费 | [server.zig](../../src/http3/server.zig) |
+| **0-RTT / early data** | 服务端已实现（native + hybrid/ngtcp2） | native 服务端解析 0-RTT 长头并安装 early key；hybrid 回调在 `early_data_accepted` 时调用 `ngtcp2_conn_install_0rtt_key` 并提交 `NewSessionTicket` 到 1-RTT CRYPTO；`zero_rtt.zig` 死模块仍保持移除（逻辑在引擎内） | [native/connection_handshake.zig](../../src/engine/native/connection_handshake.zig)、[ngtcp2/callbacks.zig](../../src/engine/ngtcp2/callbacks.zig) |
+| **HTTP/3 Push / 优先级 / 隧道** | 服务端已实现（native + hybrid/ngtcp2） | 控制流增量消费 `MAX_PUSH_ID`、`PRIORITY_UPDATE_REQUEST/PUSH`、`SETTINGS`；响应 `Link: rel=preload` 触发 `PUSH_PROMISE` + Push 流；TX 按 RFC 9218 优先级排序；hybrid 经 [ngtcp2/h3_support.zig](../../src/engine/ngtcp2/h3_support.zig) 对齐隧道 DATA 帧剥离与重置传播（本仓客户端不处理服务端推送） | [server_control.zig](../../src/http3/server_control.zig)、[h3_support.zig](../../src/engine/ngtcp2/h3_support.zig) |
 | **QPACK 动态表** | 部分 | 数据结构+指令解析已落地，未接请求解码主路径；宣告 `qpack_max_table_capacity=0`、`QPACK_BLOCKED_STREAMS=0`。对端若发 `10xxxxxx`/`0100xxxx` 本端 fail-closed | [06](06-HTTP3.md) §1 / [07](07-QPACK-Huffman.md) §5 |
 | **QUIC v2 / draft** | 不支持 | 两个引擎都只处理 QUIC v1 | §1 |
 | **原生纯 Zig 引擎** | 已落地（默认） | `-Dengine=native`（默认）使用自研纯 Zig 引擎（`lib_native.zig`）；`-Dengine=hybrid` 回退 ngtcp2 | [09](09-Building-and-Testing.md) §1 |
