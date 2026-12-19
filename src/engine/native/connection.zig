@@ -131,6 +131,8 @@ pub const NativeConnection = struct {
     zero_rtt_rx: LevelCrypto = .{},
     /// 0-RTT 发送密钥（客户端持有可用票据并协商 early_data 时安装）。
     zero_rtt_tx: LevelCrypto = .{},
+    /// 已发送的 0-RTT 应用包号上限（[0, count)），用于拒绝后标记丢失并重传。
+    early_pn_count: u64 = 0,
     early_data_accepted: bool = false,
     app_key_update: ?key_update.KeyUpdate = null,
     old_key_deadline: ?u64 = null,
@@ -573,6 +575,35 @@ pub const NativeConnection = struct {
         return crypto.protectShortPacket(self.crypto_prov, &self.app_space.crypto_keys, self.dcid, pn, 2, payload, out);
     }
 
+    /// 0-RTT 阶段客户端用 early 密钥发长头包；握手建立后走 1-RTT 短头。
+    pub fn protectEarlyOrApp(self: *NativeConnection, pn: u64, payload: []const u8, out: []u8) !usize {
+        if (self.gate.state == .handshaking and self.earlyDataReady()) {
+            self.early_pn_count = @max(self.early_pn_count, pn + 1);
+            return crypto.protectLongPacket(
+                self.crypto_prov,
+                &self.zero_rtt_tx,
+                .zero_rtt,
+                packet.QUIC_VERSION_V1,
+                self.dcid,
+                self.scid,
+                &.{},
+                pn,
+                2,
+                payload,
+                out,
+            );
+        }
+        return self.protectApp(pn, payload, out);
+    }
+
+    /// 服务端未接受 early data：把已发出的 0-RTT 应用包标记丢失，1-RTT 阶段自动重传。
+    pub fn onEarlyDataRejected(self: *NativeConnection) void {
+        var pn: u64 = 0;
+        while (pn < self.early_pn_count) : (pn += 1) {
+            self.retransmit_ledger.lost(.application, pn);
+        }
+    }
+
     pub fn queueHandshakeAck(self: *NativeConnection) !void {
         if (!self.handshake_space.ack_needed or self.gate.tx_count >= MAX_PENDING_TX - 1) return;
         if (self.handshake_space.largest_rx_pn == null) return;
@@ -999,7 +1030,8 @@ pub const NativeConnection = struct {
     }
 
     pub fn sendStreamDataWithStatic(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool, is_static: bool) !void {
-        if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
+        const early_ok = self.gate.state == .handshaking and self.earlyDataReady();
+        if ((self.gate.state != .established or !self.appKeysReady()) and !early_ok) return error.KeyNotAvailable;
         if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
         if (self.stream_tx_finished.count() > 0 and self.stream_tx_finished.contains(stream_id)) return error.StreamAlreadyFinished;
         if (self.stream_tx_reset.count() > 0 and self.stream_tx_reset.contains(stream_id)) return error.StreamAlreadyFinished;

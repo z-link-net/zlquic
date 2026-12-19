@@ -979,7 +979,7 @@ pub fn queueStreamRange(self: anytype, id: retransmit.RangeId, probe: bool) !voi
     // P1-opt: 直接加密到出站槽位，省去 1500 字节 wire 暂存与二次 memcpy。
     // 账本预留已建立，加密失败必须一并回滚，交由调用方 flushRetransmissions 关连接。
     const slot = try self.reserveSpaceFor(.app, probe);
-    const wire_len = self.protectApp(pn, payload[0..pos], slot.data[0..]) catch |err| {
+    const wire_len = self.protectEarlyOrApp(pn, payload[0..pos], slot.data[0..]) catch |err| {
         self.retransmit_ledger.cancel(reservation) catch unreachable; // unreachable-proof: reservation was created by add() above
         self.rollbackPendingTxSlot();
         return err;

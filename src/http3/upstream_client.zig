@@ -438,6 +438,7 @@ pub const Session = struct {
         };
         self.tls.client_auth = client_auth;
         self.tls.session_ticket = initial_ticket;
+        if (initial_ticket) |t| self.tls.enable_early_data = t.max_early_data > 0;
 
         const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
         if (linux.errno(rc) != .SUCCESS) return error.SocketCreateFailed;
@@ -491,6 +492,11 @@ pub const Session = struct {
         }
         try self.conn.?.submitCryptoData(.initial, ch_buf[0..ch_len]);
         self.conn.?.postTxFlush();
+        if (self.tls.early_data_offered) {
+            self.startControlStreams() catch |err| {
+                std.log.debug("early H3 control streams failed: {}", .{err});
+            };
+        }
         return self;
     }
 
@@ -672,7 +678,7 @@ pub const Session = struct {
             self.failAll(error.ConnectionClosed);
             return;
         }
-        if (self.handshake_done and !self.ctrl_sent) {
+        if ((self.handshake_done or self.canSendEarly()) and !self.ctrl_sent) {
             self.startControlStreams() catch |err| {
                 self.markClosed(err);
                 return;
@@ -685,7 +691,7 @@ pub const Session = struct {
                 ex.setError(error.Timeout);
                 continue;
             }
-            if (!ex.started and self.handshake_done and self.ctrl_sent) {
+            if (!ex.started and (self.handshake_done or self.canSendEarly()) and self.ctrl_sent) {
                 self.startExchange(ex) catch |err| ex.setError(err);
             }
             if (ex.started and ex.isTunnel() and
@@ -708,6 +714,11 @@ pub const Session = struct {
         } else if (self.idle_since_ns == 0) {
             self.idle_since_ns = now_ns;
         }
+    }
+
+    fn canSendEarly(self: *const Session) bool {
+        const conn = self.conn orelse return false;
+        return self.tls.early_data_offered and conn.earlyDataReady();
     }
 
     fn startControlStreams(self: *Session) !void {
@@ -819,6 +830,7 @@ pub const Session = struct {
                     conn.applyPeerTransportParams(try transport_params.decodeServer(self.allocator, params));
                 }
                 try conn.submitCryptoData(.handshake, client_finished);
+                if (!self.tls.early_data_accepted) conn.onEarlyDataRejected();
                 try conn.installAppKeys(
                     self.tls.s_ap_traffic,
                     self.tls.c_ap_traffic,

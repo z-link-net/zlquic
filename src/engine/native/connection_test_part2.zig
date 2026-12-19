@@ -941,3 +941,36 @@ test "connection: client installs 0-RTT early keys and reports readiness" {
     defer server.deinit();
     try testing.expectError(error.StreamDirectionViolation, server.installEarlyKeys([_]u8{1} ** 16, [_]u8{2} ** 12, [_]u8{3} ** 16));
 }
+
+test "connection: client sends stream data as 0-RTT and replays in 1-RTT when rejected" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.initClient(
+        testing.allocator,
+        ConnectionId.init("clientR"),
+        ConnectionId.init("origR"),
+        .{ .ip = 0x7f000001, .port = 443 },
+        provider.provider(),
+        null,
+        1,
+        .cubic,
+    );
+    defer conn.deinit();
+    try conn.installEarlyKeys([_]u8{0x31} ** 16, [_]u8{0x32} ** 12, [_]u8{0x33} ** 16);
+    try conn.submitCryptoData(.initial, "CH");
+    conn.consumePendingTxAt(2);
+
+    const sid = try conn.openBidiStream();
+    try testing.expectEqual(@as(i64, 0), sid);
+    try conn.sendStreamData(sid, "HELLO", true);
+    const early = conn.peekPendingTx() orelse return error.MissingEarlyPacket;
+    try testing.expectEqual(@as(u8, 0xd0), early.data[0] & 0xf0); // 0-RTT 长头
+    conn.consumePendingTxAt(3);
+
+    // 服务端拒绝：标记 0-RTT 丢失并在 1-RTT 重放同一流数据。
+    conn.onEarlyDataRejected();
+    try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
+    conn.flushRetransmissions();
+    const replay = conn.peekPendingTx() orelse return error.MissingReplayPacket;
+    try testing.expectEqual(@as(u8, 0), replay.data[0] & 0x80); // 1-RTT 短头
+}
