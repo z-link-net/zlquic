@@ -17,7 +17,6 @@ pub const max_priority_entries: usize = 1024;
 pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY = @import("server_frames.zig").SETTINGS_QPACK_MAX_TABLE_CAPACITY;
 pub const SETTINGS_QPACK_BLOCKED_STREAMS = @import("server_frames.zig").SETTINGS_QPACK_BLOCKED_STREAMS;
 pub const encodeVarInt = @import("server_frames.zig").encodeVarInt;
-pub const varIntEncodedLen = @import("server_frames.zig").varIntEncodedLen;
 pub const DecodedVarInt = @import("server_frames.zig").DecodedVarInt;
 pub const decodeVarInt = @import("server_frames.zig").decodeVarInt;
 pub const DecodedFrame = @import("server_frames.zig").DecodedFrame;

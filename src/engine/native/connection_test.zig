@@ -886,7 +886,7 @@ test "connection: reclaimed stream preserves exact final size" {
     _ = try st.ingestRxDataAtOffset(0, "abc", true);
     try conn.streams.put(a, 4, st);
     try conn.pending_stream_reclaim.put(a, 4, {});
-    conn.sweepReclaimableStreams();
+    connection_response.sweepReclaimableStreams(conn);
     try std.testing.expect(conn.streams.get(4) == null);
     try std.testing.expect(try conn.validateReclaimedStream(4, 0, 3, true));
     try std.testing.expect(!try conn.validateReclaimedStream(0, 0, 0, false));
@@ -935,9 +935,9 @@ test "connection: tracked admission backpressures each packet number space witho
     const spaces = [_]TxSpace{ .initial, .handshake, .app };
     for (trackers, spaces) |tracker, space| {
         for (0..recovery.MAX_TRACKED_PACKETS) |i| try tracker.onPacketSent(.{ .packet_number = i, .bytes_sent = 1200 });
-        try testing.expect(!conn.trackerHasCapacity(space, 1));
+        try testing.expect(!connection_tx.trackerHasCapacity(conn, space, 1));
         _ = tracker.onAckReceived(1, 1, 0, 1, 1, 1);
-        try testing.expect(conn.trackerHasCapacity(space, 1));
+        try testing.expect(connection_tx.trackerHasCapacity(conn, space, 1));
     }
 }
 
@@ -1184,19 +1184,19 @@ test "connection: per-path PMTUD raises MTU, caps on loss, resets on migration" 
     conn.config.enable_pmtud = true;
     const target1 = conn.beginMtuProbe(2_000_000_000);
     try testing.expectEqual(@as(u32, 1264), target1);
-    conn.onMtuProbeAcked();
+    connection_mtu.onMtuProbeAcked(conn);
     try testing.expectEqual(@as(u32, 1264), conn.effectiveMaxDatagramSize());
 
     // 下一次探测丢失 → 收紧上限，MTU 维持已确认值。
     const target2 = conn.beginMtuProbe(4_000_000_000);
     try testing.expectEqual(@as(u32, 1328), target2);
-    conn.onMtuProbeLost();
+    connection_mtu.onMtuProbeLost(conn);
     try testing.expectEqual(@as(u32, 1264), conn.effectiveMaxDatagramSize());
     try testing.expect(conn.mtuCeiling() <= 1327);
 
     // 迁移晋升到新路径后回落到 1200。
     const cand = RemoteAddr{ .ip = 0x0a0000c8, .port = 5000, .family = .ipv4 };
-    conn.promoteCandidate(cand);
+    connection_migration.promoteCandidate(conn, cand);
     try testing.expectEqual(@as(u32, 1200), conn.effectiveMaxDatagramSize());
 }
 
@@ -1231,7 +1231,7 @@ test "connection: validation ingress ignores app frames and applies PATH_RESPONS
     var app_payload: [64]u8 = undefined;
     const app_len = try FrameWriter.writeStream(&app_payload, 0, 0, "APP", false);
     const app_wire_len = try crypto.protectShortPacket(prov, &peer_keys, ConnectionId.init("server05"), 0, 2, app_payload[0..app_len], &wire);
-    try conn.ingestValidationDatagram(wire[0..app_wire_len], 200);
+    try connection_migration.ingestValidationDatagram(conn, wire[0..app_wire_len], 200);
     try testing.expectEqual(@as(usize, 0), conn.streams.count());
     try testing.expect(conn.remote_addr.eql(old));
     try testing.expect(conn.candidate_addr != null);
@@ -1240,7 +1240,7 @@ test "connection: validation ingress ignores app frames and applies PATH_RESPONS
     var resp_payload: [9]u8 = undefined;
     _ = try FrameWriter.writePathResponse(&resp_payload, token);
     const resp_wire_len = try crypto.protectShortPacket(prov, &peer_keys, ConnectionId.init("server05"), 1, 2, &resp_payload, &wire);
-    try conn.ingestValidationDatagram(wire[0..resp_wire_len], 300);
+    try connection_migration.ingestValidationDatagram(conn, wire[0..resp_wire_len], 300);
     try testing.expect(conn.remote_addr.eql(candidate));
     try testing.expect(conn.candidate_addr == null);
     try testing.expect(conn.path_validated);
@@ -1260,12 +1260,12 @@ test "connection: candidate path challenge waits for 3x amplification allowance"
     // 10 字节只能放大到 30，低于挑战报文上界，必须继续等待。
     conn.noteCandidateBytesReceived(10);
     try testing.expect(conn.path_challenge == null);
-    try testing.expect(!conn.candidateAllows(64));
+    try testing.expect(!connection_migration.candidateAllows(conn, 64));
     try testing.expect(conn.peekPendingTx() == null);
 
     // 累计 110 字节后额度足够，发出挑战。
     conn.noteCandidateBytesReceived(100);
-    try testing.expect(conn.candidateAllows(64));
+    try testing.expect(connection_migration.candidateAllows(conn, 64));
     try testing.expect(conn.path_challenge != null);
     try testing.expect(conn.peekPendingTx() != null);
 }
@@ -1283,12 +1283,12 @@ test "connection: timed-out migration candidate is cleared so it can restart" {
     try testing.expect(conn.candidate_addr != null);
 
     // 未超时不得清理。
-    conn.expireCandidateIfTimedOut(1_000 + std.time.ns_per_ms);
+    connection_migration.expireCandidateIfTimedOut(conn, 1_000 + std.time.ns_per_ms);
     try testing.expect(conn.candidate_addr != null);
     try testing.expect(conn.path_challenge != null);
 
     // 超过 max(3×PTO, 1s) 后清理，下一次陌生地址可重新发起。
-    conn.expireCandidateIfTimedOut(1_000 + 2 * std.time.ns_per_s);
+    connection_migration.expireCandidateIfTimedOut(conn, 1_000 + 2 * std.time.ns_per_s);
     try testing.expect(conn.candidate_addr == null);
     try testing.expect(conn.path_challenge == null);
     try testing.expectEqual(@as(u64, 0), conn.candidate_bytes_received);
@@ -1302,6 +1302,9 @@ test "connection: timed-out migration candidate is cleared so it can restart" {
 
 const short_packet = @import("short_packet.zig");
 const connection_response = @import("connection_response.zig");
+const connection_migration = @import("connection_migration.zig");
+const connection_mtu = @import("connection_mtu.zig");
+const connection_tx = @import("connection_tx.zig");
 
 const push_headers = [_]http3_server.Header{
     .{ .name = "content-type", .value = "text/css" },

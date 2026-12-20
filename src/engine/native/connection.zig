@@ -31,6 +31,12 @@ const swallowed = @import("../../swallowed.zig");
 const short_packet = @import("short_packet.zig");
 
 const conn_types = @import("connection_types.zig");
+const connection_flow = @import("connection_flow.zig");
+const connection_migration = @import("connection_migration.zig");
+const connection_mtu = @import("connection_mtu.zig");
+const connection_response = @import("connection_response.zig");
+const connection_stream = @import("connection_stream.zig");
+const connection_tx = @import("connection_tx.zig");
 pub const ConnectionId = conn_types.ConnectionId;
 pub const RemoteAddr = conn_types.RemoteAddr;
 pub const Header = conn_types.Header;
@@ -494,8 +500,6 @@ pub const NativeConnection = struct {
         self.allocator.destroy(self);
     }
 
-    pub const acquireStream = @import("connection_stream.zig").acquireStream;
-
     pub const releaseStream = @import("connection_stream.zig").releaseStream;
 
     /// 零拷贝校验入站 UDP 数据报对端地址与当前连接是否完全一致
@@ -510,9 +514,7 @@ pub const NativeConnection = struct {
     }
 
     pub const peekPendingTx = @import("connection_tx.zig").peekPendingTx;
-    pub const canOfferPending = @import("connection_tx.zig").canOfferPending;
     pub const takeApplicationLimitedSignal = @import("connection_tx.zig").takeApplicationLimitedSignal;
-    pub const consumePendingTxPacket = @import("connection_tx.zig").consumePendingTxPacket;
     pub const postTxFlush = @import("connection_tx.zig").postTxFlush;
     pub const consumePendingTxAt = @import("connection_tx.zig").consumePendingTxAt;
     pub const consumePendingTx = @import("connection_tx.zig").consumePendingTx;
@@ -522,12 +524,8 @@ pub const NativeConnection = struct {
     pub const appKeysReady = @import("connection_tx.zig").appKeysReady;
     pub const installEarlyKeys = @import("connection_tx.zig").installEarlyKeys;
     pub const earlyDataReady = @import("connection_tx.zig").earlyDataReady;
-    pub const countQueued = @import("connection_tx.zig").countQueued;
-    pub const reserveSpace = @import("connection_tx.zig").reserveSpace;
     pub const reserveSpaceFor = @import("connection_tx.zig").reserveSpaceFor;
-    pub const trackerHasCapacity = @import("connection_tx.zig").trackerHasCapacity;
     pub const trackerHasCapacityFor = @import("connection_tx.zig").trackerHasCapacityFor;
-    pub const pushPendingTx = @import("connection_tx.zig").pushPendingTx;
 
     pub fn bufferEarlyPacket(self: *NativeConnection, pkt: []const u8) !void {
         if (self.early_packet_count >= 2) return error.BufferFull;
@@ -724,7 +722,7 @@ pub const NativeConnection = struct {
                 self.pto_deadline = self.last_activity_ts +| self.rtt.computePto(self.pto_count, self.ptoIncludesMaxAckDelay());
             }
         }
-        if (space == &self.app_space) self.mtuProbeAckHook(intervals.slice());
+        if (space == &self.app_space) connection_mtu.mtuProbeAckHook(self, intervals.slice());
     }
 
     pub fn onNewConnectionId(self: *NativeConnection, new_cid: Frame.NewConnectionIdFrame) !void {
@@ -810,18 +808,12 @@ pub const NativeConnection = struct {
     }
 
     pub const streamSentLimitBidi = @import("connection_flow.zig").streamSentLimitBidi;
-    pub const streamSentLimitUni = @import("connection_flow.zig").streamSentLimitUni;
     pub const validatePeerSendStream = @import("connection_flow.zig").validatePeerSendStream;
     pub const validatePeerStreamCredit = @import("connection_flow.zig").validatePeerStreamCredit;
     pub const validateReclaimedStream = @import("connection_flow.zig").validateReclaimedStream;
     pub const onResetStream = @import("connection_flow.zig").onResetStream;
-    pub const queueMessageResets = @import("connection_flow.zig").queueMessageResets;
-    pub const queueConnectionCredit = @import("connection_flow.zig").queueConnectionCredit;
-    pub const queueStreamLimits = @import("connection_flow.zig").queueStreamLimits;
-    pub const queueStreamCredits = @import("connection_flow.zig").queueStreamCredits;
     pub const processPeerUniStream = @import("connection_flow.zig").processPeerUniStream;
     pub const consumeStreamData = @import("connection_flow.zig").consumeStreamData;
-    pub const finishClientStream = @import("connection_flow.zig").finishClientStream;
 
     pub fn onPeerClose(self: *NativeConnection) void {
         self.gate.state = .draining;
@@ -848,16 +840,10 @@ pub const NativeConnection = struct {
         }
     }
 
-    pub const queueResponse = @import("connection_response.zig").queueResponse;
     pub const queueResponseOwned = @import("connection_response.zig").queueResponseOwned;
-    pub const queueResponseStatic = @import("connection_response.zig").queueResponseStatic;
-    pub const queueResponseBorrowed = @import("connection_response.zig").queueResponseBorrowed;
-    pub const appendResponseChunk = @import("connection_response.zig").appendResponseChunk;
     pub const flushResponses = @import("connection_response.zig").flushResponses;
-    pub const tryQueueClose = @import("connection_response.zig").tryQueueClose;
     pub const close = @import("connection_response.zig").close;
     pub const closeWithKind = @import("connection_response.zig").closeWithKind;
-    pub const sweepReclaimableStreams = @import("connection_response.zig").sweepReclaimableStreams;
 
     /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包，零拷贝入站）
     /// 数据报入口：按包头类型分派并冲刷重传/响应。实现见 connection_ingress.zig。
@@ -906,22 +892,22 @@ pub const NativeConnection = struct {
             if (self.stream_tx_offsets.contains(3)) self.h3_control_pending = false;
         }
         if (self.pending_message_resets.count() > 0) {
-            self.queueMessageResets() catch {
+            connection_flow.queueMessageResets(self) catch {
                 self.close(0x01, "request reset failure");
                 return;
             };
         }
-        self.queueConnectionCredit() catch {
+        connection_flow.queueConnectionCredit(self) catch {
             self.close(0x01, "flow control update failure");
             return;
         };
         if (self.pending_stream_credit.count() > 0) {
-            self.queueStreamCredits() catch {
+            connection_flow.queueStreamCredits(self) catch {
                 self.close(0x01, "flow control update failure");
                 return;
             };
         }
-        self.queueStreamLimits() catch {
+        connection_flow.queueStreamLimits(self) catch {
             self.close(0x01, "stream limit update failure");
             return;
         };
@@ -1044,7 +1030,7 @@ pub const NativeConnection = struct {
         const chunk_size: usize = @max(1200, @as(usize, self.effectiveMaxDatagramSize()) -| 64);
         const needed = if (data.len == 0) @as(usize, @intFromBool(fin)) else 1 + (data.len - 1) / chunk_size;
         if (needed == 0) return;
-        if (needed > (MAX_PENDING_TX - 1) -| self.gate.tx_count or !self.trackerHasCapacity(.app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
+        if (needed > (MAX_PENDING_TX - 1) -| self.gate.tx_count or !connection_tx.trackerHasCapacity(self, .app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
         if (data.len > self.max_data_remote -| self.data_sent) return error.StreamLimitReached;
         const stream_type = stream_mod.StreamType.fromId(stream_id);
         if (self.is_server) {
@@ -1117,7 +1103,7 @@ pub const NativeConnection = struct {
             else => return err,
         };
         if (self.streams.get(stream_id) == null) {
-            const new_stream = try self.acquireStream(stream_id);
+            const new_stream = try connection_stream.acquireStream(self, stream_id);
             errdefer self.releaseStream(new_stream);
             try self.streams.put(self.allocator, stream_id, new_stream);
         }
@@ -1208,32 +1194,17 @@ pub const NativeConnection = struct {
     }
 
     // ── 连接迁移候选校验见 connection_migration.zig（主候选 + 并发候选）──
-    pub const datagramAddr = @import("connection_migration.zig").datagramAddr;
-    pub const isCandidateDatagram = @import("connection_migration.zig").isCandidateDatagram;
-    pub const startMigrationFromDatagram = @import("connection_migration.zig").startMigrationFromDatagram;
     pub const startMigrationTo = @import("connection_migration.zig").startMigrationTo;
     pub const applyPreferredAddress = @import("connection_migration.zig").applyPreferredAddress;
 
     pub const noteCandidateBytesReceived = @import("connection_migration.zig").noteCandidateBytesReceived;
     pub const noteCandidateBytesReceivedFor = @import("connection_migration.zig").noteCandidateBytesReceivedFor;
-    pub const noteCandidateBytesSent = @import("connection_migration.zig").noteCandidateBytesSent;
-    pub const expireCandidateIfTimedOut = @import("connection_migration.zig").expireCandidateIfTimedOut;
-    pub const ingestValidationDatagram = @import("connection_migration.zig").ingestValidationDatagram;
-    pub const ingestValidationDatagramFrom = @import("connection_migration.zig").ingestValidationDatagramFrom;
-    pub const candidateAllows = @import("connection_migration.zig").candidateAllows;
     pub const candidateAllowsFor = @import("connection_migration.zig").candidateAllowsFor;
-    pub const promoteCandidate = @import("connection_migration.zig").promoteCandidate;
 
     // ── 路径 MTU / PMTUD 见 connection_mtu.zig（per-path MTU）──
     pub const mtuCeiling = @import("connection_mtu.zig").mtuCeiling;
     pub const effectiveMaxDatagramSize = @import("connection_mtu.zig").effectiveMaxDatagramSize;
-    pub const setPathMtu = @import("connection_mtu.zig").setPathMtu;
     pub const beginMtuProbe = @import("connection_mtu.zig").beginMtuProbe;
-    pub const onMtuProbeAcked = @import("connection_mtu.zig").onMtuProbeAcked;
-    pub const onMtuProbeLost = @import("connection_mtu.zig").onMtuProbeLost;
-    pub const noteMtuProbePn = @import("connection_mtu.zig").noteMtuProbePn;
-    pub const mtuProbeAckHook = @import("connection_mtu.zig").mtuProbeAckHook;
-    pub const queueMtuProbe = @import("connection_mtu.zig").queueMtuProbe;
 };
 
 test {

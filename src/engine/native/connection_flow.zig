@@ -3,6 +3,7 @@ const std = @import("std");
 const transport_params = @import("transport_params.zig");
 const short_packet = @import("short_packet.zig");
 const conn_types = @import("connection_types.zig");
+const connection_stream = @import("connection_stream.zig");
 const MAX_RETAINED_STREAMS = conn_types.MAX_RETAINED_STREAMS;
 const Stream = conn_types.Stream;
 const Frame = conn_types.Frame;
@@ -23,7 +24,7 @@ pub fn validatePeerSendStream(self: anytype, id: i64) !void {
     if (self.is_server) {
         switch (n & 3) {
             0 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
-            2 => if (n / 4 >= self.streamSentLimitUni()) return error.StreamLimitViolation,
+            2 => if (n / 4 >= streamSentLimitUni(self)) return error.StreamLimitViolation,
             1 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
             3 => return error.InvalidStreamState,
             else => unreachable,
@@ -31,7 +32,7 @@ pub fn validatePeerSendStream(self: anytype, id: i64) !void {
     } else {
         switch (n & 3) {
             1 => if (n / 4 >= self.streamSentLimitBidi()) return error.StreamLimitViolation,
-            3 => if (n / 4 >= self.streamSentLimitUni()) return error.StreamLimitViolation,
+            3 => if (n / 4 >= streamSentLimitUni(self)) return error.StreamLimitViolation,
             0 => if (!self.stream_tx_offsets.contains(id) and !self.stream_tx_finished.contains(id)) return error.InvalidStreamState,
             2 => return error.InvalidStreamState,
             else => unreachable,
@@ -72,7 +73,7 @@ pub fn onResetStream(self: anytype, reset: Frame.ResetStreamFrame) !void {
     if (stream == null) {
         if (try self.validateReclaimedStream(reset.stream_id, reset.final_size, 0, true)) return;
         if (self.streams.count() + self.reclaimed_streams.range_count >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
-        const fresh = try self.acquireStream(reset.stream_id);
+        const fresh = try connection_stream.acquireStream(self, reset.stream_id);
         errdefer self.releaseStream(fresh);
         try fresh.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
         const delta = try fresh.previewRxFlowControlDelta(reset.final_size, 0, true);

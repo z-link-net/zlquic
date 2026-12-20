@@ -1993,13 +1993,6 @@ const TX_PKT_BATCH = callbacks.TX_PKT_BATCH;
 const TX_PKT_SIZE = callbacks.TX_PKT_SIZE;
 const PMTUD_PROBE_SIZES = callbacks.PMTUD_PROBE_SIZES;
 
-/// C 侧 zlquic_ngtcp2_log_printf 展开 varargs 后回调进来的整行日志。
-/// 保留在本文件以确保 hybrid/both 构建的非测试产物仍导出该 C 符号。
-pub export fn zlquic_ngtcp2_log_sink(line: [*c]const u8) callconv(.c) void {
-    if (line == null) return;
-    std.log.debug("[NGTCP2] {s}", .{std.mem.span(line)});
-}
-
 test {
     _ = @import("engine_test.zig");
 }

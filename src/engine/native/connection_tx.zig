@@ -8,6 +8,8 @@ const recovery = @import("recovery.zig");
 const retransmit = @import("retransmit.zig");
 const short_packet = @import("short_packet.zig");
 const swallowed = @import("../../swallowed.zig");
+const connection_mtu = @import("connection_mtu.zig");
+const connection_response = @import("connection_response.zig");
 
 /// 查看队首待发送数据报（零拷贝只读借用指针）
 pub fn peekPendingTx(self: anytype) ?*const PendingTxPacket {
@@ -56,7 +58,7 @@ pub fn consumePendingTxPacket(self: anytype, now_ts: u64) void {
 /// 批量消费后按需刷新重传队列、关闭请求与待回响应
 pub fn postTxFlush(self: anytype) void {
     if (self.gate.state == .handshaking or self.gate.state == .established) self.flushRetransmissions();
-    if (self.close_pending) self.tryQueueClose();
+    if (self.close_pending) connection_response.tryQueueClose(self);
     if (self.gate.state == .established) {
         // ACK 先占坑：flushResponses 会把 MAX_PENDING_TX 填满，后排队会让 ACK
         // 在起搏积压期间一直拿不到槽位（ACK 头阻塞）。
@@ -65,12 +67,12 @@ pub fn postTxFlush(self: anytype) void {
         };
         self.flushResponses();
     }
-    if (self.gate.state == .established) _ = self.queueMtuProbe(self.last_activity_ts);
+    if (self.gate.state == .established) _ = connection_mtu.queueMtuProbe(self, self.last_activity_ts);
 }
 
 /// 确认消费队首数据报并立即冲刷（单包调用语义，兼容单包驱动与测试）
 pub fn consumePendingTxAt(self: anytype, now_ts: u64) void {
-    self.consumePendingTxPacket(now_ts);
+    consumePendingTxPacket(self, now_ts);
     self.postTxFlush();
 }
 
@@ -160,14 +162,14 @@ pub fn trackerHasCapacityFor(self: anytype, space: TxSpace, needed: usize, probe
         .handshake => &self.handshake_sent,
         .app => &self.app_sent,
     };
-    const queued = self.countQueued(space);
+    const queued = countQueued(self, space);
     const capacity = recovery.MAX_TRACKED_PACKETS - @as(usize, if (probe) 0 else 1);
     return needed <= capacity -| (tracker.count + queued);
 }
 
 /// 入队一个待发数据报（保留作为兼容入口）
 pub fn pushPendingTx(self: anytype, pkt: PendingTxPacket) !void {
-    if (self.gate.tx_count >= MAX_PENDING_TX - 1 or (pkt.tracked and !self.trackerHasCapacity(pkt.space, 1))) return error.WouldBlock;
+    if (self.gate.tx_count >= MAX_PENDING_TX - 1 or (pkt.tracked and !trackerHasCapacity(self, pkt.space, 1))) return error.WouldBlock;
     const slot = try self.reservePendingTxSlot();
     slot.* = pkt;
 }

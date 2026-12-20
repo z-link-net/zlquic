@@ -7,13 +7,14 @@
 const conn_types = @import("connection_types.zig");
 const Header = conn_types.Header;
 const swallowed = @import("../../swallowed.zig");
+const connection_response = @import("connection_response.zig");
 
 pub fn ingestDatagram(self: anytype, raw_pkt: []const u8, now_ts: u64) !void {
     self.rx_datagram_ts = now_ts;
     self.gate.bytes_received +|= raw_pkt.len;
     if (raw_pkt.len == 0 or self.gate.state == .closed or self.gate.state == .draining) return;
     // 候选路径校验只处理路径帧，不触发流回收/重传/ACK。
-    if (!self.validation_only) self.sweepReclaimableStreams();
+    if (!self.validation_only) connection_response.sweepReclaimableStreams(self);
 
     var offset: usize = 0;
     while (offset < raw_pkt.len) {

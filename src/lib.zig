@@ -25,7 +25,6 @@ pub const engine = struct {
 
 pub const quic = struct {
     pub const connection = @import("quic/connection.zig");
-    pub const stream = @import("quic/stream.zig");
 };
 
 pub const http3 = struct {

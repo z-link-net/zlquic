@@ -298,7 +298,7 @@ pub fn closeWithKind(self: anytype, is_app: bool, error_code: u64, reason: []con
 
     self.close_payload_len = FrameWriter.writeConnectionClose(&self.close_payload, is_app, error_code, if (is_app) null else 0, reason) catch return;
     self.close_pending = true;
-    self.tryQueueClose();
+    tryQueueClose(self);
 }
 
 /// 立即释放已完成且 FIN 已收到的 Stream（回收集合满时的兜底）。

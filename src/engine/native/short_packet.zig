@@ -41,6 +41,10 @@ const key_update = @import("key_update.zig");
 const h3_adapter = @import("h3_adapter.zig");
 const h3_tunnel = @import("h3_tunnel.zig");
 const qpack_mod = @import("../../http3/qpack.zig");
+const connection_flow = @import("connection_flow.zig");
+const connection_migration = @import("connection_migration.zig");
+const connection_response = @import("connection_response.zig");
+const connection_stream = @import("connection_stream.zig");
 const FrameIterator = frame.FrameIterator;
 const Frame = frame.Frame;
 const FrameWriter = frame.FrameWriter;
@@ -135,7 +139,7 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                 if (st == null) {
                     if (try self.validateReclaimedStream(sf.stream_id, sf.offset, sf.data.len, sf.fin)) continue;
                     if (self.streams.count() + self.reclaimed_streams.range_count >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
-                    const new_stream = try self.acquireStream(sf.stream_id);
+                    const new_stream = try connection_stream.acquireStream(self, sf.stream_id);
                     errdefer self.releaseStream(new_stream);
                     try new_stream.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
                     try self.streams.put(self.allocator, sf.stream_id, new_stream);
@@ -173,7 +177,7 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                             }
                         }
                     }
-                    if (delivered and st.?.fin_received) try self.finishClientStream(sf.stream_id);
+                    if (delivered and st.?.fin_received) try connection_flow.finishClientStream(self, sf.stream_id);
                     continue;
                 }
                 const is_uni = (sf.stream_id & 0x02) != 0;
@@ -318,7 +322,7 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                                         try combined.appendSlice(self.allocator, base.items);
                                         if (resp_stable and resp_body.len > 0) {
                                             const hdr_owned = try combined.toOwnedSlice(self.allocator);
-                                            try self.queueResponseBorrowed(sf.stream_id, hdr_owned, resp_body);
+                                            try connection_response.queueResponseBorrowed(self, sf.stream_id, hdr_owned, resp_body);
                                         } else {
                                             const owned = try combined.toOwnedSlice(self.allocator);
                                             try self.queueResponseOwned(sf.stream_id, owned);
@@ -333,7 +337,7 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                                             http3_server.getResponseTemplate(resp_status, resp_headers, resp_body);
 
                                         if (matched_template) |tmpl| {
-                                            try self.queueResponseStatic(sf.stream_id, tmpl);
+                                            try connection_response.queueResponseStatic(self, sf.stream_id, tmpl);
                                             st.?.response_sent = true;
                                             dispatched = true;
                                         } else if (resp_stable and resp_body.len > 0) {
@@ -348,7 +352,7 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                                             };
                                             try http3_server.encodeResponse(h3_hdr, &hdr_arr, self.allocator);
                                             const hdr_owned = try hdr_arr.toOwnedSlice(self.allocator);
-                                            try self.queueResponseBorrowed(sf.stream_id, hdr_owned, resp_body);
+                                            try connection_response.queueResponseBorrowed(self, sf.stream_id, hdr_owned, resp_body);
                                             st.?.response_sent = true;
                                             dispatched = true;
                                         } else {
@@ -417,7 +421,7 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                 if (!self.is_server and
                     (self.stream_tx_finished.contains(reset.stream_id) or self.stream_tx_reset.contains(reset.stream_id)))
                 {
-                    try self.finishClientStream(reset.stream_id);
+                    try connection_flow.finishClientStream(self, reset.stream_id);
                 }
             },
             .connection_close => {
@@ -615,7 +619,7 @@ pub fn queuePathResponse(self: anytype, data: [8]u8) !void {
     if (!self.appKeysReady()) return;
     if (self.gate.state != .established and self.gate.state != .closing) return;
     const dst: ?RemoteAddr = if (self.validation_only) (self.validation_addr orelse self.candidate_addr) else null;
-    if (dst != null and !self.candidateAllows(64)) return;
+    if (dst != null and !connection_migration.candidateAllows(self, 64)) return;
     var payload: [9]u8 = undefined;
     const len = try FrameWriter.writePathResponse(&payload, data);
     const slot = try self.reserveSpaceFor(.app, false);
@@ -630,7 +634,7 @@ pub fn queuePathResponse(self: anytype, data: [8]u8) !void {
     slot.space = .app;
     // 候选路径上的挑战必须在同一路径回送，不能回落到旧路径。
     slot.dst_addr = dst;
-    if (dst) |d| self.noteCandidateBytesSent(d, slot.len);
+    if (dst) |d| connection_migration.noteCandidateBytesSent(self, d, slot.len);
     self.app_space.next_tx_pn += 1;
 }
 
@@ -675,7 +679,7 @@ fn sendPathChallenge(self: anytype, data: [8]u8, dst: ?RemoteAddr) !void {
     slot.pto_probe = false;
     slot.space = .app;
     slot.dst_addr = dst;
-    if (dst) |d| self.noteCandidateBytesSent(d, slot.len);
+    if (dst) |d| connection_migration.noteCandidateBytesSent(self, d, slot.len);
     self.app_space.next_tx_pn += 1;
 }
 
@@ -685,7 +689,7 @@ pub fn onPathResponse(self: anytype, data: [8]u8) bool {
     if (self.path_challenge) |expected| {
         if (std.mem.eql(u8, &expected, &data)) {
             if (self.candidate_addr) |candidate| {
-                self.promoteCandidate(candidate);
+                connection_migration.promoteCandidate(self, candidate);
             } else {
                 self.path_challenge = null;
                 self.path_validated = true;
@@ -697,7 +701,7 @@ pub fn onPathResponse(self: anytype, data: [8]u8) bool {
         if (slot) |extra| {
             if (extra.challenge) |expected| {
                 if (std.mem.eql(u8, &expected, &data)) {
-                    self.promoteCandidate(extra.addr);
+                    connection_migration.promoteCandidate(self, extra.addr);
                     return true;
                 }
             }

@@ -11,6 +11,9 @@ const http3_server = @import("../../http3/server.zig");
 const transport_params = @import("transport_params.zig");
 const recovery = @import("recovery.zig");
 const congestion = @import("congestion.zig");
+const connection_flow = @import("connection_flow.zig");
+const connection_response = @import("connection_response.zig");
+const connection_stream = @import("connection_stream.zig");
 
 const NativeConnection = connection_mod.NativeConnection;
 const ConnectionId = connection_mod.ConnectionId;
@@ -78,17 +81,17 @@ test "connection: client bidi stream is reclaimed after FIN delivery" {
     try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
 
     const id = try conn.openBidiStream();
-    const st = try conn.acquireStream(id);
+    const st = try connection_stream.acquireStream(conn, id);
     try st.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
     _ = try st.ingestRxDataAtOffset(0, "ok", true);
     try conn.streams.put(a, id, st);
     try conn.stream_rx_delivered.put(a, id, 2);
 
-    try conn.finishClientStream(id);
+    try connection_flow.finishClientStream(conn, id);
     try std.testing.expect(conn.streams.get(id) != null);
     try std.testing.expect(conn.stream_rx_delivered.get(id) == null);
 
-    conn.sweepReclaimableStreams();
+    connection_response.sweepReclaimableStreams(conn);
     try std.testing.expect(conn.streams.get(id) == null);
     try std.testing.expect(try conn.validateReclaimedStream(id, 0, 2, true));
 }
@@ -610,7 +613,7 @@ test "connection: full response queue releases transferred buffer" {
     const conn = try testStreamConnection(testing.allocator, provider.provider());
     defer conn.deinit();
     for (0..PendingResponses.CAPACITY) |i| {
-        try conn.queueResponseStatic(@intCast(i * 4), "x");
+        try connection_response.queueResponseStatic(conn, @intCast(i * 4), "x");
     }
     const owned = try testing.allocator.dupe(u8, "dynamic");
     try testing.expectError(error.StreamStateCapacity, conn.queueResponseOwned(1024, owned));
@@ -633,7 +636,7 @@ test "connection: HTTP3 response remains owned across queue refill" {
     const body = try testing.allocator.alloc(u8, 11 * 1200);
     defer testing.allocator.free(body);
     @memset(body, 'x');
-    try conn.queueResponse(0, body);
+    try connection_response.queueResponse(conn, 0, body);
     // queueResponse 仅入队；出站由包末/引擎驱动的统一 flush 点执行（回收与帧处理指针隔离）。
     conn.flushResponses();
     try testing.expectEqual(@as(usize, MAX_PENDING_TX - 1), conn.gate.tx_count);
@@ -659,7 +662,7 @@ test "connection: borrowed body streams headers then body without copying" {
     defer testing.allocator.free(body);
     @memset(body, 'b');
     const headers = try testing.allocator.dupe(u8, "hdr");
-    try conn.queueResponseBorrowed(0, headers, body);
+    try connection_response.queueResponseBorrowed(conn, 0, headers, body);
     const wire_prefix = conn.pending_response_bytes;
     conn.flushResponses();
 

@@ -16,6 +16,9 @@ const trans_p = @import("../../transport_provider.zig");
 const config_mod = @import("../../config.zig");
 const QuicConfig = config_mod.QuicConfig;
 const http3_server = @import("../../http3/server.zig");
+const connection_migration = @import("connection_migration.zig");
+const connection_response = @import("connection_response.zig");
+const connection_tx = @import("connection_tx.zig");
 
 pub const packet = @import("packet.zig");
 pub const frame = @import("frame.zig");
@@ -354,12 +357,12 @@ pub const NativeQuicEngine = struct {
                         // RFC 9000 §9：CID 命中但地址变化。候选路径只处理
                         // PATH_CHALLENGE/PATH_RESPONSE；未知地址先发起校验，
                         // 校验成功前不处理应用数据。
-                        if (conn.isCandidateDatagram(dgram)) {
-                            conn.ingestValidationDatagramFrom(NativeConnection.datagramAddr(dgram), dgram.data, now_ts) catch |err| {
+                        if (connection_migration.isCandidateDatagram(conn, dgram)) {
+                            connection_migration.ingestValidationDatagramFrom(conn, connection_migration.datagramAddr(dgram), dgram.data, now_ts) catch |err| {
                                 std.log.warn("ingestValidationDatagram failed: {}", .{err});
                             };
                             if (conn.gate.tx_count > 0) self.markTxPending(conn);
-                        } else if (conn.startMigrationFromDatagram(dgram, now_ts)) {
+                        } else if (connection_migration.startMigrationFromDatagram(conn, dgram, now_ts)) {
                             if (conn.gate.tx_count > 0) self.markTxPending(conn);
                         }
                         continue;
@@ -616,7 +619,7 @@ pub const NativeQuicEngine = struct {
                         self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                     }
                 }
-                conn.consumePendingTxPacket(self.cached_ts);
+                connection_tx.consumePendingTxPacket(conn, self.cached_ts);
                 total_pkts_sent += 1;
             }
             if (conn != last_conn) {
@@ -663,7 +666,7 @@ pub const NativeQuicEngine = struct {
         const conn = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
         if (conn.gate.state != .established) return error.ConnectionNotEstablished;
         // 复用既有 pending_responses 队列：分片发送、流控/拥塞门控与流回收集成一处置。
-        try conn.appendResponseChunk(stream_id, data, fin);
+        try connection_response.appendResponseChunk(conn, stream_id, data, fin);
         conn.flushResponses();
         if (conn.gate.tx_count > 0) self.markTxPending(conn);
     }
