@@ -131,6 +131,7 @@ pub const NativeQuicEngine = struct {
     rx_unknown_dcid: u64 = 0,
     /// 上一次报出 unknown DCID 的时刻（ns，取自 ingest 入参，不额外读时钟）。
     rx_unknown_dcid_at: u64 = 0,
+    unvalidated_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, cfg: QuicConfig) !*NativeQuicEngine {
         return initWithProviders(allocator, cfg, null, null);
@@ -272,6 +273,10 @@ pub const NativeQuicEngine = struct {
                 var initial_ingested = false;
                 if (conn_opt == null and lh.packet_type == .initial) {
                     if (self.draining or self.active_conns.items.len >= self.config.max_connections) continue;
+                    const unvalidated_limit = @min(self.config.max_connections, self.config.max_unvalidated_connections);
+                    if (self.unvalidated_count >= unvalidated_limit) {
+                        if (!self.evictOldestUnvalidatedConnection()) continue;
+                    }
                     // 首包 Client Initial：先本地创建并完成认证解包，成功后才发布到连接表。
                     const server_scid = self.generateServerScid(lh.dcid) orelse continue;
                     const new_conn = try NativeConnection.init(
@@ -308,6 +313,7 @@ pub const NativeQuicEngine = struct {
                     self.earliest_expiry = @min(self.earliest_expiry, self.connectionDeadline(new_conn));
                     published = true;
                     initial_ingested = true;
+                    if (!new_conn.gate.address_validated) self.unvalidated_count += 1;
 
                     conn_opt = new_conn;
                 }
@@ -315,10 +321,12 @@ pub const NativeQuicEngine = struct {
                 if (conn_opt) |conn| {
                     if (!initial_ingested) {
                         if (!conn.matchesDatagram(dgram)) continue;
+                        const was_unvalidated = !conn.gate.address_validated;
                         conn.ingestDatagram(dgram.data, now_ts) catch |err| {
                             std.log.warn("ingestDatagram failed: {}", .{err});
                             closeForIngestError(conn, err);
                         };
+                        if (was_unvalidated and conn.gate.address_validated) self.unvalidated_count -|= 1;
                     }
                     if (conn.recoveryDeadline()) |dl| {
                         self.earliest_expiry = @min(self.earliest_expiry, dl);
@@ -907,7 +915,19 @@ pub const NativeQuicEngine = struct {
                 break;
             }
         }
+        if (!conn.gate.address_validated) self.unvalidated_count -|= 1;
         conn.deinit();
+    }
+
+    fn evictOldestUnvalidatedConnection(self: *NativeQuicEngine) bool {
+        var victim: ?*NativeConnection = null;
+        for (self.active_conns.items) |conn| {
+            if (conn.gate.address_validated) continue;
+            if (victim == null or conn.created_at_ts < victim.?.created_at_ts) victim = conn;
+        }
+        const conn = victim orelse return false;
+        self.removeConnection(conn);
+        return true;
     }
 
     pub fn cleanupExpiredConnections(self: *NativeQuicEngine, now_ns: i128) usize {

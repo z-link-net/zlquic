@@ -6,6 +6,9 @@ const oid_ml_dsa_65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x1
 const oid_cn = [_]u8{ 0x55, 0x04, 0x03 };
 const oid_san = [_]u8{ 0x55, 0x1D, 0x11 };
 const oid_basic_constraints = [_]u8{ 0x55, 0x1D, 0x13 };
+const oid_key_usage = [_]u8{ 0x55, 0x1D, 0x0F };
+const oid_ext_key_usage = [_]u8{ 0x55, 0x1D, 0x25 };
+const oid_eku_ocsp_signing = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 };
 const oid_sha256 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 };
 const oid_ocsp_basic = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01 };
 
@@ -28,6 +31,7 @@ pub const Parsed = struct {
     is_ca: bool,
     not_before: []const u8,
     not_after: []const u8,
+    extensions_raw: ?[]const u8 = null,
 };
 
 /// 实验性 ML-DSA-65 叶证书 + 自签 CA 证书。
@@ -140,7 +144,7 @@ fn spki(allocator: std.mem.Allocator, public_key: []const u8) ![]u8 {
     return seq(allocator, &.{ alg, bit });
 }
 
-fn extensions(allocator: std.mem.Allocator, common_name: []const u8, is_ca: bool) ![]u8 {
+fn extensions(allocator: std.mem.Allocator, common_name: []const u8, is_ca: bool, ocsp_responder: bool) ![]u8 {
     const san_oid = try tlv(allocator, 0x06, &oid_san);
     defer allocator.free(san_oid);
     const dns = try tlv(allocator, 0x82, common_name);
@@ -160,7 +164,29 @@ fn extensions(allocator: std.mem.Allocator, common_name: []const u8, is_ca: bool
     const bc = try seq(allocator, &.{ bc_oid, bc_value });
     defer allocator.free(bc);
 
-    const list = try seq(allocator, &.{ san, bc });
+    const list = if (ocsp_responder) blk: {
+        const eku_oid = try tlv(allocator, 0x06, &oid_ext_key_usage);
+        defer allocator.free(eku_oid);
+        const ocsp_oid = try tlv(allocator, 0x06, &oid_eku_ocsp_signing);
+        defer allocator.free(ocsp_oid);
+        const eku_list = try seq(allocator, &.{ocsp_oid});
+        defer allocator.free(eku_list);
+        const eku_value = try tlv(allocator, 0x04, eku_list);
+        defer allocator.free(eku_value);
+        const eku = try seq(allocator, &.{ eku_oid, eku_value });
+        defer allocator.free(eku);
+
+        const ku_oid = try tlv(allocator, 0x06, &oid_key_usage);
+        defer allocator.free(ku_oid);
+        const ku_bits = try tlv(allocator, 0x03, &[_]u8{ 0x07, 0x80 });
+        defer allocator.free(ku_bits);
+        const ku_value = try tlv(allocator, 0x04, ku_bits);
+        defer allocator.free(ku_value);
+        const ku = try seq(allocator, &.{ ku_oid, ku_value });
+        defer allocator.free(ku);
+
+        break :blk try seq(allocator, &.{ san, bc, ku, eku });
+    } else try seq(allocator, &.{ san, bc });
     defer allocator.free(list);
     return tlv(allocator, 0xa3, list);
 }
@@ -174,6 +200,7 @@ fn buildCertificate(
     not_before: []const u8,
     not_after: []const u8,
     is_ca: bool,
+    ocsp_responder: bool,
 ) ![]u8 {
     const version = try tlv(allocator, 0xa0, &[_]u8{ 0x02, 0x01, 0x02 });
     defer allocator.free(version);
@@ -189,7 +216,7 @@ fn buildCertificate(
     defer allocator.free(subject);
     const public_info = try spki(allocator, subject_public_key);
     defer allocator.free(public_info);
-    const exts = try extensions(allocator, subject_common_name, is_ca);
+    const exts = try extensions(allocator, subject_common_name, is_ca, ocsp_responder);
     defer allocator.free(exts);
 
     const tbs = try seq(allocator, &.{ version, serial, alg, issuer, valid, subject, public_info, exts });
@@ -224,6 +251,7 @@ pub fn generate(
         not_before,
         not_after,
         true,
+        false,
     );
     return .{ .cert_der = certificate, .key_seed = seed, .public_key = public_key };
 }
@@ -253,6 +281,7 @@ pub fn generateChain(
         not_before,
         not_after,
         true,
+        false,
     );
     errdefer allocator.free(ca_cert);
     const leaf_cert = try buildCertificate(
@@ -263,6 +292,7 @@ pub fn generateChain(
         &ca_kp,
         not_before,
         not_after,
+        false,
         false,
     );
     return .{
@@ -304,6 +334,7 @@ pub fn generateHierarchy(
         not_before,
         not_after,
         true,
+        false,
     );
     errdefer allocator.free(root_cert);
     const intermediate_cert = try buildCertificate(
@@ -315,6 +346,7 @@ pub fn generateHierarchy(
         not_before,
         not_after,
         true,
+        false,
     );
     errdefer allocator.free(intermediate_cert);
     const leaf_cert = try buildCertificate(
@@ -325,6 +357,7 @@ pub fn generateHierarchy(
         &intermediate_kp,
         not_before,
         not_after,
+        false,
         false,
     );
     return .{
@@ -437,9 +470,11 @@ pub fn parse(cert_der: []const u8) !Parsed {
     if (public_key.len != MLDSA65.PublicKey.encoded_length) return error.InvalidCertificate;
 
     var is_ca = false;
+    var extensions_raw: ?[]const u8 = null;
     if (spki_tlv.rest.len > 0) {
         const exts_tlv = try readTlv(spki_tlv.rest);
         is_ca = try parseExtensionsIsCa(exts_tlv.tlv);
+        extensions_raw = exts_tlv.tlv.raw;
     }
 
     var name_fields = subject.tlv.content;
@@ -476,6 +511,7 @@ pub fn parse(cert_der: []const u8) !Parsed {
         .is_ca = is_ca,
         .not_before = before_tlv.tlv.content,
         .not_after = after_tlv.tlv.content,
+        .extensions_raw = extensions_raw,
     };
 }
 
@@ -756,6 +792,54 @@ pub fn generateOcspForCertificates(
     return generateOcspResponse(allocator, leaf, issuer, &issuer_key, produced_at, this_update, next_update);
 }
 
+fn verifyOcspResponderCert(der: []const u8, issuer: Parsed, now_ts: i64) !Parsed {
+    const cert = try parse(der);
+    try verifyIssuedBy(cert, issuer);
+    try verifyValidity(cert, now_ts);
+    const raw = cert.extensions_raw orelse return error.OcspResponderMissingEku;
+    const exts_tlv = try readTlv(raw);
+    if (exts_tlv.tlv.tag != 0xa3) return error.InvalidCertificate;
+    const list = try readTlv(exts_tlv.tlv.content);
+    if (list.tlv.tag != 0x30) return error.InvalidCertificate;
+    var eku_present = false;
+    var eku_ocsp_signing = false;
+    var ku_present = false;
+    var ku_digital_signature = false;
+    var pos = list.tlv.content;
+    while (pos.len > 0) {
+        const ext = try readTlv(pos);
+        pos = ext.rest;
+        if (ext.tlv.tag != 0x30) return error.InvalidCertificate;
+        const oid = try readTlv(ext.tlv.content);
+        if (oid.tlv.tag != 0x06) return error.InvalidCertificate;
+        var rest = oid.rest;
+        const maybe_critical = try readTlv(rest);
+        if (maybe_critical.tlv.tag == 0x01) rest = maybe_critical.rest;
+        const value = try readTlv(rest);
+        if (value.tlv.tag != 0x04) return error.InvalidCertificate;
+        if (std.mem.eql(u8, oid.tlv.content, &oid_ext_key_usage)) {
+            const seq_tlv = try readTlv(value.tlv.content);
+            if (seq_tlv.tlv.tag != 0x30) return error.InvalidCertificate;
+            eku_present = true;
+            var ep = seq_tlv.tlv.content;
+            while (ep.len > 0) {
+                const eoid = try readTlv(ep);
+                ep = eoid.rest;
+                if (eoid.tlv.tag != 0x06) return error.InvalidCertificate;
+                if (std.mem.eql(u8, eoid.tlv.content, &oid_eku_ocsp_signing)) eku_ocsp_signing = true;
+            }
+        } else if (std.mem.eql(u8, oid.tlv.content, &oid_key_usage)) {
+            const bits = try readTlv(value.tlv.content);
+            if (bits.tlv.tag != 0x03 or bits.tlv.content.len < 2) return error.InvalidCertificate;
+            ku_present = true;
+            ku_digital_signature = (bits.tlv.content[1] & 0x80) != 0;
+        }
+    }
+    if (!eku_present or !eku_ocsp_signing) return error.OcspResponderMissingEku;
+    if (ku_present and !ku_digital_signature) return error.OcspResponderKeyUsageInvalid;
+    return cert;
+}
+
 /// 校验 OCSP BasicResponse：状态 good、CertID 匹配、CA 签名有效且未过期。
 pub fn verifyOcspResponse(
     leaf: Parsed,
@@ -795,9 +879,7 @@ pub fn verifyOcspResponse(
         if (certs_seq.tlv.tag != 0x30) return error.InvalidOcspResponse;
         const cert_tlv = try readTlv(certs_seq.tlv.content);
         if (cert_tlv.tlv.tag != 0x30) return error.InvalidOcspResponse;
-        const parsed_cert = try parse(cert_tlv.tlv.raw);
-        try verifyIssuedBy(parsed_cert, issuer);
-        try verifyValidity(parsed_cert, now_ts);
+        const parsed_cert = try verifyOcspResponderCert(cert_tlv.tlv.raw, issuer, now_ts);
         responder_cert = parsed_cert;
     }
     const signer = responder_cert orelse issuer;
@@ -808,7 +890,15 @@ pub fn verifyOcspResponse(
     const responder = try readTlv(tbs.tlv.content);
     if (responder.tlv.tag == 0xa1) {
         if (!std.mem.eql(u8, responder.tlv.content, signer.subject)) return error.OcspResponderMismatch;
-    } else if (responder.tlv.tag != 0xa2) {
+    } else if (responder.tlv.tag == 0xa2) {
+        var key_hash_bytes = responder.tlv.content;
+        if (readTlv(responder.tlv.content)) |inner| {
+            if (inner.tlv.tag == 0x04 and inner.rest.len == 0) key_hash_bytes = inner.tlv.content;
+        } else |_| {}
+        var expected_by_key: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(issuer.public_key, &expected_by_key, .{});
+        if (!std.mem.eql(u8, key_hash_bytes, &expected_by_key)) return error.OcspResponderMismatch;
+    } else {
         return error.InvalidOcspResponse;
     }
     const produced = try readTlv(responder.rest);
@@ -857,15 +947,13 @@ pub fn verifyOcspResponse(
         if (this_update.tlv.tag != 0x18) return error.InvalidOcspResponse;
         const this_ts = try parseGeneralizedTime(this_update.tlv.content);
         if (now_ts < this_ts - 300) return error.OcspNotYetValid;
-        if (this_update.rest.len > 0) {
-            const next_field = try readTlv(this_update.rest);
-            if (next_field.tlv.tag == 0xa0) {
-                const next_time = try readTlv(next_field.tlv.content);
-                if (next_time.tlv.tag != 0x18) return error.InvalidOcspResponse;
-                const next_ts = try parseGeneralizedTime(next_time.tlv.content);
-                if (now_ts > next_ts) return error.OcspExpired;
-            }
-        }
+        if (this_update.rest.len == 0) return error.OcspNextUpdateMissing;
+        const next_field = try readTlv(this_update.rest);
+        if (next_field.tlv.tag != 0xa0) return error.OcspNextUpdateMissing;
+        const next_time = try readTlv(next_field.tlv.content);
+        if (next_time.tlv.tag != 0x18) return error.InvalidOcspResponse;
+        const next_ts = try parseGeneralizedTime(next_time.tlv.content);
+        if (now_ts > next_ts) return error.OcspExpired;
         return;
     }
     return error.OcspSerialMismatch;
@@ -1299,6 +1387,7 @@ pub fn generateDelegatedResponder(
         not_before,
         not_after,
         false,
+        true,
     );
     return .{ .cert_der = cert, .key_seed = responder_seed };
 }
@@ -1352,6 +1441,34 @@ test "mldsa_cert: verifies delegated OCSP responder" {
     );
     defer allocator.free(response);
     try verifyOcspResponse(leaf, intermediate, response, 1767225600);
+
+    const responder_keypair = try MLDSA65.KeyPair.generateDeterministic([_]u8{0xb4} ** 32);
+    const responder_public = responder_keypair.public_key.toBytes();
+    const intermediate_keypair = try MLDSA65.KeyPair.generateDeterministic(hierarchy.intermediate_key_seed);
+    const no_eku_cert = try buildCertificate(
+        allocator,
+        "plain-responder",
+        intermediate.common_name,
+        &responder_public,
+        &intermediate_keypair,
+        "260101000000Z",
+        "300101000000Z",
+        false,
+        false,
+    );
+    defer allocator.free(no_eku_cert);
+    const bad_response = try generateOcspResponseDelegated(
+        allocator,
+        leaf,
+        intermediate,
+        no_eku_cert,
+        &responder_keypair,
+        &produced,
+        &this_update,
+        &next_update,
+    );
+    defer allocator.free(bad_response);
+    try std.testing.expectError(error.OcspResponderMissingEku, verifyOcspResponse(leaf, intermediate, bad_response, 1767225600));
 }
 
 /// 构建 OCSPRequest（无签名、SHA-256 CertID），供上层通过 HTTP 等传输发送。

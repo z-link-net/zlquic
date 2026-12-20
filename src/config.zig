@@ -12,6 +12,8 @@ pub const QuicConfig = struct {
 
     // 连接参数
     max_connections: usize = 65536,
+    /// 未完成地址验证（未收到可解密的 Handshake 包）的连接上限，超限时驱逐最旧的未验证连接。
+    max_unvalidated_connections: usize = 512,
     /// 本端在 transport parameters 中宣告的 max_idle_timeout（RFC 9000 §18.2），
     /// 经 engine.applyConfig 接线到 params.max_idle_timeout。实际断开时间取
     /// min(本端宣告, 对端宣告)，0 表示不宣告（不启用空闲超时）。
@@ -129,6 +131,7 @@ pub const QuicConfig = struct {
         if (self.initial_ptu < 1200 or self.max_ptu < self.initial_ptu or self.max_ptu > 65527) {
             return error.InvalidConfig;
         }
+        if (self.max_unvalidated_connections == 0) return error.InvalidConfig;
         // RFC 9000 §5.1.1：本端发放的 CID 长度必须在 1..=20 之间；
         // 0 会让 ngtcp2 无法生成可用 CID，>20 违反协议上限。
         if (self.max_connection_id_length == 0 or self.max_connection_id_length > 20) {

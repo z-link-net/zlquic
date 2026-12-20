@@ -9,6 +9,7 @@ pub const Error = error{
     CertificateKeyUsageInvalid,
     CertificatePathLengthExceeded,
     CertificateExtKeyUsageInvalid,
+    CertificateWeakSignatureAlgorithm,
 };
 
 const Tlv = struct {
@@ -219,7 +220,37 @@ fn parseExtensions(cert_der: []const u8) Error!ExtensionInfo {
     return info;
 }
 
+const oid_sha256_rsa = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B };
+const oid_sha384_rsa = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C };
+const oid_sha512_rsa = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D };
+const oid_ecdsa_sha256 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
+const oid_ecdsa_sha384 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03 };
+const oid_ecdsa_sha512 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04 };
+const oid_ed25519 = [_]u8{ 0x2B, 0x65, 0x70 };
+
+fn validateSignatureAlgorithm(cert_der: []const u8) Error!void {
+    var outer_pos: usize = 0;
+    const outer = try readTlv(cert_der, &outer_pos);
+    if (outer.tag != 0x30 or outer_pos != cert_der.len) return error.InvalidCertificate;
+    var pos: usize = 0;
+    _ = try readTlv(outer.content, &pos);
+    const alg_seq = try readTlv(outer.content, &pos);
+    if (alg_seq.tag != 0x30) return error.InvalidCertificate;
+    var ap: usize = 0;
+    const oid = try readTlv(alg_seq.content, &ap);
+    if (oid.tag != 0x06 or oid.content.len == 0) return error.InvalidCertificate;
+    const allowed = std.mem.eql(u8, oid.content, &oid_sha256_rsa) or
+        std.mem.eql(u8, oid.content, &oid_sha384_rsa) or
+        std.mem.eql(u8, oid.content, &oid_sha512_rsa) or
+        std.mem.eql(u8, oid.content, &oid_ecdsa_sha256) or
+        std.mem.eql(u8, oid.content, &oid_ecdsa_sha384) or
+        std.mem.eql(u8, oid.content, &oid_ecdsa_sha512) or
+        std.mem.eql(u8, oid.content, &oid_ed25519);
+    if (!allowed) return error.CertificateWeakSignatureAlgorithm;
+}
+
 pub fn validateLeaf(cert_der: []const u8, purpose: Purpose) Error!void {
+    try validateSignatureAlgorithm(cert_der);
     const info = try parseExtensions(cert_der);
     if (!info.eku_present) return;
     if (info.eku_any) return;
@@ -231,6 +262,7 @@ pub fn validateLeaf(cert_der: []const u8, purpose: Purpose) Error!void {
 }
 
 pub fn validateIssuer(cert_der: []const u8, ca_below: usize) Error!void {
+    try validateSignatureAlgorithm(cert_der);
     const info = try parseExtensions(cert_der);
     const bc = info.basic_constraints orelse return error.CertificateNotCertificateAuthority;
     if (!bc.is_ca) return error.CertificateNotCertificateAuthority;
@@ -288,7 +320,13 @@ fn appendDerTlv(list: *Buf, allocator: std.mem.Allocator, tag: u8, content: []co
     try list.appendSlice(allocator, content);
 }
 
+const test_sha256_alg = [_]u8{ 0x30, 0x0B, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B };
+
 fn makeTestCert(allocator: std.mem.Allocator, specs: []const ExtSpec, with_extensions: bool) ![]u8 {
+    return makeTestCertWithAlg(allocator, specs, with_extensions, &test_sha256_alg);
+}
+
+fn makeTestCertWithAlg(allocator: std.mem.Allocator, specs: []const ExtSpec, with_extensions: bool, sig_alg: []const u8) ![]u8 {
     var tbs: Buf = .empty;
     defer tbs.deinit(allocator);
     try tbs.appendSlice(allocator, &[_]u8{ 0xA0, 0x03, 0x02, 0x01, 0x02 });
@@ -323,7 +361,7 @@ fn makeTestCert(allocator: std.mem.Allocator, specs: []const ExtSpec, with_exten
     defer tbs_tlv.deinit(allocator);
     try appendDerTlv(&tbs_tlv, allocator, 0x30, tbs.items);
     try cert.appendSlice(allocator, tbs_tlv.items);
-    try cert.appendSlice(allocator, &[_]u8{ 0x30, 0x00 });
+    try cert.appendSlice(allocator, sig_alg);
     try cert.appendSlice(allocator, &[_]u8{ 0x03, 0x01, 0x00 });
     var out: Buf = .empty;
     errdefer out.deinit(allocator);
@@ -377,8 +415,16 @@ test "x509_constraints: leaf EKU is enforced by purpose" {
     const eku_client = [_]u8{ 0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
     const eku_both = [_]u8{
         0x30, 0x14,
-        0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
-        0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02,
+        0x06, 0x08,
+        0x2B, 0x06,
+        0x01, 0x05,
+        0x05, 0x07,
+        0x03, 0x01,
+        0x06, 0x08,
+        0x2B, 0x06,
+        0x01, 0x05,
+        0x05, 0x07,
+        0x03, 0x02,
     };
     const server_specs = [_]ExtSpec{.{ .oid = &oid_ext_key_usage, .value = &eku_server }};
     const server_cert = try makeTestCert(alloc, &server_specs, true);
@@ -402,4 +448,18 @@ test "x509_constraints: leaf EKU is enforced by purpose" {
     defer alloc.free(no_eku_cert);
     try validateLeaf(no_eku_cert, .server_auth);
     try validateLeaf(no_eku_cert, .client_auth);
+}
+
+test "x509_constraints: weak SHA-1/RSA signature algorithms are rejected" {
+    const alloc = std.testing.allocator;
+    const sha1_alg = [_]u8{ 0x30, 0x0B, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05 };
+    const weak_leaf = try makeTestCertWithAlg(alloc, &.{}, false, &sha1_alg);
+    defer alloc.free(weak_leaf);
+    try std.testing.expectError(error.CertificateWeakSignatureAlgorithm, validateLeaf(weak_leaf, .server_auth));
+    try std.testing.expectError(error.CertificateWeakSignatureAlgorithm, validateIssuer(weak_leaf, 0));
+
+    const sha224_alg = [_]u8{ 0x30, 0x0B, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0E };
+    const weak224 = try makeTestCertWithAlg(alloc, &.{}, false, &sha224_alg);
+    defer alloc.free(weak224);
+    try std.testing.expectError(error.CertificateWeakSignatureAlgorithm, validateLeaf(weak224, .server_auth));
 }

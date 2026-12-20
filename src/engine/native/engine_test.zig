@@ -504,6 +504,44 @@ test "engine: invalid Initial does not publish or retain a connection" {
     }
 }
 
+test "engine: unvalidated Initial flood is bounded and evicts oldest pending connection" {
+    const testing = std.testing;
+    const engine = try NativeQuicEngine.init(testing.allocator, .{
+        .max_unvalidated_connections = 2,
+    });
+    defer engine.deinit();
+    const ev2 = engine.quicEngineV2();
+    var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = dcp.provider();
+
+    var first_dcid: trait.ConnectionId = undefined;
+    for (0..3) |i| {
+        var dcid_bytes: [8]u8 = undefined;
+        dcid_bytes[0] = 0x40 + @as(u8, @intCast(i));
+        @memset(dcid_bytes[1..], 0x11 + @as(u8, @intCast(i)));
+        const dcid = trait.ConnectionId.init(&dcid_bytes);
+        if (i == 0) first_dcid = dcid;
+        const scid = trait.ConnectionId.init(&[_]u8{ 0x90, 0x91, 0x92, 0x93 });
+        var sec = try crypto.deriveInitialKeys(prov, dcid);
+        defer sec.secureClear();
+        var keys = try crypto.LevelCrypto.initClientInitial(prov, &sec);
+        defer keys.deinit(prov);
+
+        var payload: [256]u8 = undefined;
+        var pos: usize = 0;
+        pos += try frame.FrameWriter.writeCrypto(payload[pos..], 0, "CLIENT_HELLO");
+        pos += try frame.FrameWriter.writePadding(payload[pos..], 120 - pos);
+        var wire: [1200]u8 = @splat(0);
+        const wire_len = try crypto.protectLongPacket(prov, &keys, .initial, packet.QUIC_VERSION_V1, dcid, scid, &.{}, 0, 2, payload[0..pos], &wire);
+        const dgrams = [_]trans_p.UdpDatagram{.{ .data = wire[0..], .remote_ip = 0x7f000001, .remote_port = @intCast(54000 + i) }};
+        _ = wire_len;
+        try testing.expectEqual(@as(u32, 1), try ev2.ingestBatch(&dgrams, 1000 + i));
+    }
+    try testing.expectEqual(@as(usize, 2), engine.active_conns.items.len);
+    try testing.expectEqual(@as(usize, 2), engine.unvalidated_count);
+    try testing.expect(!engine.connections.contains(first_dcid));
+}
+
 test "engine: NativeQuicEngine with real POSIX UDP loopback socket handshake" {
     const testing = std.testing;
     const allocator = testing.allocator;
