@@ -235,6 +235,11 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                                 req.conn_cid = self.scid.data;
                                 req.conn_cid_len = self.scid.len;
                                 req.stream_id = sf.stream_id;
+                                // 对端 IPv4 身份（主机序转网络序，对齐 zlwebserver firewall/ACL 口径）。
+                                if (self.remote_addr.family == .ipv4 and self.remote_addr.ip != 0) {
+                                    req.peer_ip4 = self.remote_addr.ipv4NetOrder();
+                                    req.peer_known = true;
+                                }
                                 const req_allocator = if (is_scratch) scratch_allocator else self.allocator;
                                 defer req.deinit(req_allocator);
 
