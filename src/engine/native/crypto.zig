@@ -171,7 +171,11 @@ pub fn unprotectPacket(
     const full_pn = PacketNumber.decode(largest_acked_pn, truncated_pn, pn_len * 8);
 
     const total_packet_len: usize = switch (raw_hdr) {
-        .long_header => |lh| pn_offset + @as(usize, @intCast(lh.payload_length)),
+        .long_header => |lh| blk: {
+            const payload_len = std.math.cast(usize, lh.payload_length) orelse return error.BufferTooShort;
+            const total = std.math.add(usize, pn_offset, payload_len) catch return error.BufferTooShort;
+            break :blk total;
+        },
         .short_header => packet_buf.len,
     };
 
@@ -179,7 +183,8 @@ pub fn unprotectPacket(
 
     var aad_buf: [64]u8 = undefined;
     const aad_len = pn_offset + pn_len;
-    if (aad_len > aad_buf.len) return error.BufferTooShort;
+    if (aad_len > aad_buf.len or aad_len > total_packet_len) return error.BufferTooShort;
+    if (total_packet_len - aad_len < 16) return error.BufferTooShort;
     @memcpy(aad_buf[0..aad_len], packet_buf[0..aad_len]);
     aad_buf[0] = hp_res.unprotected_first;
     for (0..pn_len) |i| {
@@ -470,6 +475,33 @@ test "crypto: protectLongPacket and unprotectPacket roundtrip" {
 
     try testing.expectEqual(@as(u64, 1), unprotect_res.packet_number);
     try testing.expectEqualSlices(u8, plaintext, unprotect_res.payload);
+}
+
+test "crypto: reject long-header packet with zero or oversized payload length" {
+    const testing = std.testing;
+    var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = dcp.provider();
+    const raw_dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    const dcid = ConnectionId.init(&raw_dcid);
+    var sec = try deriveInitialKeys(prov, dcid);
+    defer sec.secureClear();
+    var server_keys = try LevelCrypto.initServerInitial(prov, &sec);
+    defer server_keys.deinit(prov);
+
+    var raw = [_]u8{0} ** 64;
+    raw[0] = 0xC0;
+    std.mem.writeInt(u32, raw[1..5], packet.QUIC_VERSION_V1, .big);
+    raw[5] = 8;
+    @memcpy(raw[6..14], &raw_dcid);
+    raw[14] = 0;
+    raw[15] = 0;
+    raw[16] = 0;
+    var out: [64]u8 = undefined;
+    try testing.expectError(error.BufferTooShort, unprotectPacket(prov, &server_keys, &raw, 0, dcid.len, &out));
+
+    raw[16] = 0x40;
+    raw[17] = 0x40;
+    try testing.expectError(error.BufferTooShort, unprotectPacket(prov, &server_keys, &raw, 0, dcid.len, &out));
 }
 
 test "crypto: RFC 9001 Appendix A.2 Client Initial Packet decryption" {

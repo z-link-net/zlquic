@@ -122,6 +122,43 @@ fn extractClientTransportParams(ch_data: []const u8) ?[]const u8 {
     return null;
 }
 
+const MAX_CLIENT_HELLO_BYTES = 16 * 1024;
+const MAX_CLIENT_HANDSHAKE_BYTES = 16 * 1024;
+
+const CryptoAppend = enum { appended, duplicate };
+
+fn appendCryptoChunk(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    max_bytes: usize,
+    offset: u64,
+    data: []const u8,
+) (error{ InvalidCryptoOffset, CryptoBufferTooLarge } || std.mem.Allocator.Error)!CryptoAppend {
+    const cur_len = buf.items.len;
+    if (cur_len > max_bytes) return error.CryptoBufferTooLarge;
+    const off = std.math.cast(usize, offset) orelse return error.InvalidCryptoOffset;
+    if (off > cur_len) return error.InvalidCryptoOffset;
+    var start: usize = 0;
+    if (off < cur_len) {
+        const overlap = cur_len - off;
+        if (overlap >= data.len) return .duplicate;
+        start = overlap;
+    }
+    const add = data[start..];
+    if (add.len > max_bytes - cur_len) return error.CryptoBufferTooLarge;
+    try buf.appendSlice(allocator, add);
+    return .appended;
+}
+
+fn mapCryptoAppendError(err: anyerror) c_int {
+    return switch (err) {
+        error.InvalidCryptoOffset => c.NGTCP2_ERR_PROTO,
+        error.CryptoBufferTooLarge => c.NGTCP2_ERR_CRYPTO,
+        error.OutOfMemory => c.NGTCP2_ERR_NOMEM,
+        else => c.NGTCP2_ERR_CRYPTO,
+    };
+}
+
 /// recvCryptoDataCallback: 处理 TLS 握手加密数据
 ///
 /// QUIC TLS 1.3 握手流程（RFC 9001 §4.2 + RFC 8446）：
@@ -150,14 +187,11 @@ pub fn recvCryptoDataCallback(
     if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_INITIAL) {
         // 缓冲 ClientHello（按 offset 拼接）
         if (ctx.ch_received) return 0;
-        const cur_len = ctx.ch_buf.items.len;
-        if (offset > cur_len) return c.NGTCP2_ERR_PROTO;
-        // 追加新数据
-        ctx.ch_buf.appendSlice(engine.allocator, data[0..datalen]) catch return c.NGTCP2_ERR_NOMEM;
-        // 数据间可能存在空洞（offset > cur_len 的情况），此处假设连续
+        _ = appendCryptoChunk(&ctx.ch_buf, engine.allocator, MAX_CLIENT_HELLO_BYTES, offset, data[0..datalen]) catch |err| return mapCryptoAppendError(err);
         const ch_data = ctx.ch_buf.items;
         if (ch_data.len < 4) return 0;
         const ch_len = (@as(usize, ch_data[1]) << 16) | (@as(usize, ch_data[2]) << 8) | ch_data[3];
+        if (ch_len > MAX_CLIENT_HELLO_BYTES - 4) return c.NGTCP2_ERR_CRYPTO;
         if (ch_data.len < 4 + ch_len) return 0; // 等待完整 ClientHello
 
         ctx.ch_received = true;
@@ -265,11 +299,13 @@ pub fn recvCryptoDataCallback(
     }
 
     if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE) {
+        if (ctx.handshake_complete) return 0;
         // 缓冲客户端 Finished（应包含完整 0x14 消息）
-        ctx.client_finished_buf.appendSlice(engine.allocator, data[0..datalen]) catch return c.NGTCP2_ERR_NOMEM;
+        _ = appendCryptoChunk(&ctx.client_finished_buf, engine.allocator, MAX_CLIENT_HANDSHAKE_BYTES, offset, data[0..datalen]) catch |err| return mapCryptoAppendError(err);
         const fin = ctx.client_finished_buf.items;
         if (fin.len < 4) return 0;
         const fin_len = (@as(usize, fin[1]) << 16) | (@as(usize, fin[2]) << 8) | fin[3];
+        if (fin_len > MAX_CLIENT_HANDSHAKE_BYTES - 4) return c.NGTCP2_ERR_CRYPTO;
         if (fin.len < 4 + fin_len) return 0; // 等待完整 Finished
 
         const state = ctx.handshake_state orelse return c.NGTCP2_ERR_CRYPTO;
@@ -897,4 +933,20 @@ pub fn recvClientInitialCallback(
     );
     std.log.debug("[RECV_INITIAL] install_initial_key rv={}", .{rv});
     return rv;
+}
+
+test "ngtcp2 callbacks: crypto chunk append handles overlap, gaps and caps" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer buf.deinit(a);
+
+    try testing.expectEqual(CryptoAppend.appended, try appendCryptoChunk(&buf, a, 8, 0, "abc"));
+    try testing.expectEqual(CryptoAppend.appended, try appendCryptoChunk(&buf, a, 8, 1, "bcXY"));
+    try testing.expectEqualStrings("abcXY", buf.items);
+    try testing.expectEqual(CryptoAppend.duplicate, try appendCryptoChunk(&buf, a, 8, 0, "ab"));
+    try testing.expectError(error.InvalidCryptoOffset, appendCryptoChunk(&buf, a, 8, 6, "z"));
+    try testing.expectEqual(CryptoAppend.appended, try appendCryptoChunk(&buf, a, 8, 5, "123"));
+    try testing.expectError(error.CryptoBufferTooLarge, appendCryptoChunk(&buf, a, 8, 8, "4"));
+    try testing.expectEqualStrings("abcXY123", buf.items);
 }

@@ -123,6 +123,8 @@ pub fn executePushPromises(
             .authority = req.authority,
             .peer_ip4 = req.peer_ip4,
             .peer_known = req.peer_known,
+            .peer_ip6 = req.peer_ip6,
+            .peer_is_v6 = req.peer_is_v6,
         };
         var pres_arena = std.heap.ArenaAllocator.init(allocator);
         defer pres_arena.deinit();

@@ -462,6 +462,48 @@ test "engine: NativeQuicEngine full handshake ingest and transmit cycle" {
     try testing.expectEqual(@as(u16, 54321), mock_tx.last_dst.port);
 }
 
+test "engine: invalid Initial does not publish or retain a connection" {
+    const testing = std.testing;
+    const engine = try NativeQuicEngine.init(testing.allocator, .{ .max_connections = 2 });
+    defer engine.deinit();
+    const ev2 = engine.quicEngineV2();
+    var dcp = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = dcp.provider();
+
+    const client_dcid = trait.ConnectionId.init(&[_]u8{ 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28 });
+    const client_scid = trait.ConnectionId.init(&[_]u8{ 0x31, 0x32, 0x33, 0x34 });
+    var client_sec = try crypto.deriveInitialKeys(prov, client_dcid);
+    defer client_sec.secureClear();
+    var client_keys = try crypto.LevelCrypto.initClientInitial(prov, &client_sec);
+    defer client_keys.deinit(prov);
+
+    var payload: [256]u8 = undefined;
+    var ppos: usize = 0;
+    ppos += try frame.FrameWriter.writeCrypto(payload[ppos..], 0, "CLIENT_HELLO");
+    ppos += try frame.FrameWriter.writePadding(payload[ppos..], 120 - ppos);
+    var wire: [1200]u8 = @splat(0);
+    const wire_len = try crypto.protectLongPacket(
+        prov,
+        &client_keys,
+        .initial,
+        packet.QUIC_VERSION_V1,
+        client_dcid,
+        client_scid,
+        &.{},
+        0,
+        2,
+        payload[0..ppos],
+        &wire,
+    );
+    wire[wire_len - 1] ^= 0xFF;
+    const dgrams = [_]trans_p.UdpDatagram{.{ .data = wire[0..], .remote_ip = 0x7f000001, .remote_port = 54321 }};
+    for (0..4) |i| {
+        try testing.expectEqual(@as(u32, 0), try ev2.ingestBatch(&dgrams, 1000 + i));
+        try testing.expectEqual(@as(usize, 0), engine.connections.count());
+        try testing.expectEqual(@as(usize, 0), engine.active_conns.items.len);
+    }
+}
+
 test "engine: NativeQuicEngine with real POSIX UDP loopback socket handshake" {
     const testing = std.testing;
     const allocator = testing.allocator;

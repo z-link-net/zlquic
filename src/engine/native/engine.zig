@@ -269,9 +269,10 @@ pub const NativeQuicEngine = struct {
                 if (lh.packet_type == .initial and dgram.data.len < 1200) continue;
 
                 var conn_opt = self.connections.get(lh.dcid);
+                var initial_ingested = false;
                 if (conn_opt == null and lh.packet_type == .initial) {
                     if (self.draining or self.active_conns.items.len >= self.config.max_connections) continue;
-                    // 首包 Client Initial：创建新 NativeConnection
+                    // 首包 Client Initial：先本地创建并完成认证解包，成功后才发布到连接表。
                     const server_scid = self.generateServerScid(lh.dcid) orelse continue;
                     const new_conn = try NativeConnection.init(
                         self.allocator,
@@ -284,6 +285,8 @@ pub const NativeQuicEngine = struct {
                         now_ts,
                         self.config.congestion_control,
                     );
+                    var published = false;
+                    defer if (!published) new_conn.deinit();
                     new_conn.config = self.config;
                     new_conn.h3_tpl = &self.h3_tpl;
                     new_conn.raw_stream_sink = self.raw_stream_sink;
@@ -293,24 +296,30 @@ pub const NativeQuicEngine = struct {
                     new_conn.max_streams_sent_bidi = h3_limits.bidi;
                     new_conn.max_streams_sent_uni = h3_limits.uni;
 
-                    // 在发布所有权前预留全部注册表容量。
-                    errdefer new_conn.deinit();
+                    new_conn.ingestDatagram(dgram.data, now_ts) catch |err| {
+                        std.log.warn("initial ingestDatagram failed: {}", .{err});
+                        continue;
+                    };
                     try self.connections.ensureUnusedCapacity(2);
                     try self.active_conns.ensureUnusedCapacity(self.allocator, 1);
                     self.connections.putAssumeCapacity(server_scid, new_conn);
                     self.connections.putAssumeCapacity(lh.dcid, new_conn);
                     self.active_conns.appendAssumeCapacity(new_conn);
                     self.earliest_expiry = @min(self.earliest_expiry, self.connectionDeadline(new_conn));
+                    published = true;
+                    initial_ingested = true;
 
                     conn_opt = new_conn;
                 }
 
                 if (conn_opt) |conn| {
-                    if (!conn.matchesDatagram(dgram)) continue;
-                    conn.ingestDatagram(dgram.data, now_ts) catch |err| {
-                        std.log.warn("ingestDatagram failed: {}", .{err});
-                        closeForIngestError(conn, err);
-                    };
+                    if (!initial_ingested) {
+                        if (!conn.matchesDatagram(dgram)) continue;
+                        conn.ingestDatagram(dgram.data, now_ts) catch |err| {
+                            std.log.warn("ingestDatagram failed: {}", .{err});
+                            closeForIngestError(conn, err);
+                        };
+                    }
                     if (conn.recoveryDeadline()) |dl| {
                         self.earliest_expiry = @min(self.earliest_expiry, dl);
                     } else if (self.earliest_expiry > now_ts + 5 * std.time.ns_per_s) {

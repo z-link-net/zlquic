@@ -73,6 +73,9 @@ pub const Request = struct {
     /// 供应用层 firewall / per-IP guard 做 L3/L4 身份裁决。默认值保证既有字面量向后兼容。
     peer_ip4: u32 = 0,
     peer_known: bool = false,
+    /// 对端 IPv6（16 字节网络序，仅 peer_is_v6=true 时有效）。
+    peer_ip6: [16]u8 = [_]u8{0} ** 16,
+    peer_is_v6: bool = false,
     /// 下游连接服务端 CID（异步代理响应回写用；len=0 表示未知）。
     conn_cid: [20]u8 = [_]u8{0} ** 20,
     conn_cid_len: u8 = 0,

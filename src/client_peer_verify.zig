@@ -3,6 +3,7 @@ const std = @import("std");
 const Certificate = std.crypto.Certificate;
 const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
 const mldsa_cert = @import("mldsa_cert.zig");
+const x509_constraints = @import("x509_constraints.zig");
 const tls_context = " " ** 64 ++ "TLS 1.3, server CertificateVerify\x00";
 const client_tls_context = " " ** 64 ++ "TLS 1.3, client CertificateVerify\x00";
 
@@ -80,8 +81,10 @@ pub fn verify(
     const leaf = try leaf_cert.parse();
     try leaf.verifyHostName(host);
     try enforcePolicy(leaf, policy);
+    try x509_constraints.validateLeaf(certs[0], .server_auth);
     var index: usize = 0;
     while (index + 1 < count) : (index += 1) {
+        try x509_constraints.validateIssuer(certs[index + 1], index);
         try Certificate.verify(
             .{ .buffer = certs[index], .index = 0 },
             .{ .buffer = certs[index + 1], .index = 0 },
@@ -89,7 +92,9 @@ pub fn verify(
         );
     }
     const last_cert: Certificate = .{ .buffer = certs[count - 1], .index = 0 };
-    try bundle.verify(try last_cert.parse(), now_sec);
+    const last_parsed = try last_cert.parse();
+    try bundle.verify(last_parsed, now_sec);
+    try x509_constraints.validateBundleIssuer(&bundle, certs[count - 1], last_parsed, count - 1);
 
     if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
     const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
@@ -152,8 +157,10 @@ pub fn verifyClient(
     const leaf_cert: Certificate = .{ .buffer = certs[0], .index = 0 };
     const leaf = try leaf_cert.parse();
     try enforcePolicy(leaf, policy);
+    try x509_constraints.validateLeaf(certs[0], .client_auth);
     var index: usize = 0;
     while (index + 1 < count) : (index += 1) {
+        try x509_constraints.validateIssuer(certs[index + 1], index);
         try Certificate.verify(
             .{ .buffer = certs[index], .index = 0 },
             .{ .buffer = certs[index + 1], .index = 0 },
@@ -161,7 +168,9 @@ pub fn verifyClient(
         );
     }
     const last_cert: Certificate = .{ .buffer = certs[count - 1], .index = 0 };
-    try bundle.verify(try last_cert.parse(), now_sec);
+    const last_parsed = try last_cert.parse();
+    try bundle.verify(last_parsed, now_sec);
+    try x509_constraints.validateBundleIssuer(&bundle, certs[count - 1], last_parsed, count - 1);
 
     if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
     const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
@@ -715,8 +724,10 @@ pub fn verifyTrusted(
     const leaf = try leaf_cert.parse();
     try leaf.verifyHostName(host);
     try enforcePolicy(leaf, policy);
+    try x509_constraints.validateLeaf(certs[0], .server_auth);
     var index: usize = 0;
     while (index + 1 < count) : (index += 1) {
+        try x509_constraints.validateIssuer(certs[index + 1], index);
         try Certificate.verify(
             .{ .buffer = certs[index], .index = 0 },
             .{ .buffer = certs[index + 1], .index = 0 },
@@ -724,7 +735,9 @@ pub fn verifyTrusted(
         );
     }
     const last_cert: Certificate = .{ .buffer = certs[count - 1], .index = 0 };
-    try trust.bundle.verify(try last_cert.parse(), now_sec);
+    const last_parsed = try last_cert.parse();
+    try trust.bundle.verify(last_parsed, now_sec);
+    try x509_constraints.validateBundleIssuer(&trust.bundle, certs[count - 1], last_parsed, count - 1);
 
     if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
     const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);
@@ -773,8 +786,10 @@ pub fn verifyClientTrusted(
     const leaf_cert: Certificate = .{ .buffer = certs[0], .index = 0 };
     const leaf = try leaf_cert.parse();
     try enforcePolicy(leaf, policy);
+    try x509_constraints.validateLeaf(certs[0], .client_auth);
     var index: usize = 0;
     while (index + 1 < count) : (index += 1) {
+        try x509_constraints.validateIssuer(certs[index + 1], index);
         try Certificate.verify(
             .{ .buffer = certs[index], .index = 0 },
             .{ .buffer = certs[index + 1], .index = 0 },
@@ -782,7 +797,9 @@ pub fn verifyClientTrusted(
         );
     }
     const last_cert: Certificate = .{ .buffer = certs[count - 1], .index = 0 };
-    try trust.bundle.verify(try last_cert.parse(), now_sec);
+    const last_parsed = try last_cert.parse();
+    try trust.bundle.verify(last_parsed, now_sec);
+    try x509_constraints.validateBundleIssuer(&trust.bundle, certs[count - 1], last_parsed, count - 1);
 
     if (certificate_verify.len < 4) return error.InvalidCertificateVerify;
     const scheme = std.mem.readInt(u16, certificate_verify[0..2], .big);

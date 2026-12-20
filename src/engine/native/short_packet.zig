@@ -235,9 +235,13 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                                 req.conn_cid = self.scid.data;
                                 req.conn_cid_len = self.scid.len;
                                 req.stream_id = sf.stream_id;
-                                // 对端 IPv4 身份（主机序转网络序，对齐 zlwebserver firewall/ACL 口径）。
+                                // 对端身份（IPv4 主机序转网络序；IPv6 原样 16 字节网络序）。
                                 if (self.remote_addr.family == .ipv4 and self.remote_addr.ip != 0) {
                                     req.peer_ip4 = self.remote_addr.ipv4NetOrder();
+                                    req.peer_known = true;
+                                } else if (self.remote_addr.family == .ipv6) {
+                                    req.peer_ip6 = self.remote_addr.ip6;
+                                    req.peer_is_v6 = true;
                                     req.peer_known = true;
                                 }
                                 const req_allocator = if (is_scratch) scratch_allocator else self.allocator;
@@ -513,6 +517,8 @@ pub fn executeH3PushPromises(
             .authority = req.authority,
             .peer_ip4 = req.peer_ip4,
             .peer_known = req.peer_known,
+            .peer_ip6 = req.peer_ip6,
+            .peer_is_v6 = req.peer_is_v6,
         };
         var pres_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer pres_arena.deinit();

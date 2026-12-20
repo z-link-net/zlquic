@@ -918,6 +918,30 @@ test "connection: client delivers 1-RTT CRYPTO to application callback" {
     try testing.expectEqual(@as(usize, 0), grab.len);
 }
 
+test "connection: discardEarlyDataKeys clears installed 0-RTT keys" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.initClient(
+        testing.allocator,
+        ConnectionId.init("clientD"),
+        ConnectionId.init("origD"),
+        .{ .ip = 0x7f000001, .port = 443 },
+        provider.provider(),
+        null,
+        1,
+        .cubic,
+    );
+    defer conn.deinit();
+    try conn.installEarlyKeys([_]u8{0x11} ** 16, [_]u8{0x12} ** 12, [_]u8{0x13} ** 16);
+    conn.early_data_accepted = true;
+    try testing.expect(conn.earlyDataReady());
+    conn.discardEarlyDataKeys();
+    try testing.expect(!conn.earlyDataReady());
+    try testing.expect(!conn.early_data_accepted);
+    try testing.expect(conn.zero_rtt_tx.tx_aead == null);
+    try testing.expect(conn.zero_rtt_rx.rx_aead == null);
+}
+
 test "connection: client installs 0-RTT early keys and reports readiness" {
     const testing = std.testing;
     var provider = cp.DefaultCryptoProvider.init(testing.allocator);
@@ -970,6 +994,8 @@ test "connection: client sends stream data as 0-RTT and replays in 1-RTT when re
     // 服务端拒绝：标记 0-RTT 丢失并在 1-RTT 重放同一流数据。
     conn.onEarlyDataRejected();
     try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
+    try testing.expect(!conn.earlyDataReady());
+    try testing.expect(conn.zero_rtt_tx.tx_aead == null);
     conn.flushRetransmissions();
     const replay = conn.peekPendingTx() orelse return error.MissingReplayPacket;
     try testing.expectEqual(@as(u8, 0), replay.data[0] & 0x80); // 1-RTT 短头

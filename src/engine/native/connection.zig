@@ -550,6 +550,12 @@ pub const NativeConnection = struct {
         }
     }
 
+    pub fn discardEarlyDataKeys(self: *NativeConnection) void {
+        self.early_data_accepted = false;
+        self.zero_rtt_rx.deinit(self.crypto_prov);
+        self.zero_rtt_tx.deinit(self.crypto_prov);
+    }
+
     /// 本端 ACK 的 ack_delay 编码值（RFC 9000 §19.3.1）：自 largest_rx_pn（P0-opt）
     /// 接收到现在的 µs 数，按本端自己宣告的 ack_delay_exponent 缩放（对端用该
     /// exponent 解码）；封顶在本端宣告的 max_ack_delay，避免异常排队时对端过度校正。

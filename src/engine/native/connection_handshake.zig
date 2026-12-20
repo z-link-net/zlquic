@@ -115,7 +115,7 @@ pub fn handleZeroRttPacket(self: anytype, raw_pkt: []const u8, lh: Header.LongHe
     };
     // 未接受 early data、非服务端或握手状态不符：按 RFC 9001 §5.6 丢弃 0-RTT 包。
     if (!self.is_server or !self.early_data_accepted or self.zero_rtt_rx.rx_aead == null) return packet_len;
-    if (self.gate.state != .handshaking and self.gate.state != .established) return packet_len;
+    if (self.gate.state != .handshaking) return packet_len;
     const unprotect_res = crypto.unprotectPacket(
         self.crypto_prov,
         &self.zero_rtt_rx,
@@ -323,6 +323,7 @@ pub fn handleHandshakePacket(self: anytype, raw_pkt: []const u8, lh: Header.Long
             self.flushRetransmissions();
             self.flushEarlyPackets();
         }
+        self.discardEarlyDataKeys();
     }
     return unprotect_res.consumed_bytes;
 }

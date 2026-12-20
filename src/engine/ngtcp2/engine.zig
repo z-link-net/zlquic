@@ -1775,6 +1775,10 @@ pub const Ngtcp2Engine = struct {
                     if (ctx.remote_addr.family == .ipv4 and ctx.remote_addr.ip != 0) {
                         req.peer_ip4 = ctx.remote_addr.ipv4NetOrder();
                         req.peer_known = true;
+                    } else if (ctx.remote_addr.family == .ipv6) {
+                        req.peer_ip6 = ctx.remote_addr.ip6;
+                        req.peer_is_v6 = true;
+                        req.peer_known = true;
                     }
                     req.conn_cid = ctx.cid.data;
                     req.conn_cid_len = ctx.cid.len;
