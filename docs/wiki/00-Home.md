@@ -23,6 +23,7 @@ QUIC / HTTP/3 协议库，基于 Zig 0.16 开发；默认使用自研原生引�
 | 12 | [Source Code Map](12-Source-Code-Map.md) | 源码地图、文件规模、维护任务清单 | 维护者 |
 | 13 | [Security & Boundaries](13-Security-and-Boundaries.md) | 加密边界、fail-closed 策略、熵降级、Stateless Reset | 安全审计 |
 | 14 | [Protocol Compliance](14-Protocol-Compliance.md) | RFC 覆盖矩阵、已落地/未实现项、对端行为矩阵 | 互操作评估 |
+| 15 | [Roadmap](15-Roadmap.md) | TARGET 路线图：DATAGRAM → 0-RTT → QUIC v2，验收门槛 | 规划、选型 |
 
 ## 🚀 快速开始
 
@@ -82,7 +83,7 @@ zig build test
 
 ## 项目状态（CURRENT，2026-12-11 源码核查）
 
-- 规模：`src/` 下 55 个 .zig 文件、27,669 行；顶层测试 287 个命名 + 5 个匿名 = 292；本 Wiki 17 页。
+- 规模：`src/` 下 55 个 .zig 文件、27,669 行；顶层测试 287 个命名 + 5 个匿名 = 292；本 Wiki 18 页。
 - 引擎：默认 `-Dengine=native`（纯 Zig、零 C 依赖，不链接 ngtcp2）；仅 `-Dengine=hybrid` 才链接 libngtcp2；`-Dnative-tracked-packets` 可选 64..256，默认 64。
 - 2026-12 能力：
   - 大文件流式响应与客户端流回收（stream 池 `acquire`/`release`，`pending_stream_reclaim`）。

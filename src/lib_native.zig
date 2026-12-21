@@ -25,6 +25,7 @@ pub const engine = struct {
     pub const congestion = @import("engine/native/congestion.zig");
     pub const h3_adapter = @import("engine/native/h3_adapter.zig");
     pub const transport_params = @import("engine/native/transport_params.zig");
+    pub const retransmit = @import("engine/native/retransmit.zig");
     pub const ngtcp2 = if (has_ngtcp2_engine) @import("engine/ngtcp2/engine.zig") else struct {};
     pub const crypto = if (has_ngtcp2_engine) @import("engine/ngtcp2/crypto.zig") else struct {};
 };

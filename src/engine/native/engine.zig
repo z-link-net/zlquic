@@ -24,7 +24,7 @@ pub const packet = @import("packet.zig");
 pub const frame = @import("frame.zig");
 pub const crypto = @import("crypto.zig");
 pub const connection = @import("connection.zig");
-const transport_params = @import("transport_params.zig");
+pub const transport_params = @import("transport_params.zig");
 const swallowed = @import("../../swallowed.zig");
 
 pub const NativeConnection = connection.NativeConnection;

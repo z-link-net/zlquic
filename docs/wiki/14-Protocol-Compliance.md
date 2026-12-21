@@ -57,7 +57,7 @@
 
 - 对端只能走 **QUIC v1**；
 - 对端不得使用 QPACK 动态表（本端 capacity=0）；
-- 对端不得依赖 DATAGRAM 扩展；
+- 对端不得依赖 DATAGRAM 扩展（后续优先级与验收门槛见 [15-Roadmap.md](15-Roadmap.md)）；
 - HTTP/3 服务端不接收 Push/CANCEL_PUSH 语义（识别为控制帧但不消费）。
 
 ## 7. 对端行为矩阵（对端宣告/发帧 → 本端反应）
