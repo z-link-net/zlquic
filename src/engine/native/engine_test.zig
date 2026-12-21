@@ -140,6 +140,45 @@ test "engine: pollTransmit paces established app data by self-clock" {
     try testing.expectEqual(@as(u64, T + 2 * interval), conn.gate.next_pacing_ts);
 }
 
+test "engine: pacing can be disabled or relaxed to burst" {
+    const testing = std.testing;
+    const T: u64 = 1_000_000_000;
+    const interval: u64 = 200_000;
+
+    inline for (.{
+        .{ .cfg = QuicConfig{ .enable_pacing = false }, .expect_count = @as(u32, 4), .expect_next = @as(u64, 0) },
+        .{ .cfg = QuicConfig{ .enable_pacing = true, .pacing_burst_packets = 4 }, .expect_count = @as(u32, 4), .expect_next = T + 4 * interval },
+    }, 0..) |case, case_idx| {
+        const engine = try NativeQuicEngine.init(testing.allocator, case.cfg);
+        defer engine.deinit();
+        const scid = trait.ConnectionId.init(if (case_idx == 0) "burst001" else "burst002");
+        const conn = try NativeConnection.init(testing.allocator, scid, trait.ConnectionId.init("peer0002"), .{ .ip = 0x7f000001, .port = 1234 }, engine.crypto_prov, null, null, 1, .cubic);
+        conn.gate.address_validated = true;
+        conn.config = case.cfg;
+        try engine.connections.put(scid, conn);
+        try engine.active_conns.append(testing.allocator, conn);
+        conn.gate.state = .established;
+        conn.rtt.smoothed_rtt = 20_000_000;
+        conn.congestion_ctrl.congestion_window = 120_000;
+        conn.app_sent.bytes_in_flight = 1_200;
+        for (0..4) |i| {
+            conn.pending_tx[i] = .{ .len = 4, .pn = @intCast(i), .space = .app, .tracked = true, .ack_eliciting = true };
+            @memset(conn.pending_tx[i].data[0..4], @intCast(i + 1));
+        }
+        conn.gate.tx_head = 0;
+        conn.gate.tx_tail = 4;
+        conn.gate.tx_count = 4;
+        engine.markTxPending(conn);
+        const v2 = engine.quicEngineV2();
+        var buffers: [4][8]u8 = undefined;
+        var out: [4]trait.TransmitDatagram = undefined;
+        for (&out, 0..) |*slot, i| slot.* = .{ .data = &buffers[i], .dst_addr = .{} };
+        try testing.expectEqual(case.expect_count, v2.pollTransmit(&out, T));
+        v2.onTxCommitted(@intCast(case.expect_count));
+        try testing.expectEqual(case.expect_next, conn.gate.next_pacing_ts);
+    }
+}
+
 test "engine: pollTransmit bounds established app batch by congestion window" {
     const testing = std.testing;
     const engine = try NativeQuicEngine.init(testing.allocator, .{});

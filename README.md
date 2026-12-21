@@ -100,7 +100,7 @@ zlquic 定义三个 provider 接口，生产集成由 zlcore 注入实现；库�
 | AEAD 套件 | Initial 密钥固定 AES-128-GCM（RFC 9001）。`DefaultCryptoProvider` 数据面支持 AES-128/256-GCM、ChaCha20-Poly1305 与 HKDF-SHA256/384/512，但不支持 ChaCha20 Header Protection。服务端握手按 `TlsHandshakeProvider` 协商的套件安装密钥；native 内置客户端 TLS 与 `connection_keys` 辅助函数仍按 16 字节 key 固定 AES-128-GCM |
 | 地址族 | 单 socket AF_INET6 + `IPV6_V6ONLY=0` 双栈；内核无 IPv6 时回退 AF_INET |
 | QPACK 动态表 | `qpack_dyn.zig` 已有实现，但主路径 `dyn_table=null`；收到 0x80~0xbf 动态索引时失败关闭 |
-| 配置覆盖 | 25 个字段不是两个引擎都读取。在 zlquic 内仅 hybrid/ngtcp2 读取的字段：`initial_rtt_ms`、`ack_frequency`、`max_tx_burst`、`keep_alive_interval_ms`、`initial_ptu`、`enable_stateless_reset`。native 的初始流控传输参数使用固定 16 MiB 常量，不读取 `QuicConfig.initial_max_data` / `initial_max_stream_data_*` |
+| 配置覆盖 | 25 个字段不是两个引擎都读取。`initial_rtt_ms`、`ack_frequency` 已同时接线 native 引擎（播种 RTT 估计器与 ACK 抽取阈值）；`enable_pacing`/`pacing_burst_packets` 仅 native 读取（ngtcp2 内部恒定 pacing）；仅 hybrid/ngtcp2 读取的字段：`max_tx_burst`、`keep_alive_interval_ms`、`initial_ptu`、`enable_stateless_reset`。native 的初始流控传输参数使用固定 16 MiB 常量，不读取 `QuicConfig.initial_max_data` / `initial_max_stream_data_*` |
 | 连接统计 | ngtcp2 实现 V1 `getConnectionStats`；native 只暴露 V2，未实现该统计方法。ngtcp2 的 `retransmissions` 是 `bytes_in_flight / 1200` 的近似上界，不是精确重传计数 |
 | 传输路径 | 内置 POSIX UDP 直接调用 Linux `socket` / `sendmmsg` / `recvmmsg`，且根模块无条件导入 `transport.zig`；非 Linux 目标需要先对该文件做条件编译或替换实现 |
 

@@ -7,7 +7,7 @@ const std = @import("std");
 const zlquic = @import("zlquic");
 const packet = zlquic.engine.native.packet;
 const frame = zlquic.engine.native.frame;
-const transport_params = zlquic.engine.native.transport_params;
+const transport_params = @import("../src/engine/native/transport_params.zig");
 const qpack = zlquic.http3.qpack;
 const huffman = zlquic.http3.huffman;
 

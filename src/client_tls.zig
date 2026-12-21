@@ -147,6 +147,8 @@ pub const QuicClientTls = struct {
     server_hello_done: bool = false,
     /// 最近一次 ServerHello 选中的 key_share group（0x11ec=MLKEM768, 0x001d=X25519）。
     last_server_group: u16 = 0,
+    /// 最近一次 ServerHello 选中的密码套件（0xCCA8=后量子混合, 0x1301=AES-128-GCM）。
+    negotiated_suite: u16 = 0,
     transcript: Sha256,
     empty_hash: [32]u8 = undefined,
     zero_32: [32]u8 = [_]u8{0} ** 32,
@@ -337,8 +339,10 @@ pub const QuicClientTls = struct {
         buf[p] = 0;
         p += 1;
 
-        // Cipher Suites：1 个套件（TLS_AES_128_GCM_SHA256 = 0x1301）
-        std.mem.writeInt(u16, buf[p..][0..2], 2, .big);
+        // Cipher Suites：后量子混合套件 0xCCA8 优先，经典 0x1301 作为可选回退
+        std.mem.writeInt(u16, buf[p..][0..2], 4, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], 0xCCA8, .big);
         p += 2;
         std.mem.writeInt(u16, buf[p..][0..2], 0x1301, .big);
         p += 2;
@@ -581,7 +585,9 @@ pub const QuicClientTls = struct {
         const session_id_len = sh[pos];
         pos += 1;
         if (session_id_len != 0 or sh.len - pos < 3) return error.ServerHelloMalformed;
-        if (std.mem.readInt(u16, sh[pos..][0..2], .big) != 0x1301 or sh[pos + 2] != 0) return error.ServerHelloMalformed;
+        const selected_suite = std.mem.readInt(u16, sh[pos..][0..2], .big);
+        if ((selected_suite != 0x1301 and selected_suite != 0xCCA8) or sh[pos + 2] != 0) return error.ServerHelloMalformed;
+        self.negotiated_suite = selected_suite;
         pos += 3;
 
         if (pos + 2 > sh.len) return error.ServerHelloMalformed;

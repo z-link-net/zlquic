@@ -168,8 +168,13 @@ pub const PortTemplates = struct {
         root_200 = 2,
         status_200 = 3,
         notfound_404 = 4,
+        headers_200_plain = 5,
+        headers_404_plain = 6,
+        root_200_plain = 7,
+        status_200_plain = 8,
+        notfound_404_plain = 9,
     };
-    const KIND_COUNT: usize = 5;
+    const KIND_COUNT: usize = 10;
 
     port: u16 = 0,
     alt_svc: [ALT_SVC_MAX]u8 = undefined,
@@ -191,6 +196,11 @@ pub const PortTemplates = struct {
         self.render(.root_200, 200, ROOT_BODY);
         self.render(.status_200, 200, STATUS_BODY);
         self.render(.notfound_404, 404, NOT_FOUND_BODY);
+        self.renderPlain(.headers_200_plain, 200, "");
+        self.renderPlain(.headers_404_plain, 404, "");
+        self.renderPlain(.root_200_plain, 200, ROOT_BODY);
+        self.renderPlain(.status_200_plain, 200, STATUS_BODY);
+        self.renderPlain(.notfound_404_plain, 404, NOT_FOUND_BODY);
         return self;
     }
 
@@ -204,12 +214,24 @@ pub const PortTemplates = struct {
             .{ .name = "content-type", .value = "text/plain" },
             .{ .name = "alt-svc", .value = self.alt_svc[0..self.alt_svc_len] },
         };
+        self.renderHeaders(kind, status, &hdrs, body);
+    }
+
+    /// 无 Alt-Svc 的精简默认头模板：H3 响应本身已使用 HTTP/3，无需再通告 Alt-Svc。
+    fn renderPlain(self: *PortTemplates, comptime kind: Kind, status: u16, body: []const u8) void {
+        const hdrs = [_]Header{
+            .{ .name = "content-type", .value = "text/plain" },
+        };
+        self.renderHeaders(kind, status, &hdrs, body);
+    }
+
+    fn renderHeaders(self: *PortTemplates, comptime kind: Kind, status: u16, hdrs: []const Header, body: []const u8) void {
         // 缓冲区必须覆盖 encodeResponse 内部 ArrayList 的增长序列（头部列表 + QPACK
         // 负载 + 输出缓冲各自的翻倍申请），不只是最终报文长度；最终长度仍受 MAX_BYTES 校验。
         var buf: [1024]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
         var out: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
-        encodeResponse(.{ .status = status, .headers = &hdrs, .body = body }, &out, fba.allocator()) catch {
+        encodeResponse(.{ .status = status, .headers = hdrs, .body = body }, &out, fba.allocator()) catch {
             self.lens[@intFromEnum(kind)] = 0;
             return;
         };
@@ -221,7 +243,13 @@ pub const PortTemplates = struct {
         self.lens[@intFromEnum(kind)] = out.items.len;
     }
 
-    fn bytesOf(self: *const PortTemplates, comptime kind: Kind) ?[]const u8 {
+    fn isPlainDefaultHeaders(headers: []const Header) bool {
+        return headers.len == 1 and
+            std.mem.eql(u8, headers[0].name, "content-type") and
+            std.mem.eql(u8, headers[0].value, "text/plain");
+    }
+
+    fn bytesOf(self: *const PortTemplates, kind: Kind) ?[]const u8 {
         const n = self.lens[@intFromEnum(kind)];
         if (n == 0) return null;
         return self.items[@intFromEnum(kind)][0..n];
@@ -229,14 +257,15 @@ pub const PortTemplates = struct {
 
     /// 完整响应（HEADERS [+ DATA]）模板命中查询
     pub fn get(self: *const PortTemplates, status: u16, headers: []const Header, body: []const u8) ?[]const u8 {
-        if (!isDefaultHeadersForPort(headers, self.altSvc())) return null;
+        const plain = isPlainDefaultHeaders(headers);
+        if (!plain and !isDefaultHeadersForPort(headers, self.altSvc())) return null;
         if (status == 200) {
-            if (std.mem.eql(u8, body, ROOT_BODY)) return self.bytesOf(.root_200);
-            if (std.mem.eql(u8, body, STATUS_BODY)) return self.bytesOf(.status_200);
-            if (body.len == 0) return self.bytesOf(.headers_200);
+            if (std.mem.eql(u8, body, ROOT_BODY)) return self.bytesOf(if (plain) .root_200_plain else .root_200);
+            if (std.mem.eql(u8, body, STATUS_BODY)) return self.bytesOf(if (plain) .status_200_plain else .status_200);
+            if (body.len == 0) return self.bytesOf(if (plain) .headers_200_plain else .headers_200);
         } else if (status == 404) {
-            if (std.mem.eql(u8, body, NOT_FOUND_BODY)) return self.bytesOf(.notfound_404);
-            if (body.len == 0) return self.bytesOf(.headers_404);
+            if (std.mem.eql(u8, body, NOT_FOUND_BODY)) return self.bytesOf(if (plain) .notfound_404_plain else .notfound_404);
+            if (body.len == 0) return self.bytesOf(if (plain) .headers_404_plain else .headers_404);
         }
         return null;
     }

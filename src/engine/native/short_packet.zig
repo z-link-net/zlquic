@@ -55,6 +55,7 @@ const Stream = conn_types.Stream;
 pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reordering: bool) !void {
     var iter = FrameIterator.init(payload);
     var packet_ack_counted = false;
+    const ack_frequency: u8 = @max(self.config.ack_frequency, 1);
     while (try iter.next()) |f| {
         var is_ack_eliciting = false;
         var immediate_ack = false;
@@ -86,8 +87,9 @@ pub fn processAppPayload(self: anytype, payload: []const u8, early: bool, is_reo
                 packet_ack_counted = true;
                 self.app_space.ack_eliciting_rx_count +|= 1;
             }
-            // ACK Decimation (RFC 9002 §2.1): 乱序/空洞/PING/FIN 立即确认；稳态连续报文每 2 包回复一次
-            if (is_reordering or immediate_ack or self.app_space.ack_eliciting_rx_count >= 2) {
+            // ACK Decimation (RFC 9002 §2.1): 乱序/空洞/PING/FIN 立即确认；稳态连续报文按
+            // config.ack_frequency（默认 2）每 N 包回复一次。
+            if (is_reordering or immediate_ack or self.app_space.ack_eliciting_rx_count >= ack_frequency) {
                 self.app_space.ack_needed = true;
             }
         }

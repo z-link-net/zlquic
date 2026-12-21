@@ -24,7 +24,7 @@ pub const packet = @import("packet.zig");
 pub const frame = @import("frame.zig");
 pub const crypto = @import("crypto.zig");
 pub const connection = @import("connection.zig");
-pub const transport_params = @import("transport_params.zig");
+const transport_params = @import("transport_params.zig");
 const swallowed = @import("../../swallowed.zig");
 
 pub const NativeConnection = connection.NativeConnection;
@@ -296,6 +296,16 @@ pub const NativeQuicEngine = struct {
                     var published = false;
                     defer if (!published) new_conn.deinit();
                     new_conn.config = self.config;
+                    // RFC 9002 §6.2.1：用配置的 initial_rtt 播种 RTT 估计器，
+                    // 避免 native 引擎在首样本前沿用 100ms 默认值导致 PTO/pacing 过大。
+                    const init_rtt_ns: u64 = @as(u64, @min(self.config.initial_rtt_ms, 60_000)) * std.time.ns_per_ms;
+                    if (!new_conn.rtt.first_sample) {
+                        new_conn.rtt.smoothed_rtt = init_rtt_ns;
+                        new_conn.rtt.rttvar = init_rtt_ns / 2;
+                    } else if (new_conn.rtt.min_rtt == std.math.maxInt(u64)) {
+                        new_conn.rtt.smoothed_rtt = init_rtt_ns;
+                        new_conn.rtt.rttvar = init_rtt_ns / 2;
+                    }
                     new_conn.h3_tpl = &self.h3_tpl;
                     new_conn.raw_stream_sink = self.raw_stream_sink;
                     // 从已通告的传输参数播种 RFC 9000 §4.6 运行时流额度，
@@ -469,7 +479,7 @@ pub const NativeQuicEngine = struct {
                     _ = g_tx_cwnd_gated.fetchAdd(1, .monotonic);
                     continue;
                 }
-                if (offered_inflight > 0 and now_ts < conn.gate.next_pacing_ts) {
+                if (conn.config.enable_pacing and offered_inflight > 0 and now_ts < conn.gate.next_pacing_ts) {
                     _ = g_tx_pacing_gated.fetchAdd(1, .monotonic);
                     if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                     // 起搏唤醒合并：被门控连接不留在热轮询队列，避免此后每次 ingest
@@ -490,8 +500,11 @@ pub const NativeQuicEngine = struct {
             // 重启（bytes_in_flight==0，application-limited）的首突发一律豁免——与 cwnd
             // 同口径，避免冷启动与长尾被人为拖慢。起搏时钟落后于当前时刻时重新对齐，
             // 消除停滞后的历史欠账（否则会一次性放行整个窗口）。
-            const pacing_interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
+            const pacing_interval = if (conn.config.enable_pacing) conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt) else 0;
             const pacing_active = conn.gate.state == .established and offered_inflight > 0 and pacing_interval > 0;
+            const pacing_burst: u16 = @max(conn.config.pacing_burst_packets, 1);
+            var pacing_burst_remaining: u16 = pacing_burst - 1;
+            var paced_any = false;
             var offered_pacing_ts = @max(conn.gate.next_pacing_ts, now_ts);
             var initial_pf: ?connection.recovery.SentNumberHistory.Preflight = null;
             var handshake_pf: ?connection.recovery.SentNumberHistory.Preflight = null;
@@ -513,12 +526,19 @@ pub const NativeQuicEngine = struct {
                     // 起搏门控：稳态下未到 next_pacing_ts 则本连接本轮停发，剩余
                     // app 报文留在 pending_tx，并把唤醒点并入 earliest_expiry 使调度
                     // 器（worker 的 nextDeadline/onTimeout）按起搏间隔准点复投。
-                    if (pacing_active and now_ts < offered_pacing_ts) {
+                    if (pacing_active and now_ts < offered_pacing_ts and pacing_burst_remaining == 0) {
                         _ = g_tx_pacing_gated.fetchAdd(1, .monotonic);
                         if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                         break;
                     }
-                    if (pacing_active) offered_pacing_ts +|= pacing_interval;
+                    if (pacing_active) {
+                        if (!paced_any) {
+                            paced_any = true;
+                        } else {
+                            pacing_burst_remaining -|= 1;
+                        }
+                        offered_pacing_ts +|= pacing_interval;
+                    }
                     offered_inflight += pkt.len;
                 }
                 const pf = switch (pkt.space) {
@@ -557,7 +577,7 @@ pub const NativeQuicEngine = struct {
                     if (!conn.gate.address_validated and conn.gate.bytes_sent +| offered_bytes +| next_pkt.len > conn.gate.bytes_received *| 3) break;
                     if (next_pkt.space == .app and next_pkt.tracked and conn.gate.state == .established) {
                         if (offered_inflight +| next_pkt.len > conn.congestion_ctrl.congestion_window) break;
-                        if (pacing_active and now_ts < offered_pacing_ts) break;
+                        if (pacing_active and now_ts < offered_pacing_ts and pacing_burst_remaining == 0) break;
                     }
                     const next_pf = switch (next_pkt.space) {
                         .initial => blk: {
@@ -575,7 +595,11 @@ pub const NativeQuicEngine = struct {
                     slot.len += next_pkt.len;
                     offered_bytes +|= next_pkt.len;
                     if (next_pkt.space == .app and next_pkt.tracked and conn.gate.state == .established) {
-                        if (pacing_active) offered_pacing_ts +|= pacing_interval;
+                        if (pacing_active) {
+                            paced_any = true;
+                            pacing_burst_remaining -|= 1;
+                            offered_pacing_ts +|= pacing_interval;
+                        }
                         offered_inflight += next_pkt.len;
                     }
                     if (next_pkt.space == .initial) has_initial = true;
@@ -612,7 +636,7 @@ pub const NativeQuicEngine = struct {
         for (self.tx_offered[0..accepted], self.tx_offered_pkts[0..accepted]) |conn, pkts_in_dgram| {
             for (0..pkts_in_dgram) |_| {
                 const pkt = conn.peekPendingTx().?;
-                if (pkt.space == .app and pkt.tracked and conn.gate.state == .established and conn.app_sent.bytes_in_flight > 0) {
+                if (conn.config.enable_pacing and pkt.space == .app and pkt.tracked and conn.gate.state == .established and conn.app_sent.bytes_in_flight > 0) {
                     const interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
                     if (interval > 0) {
                         conn.gate.next_pacing_ts = @max(conn.gate.next_pacing_ts, self.cached_ts) +| interval;
