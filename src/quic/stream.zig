@@ -33,6 +33,14 @@ pub const StreamState = enum {
     reset, // 已重置
 };
 
+/// HTTP/3 隧道流 DATA 帧的增量解析状态。
+pub const H3TunnelState = enum(u8) {
+    frame_type,
+    frame_len,
+    data,
+    skip,
+};
+
 /// 乱序接收分段块缓存
 pub const ReassemblyChunk = struct {
     offset: u64,
@@ -93,6 +101,15 @@ pub const Stream = struct {
     h3_uni_type: u8 = 0xFF,
     /// 本流后续接收数据直接丢弃（控制流 SETTINGS 已解析 / 非应用层单向流）
     h3_drop_rx: bool = false,
+
+    /// RFC 9220 扩展 CONNECT 隧道流：HEADERS 之后按 HTTP/3 DATA 帧增量剥离载荷。
+    h3_tunnel: bool = false,
+    h3_tun_ended: bool = false,
+    h3_tun_state: H3TunnelState = .frame_type,
+    h3_tun_varint: [8]u8 = undefined,
+    h3_tun_varint_len: u8 = 0,
+    h3_tun_frame_type: u64 = 0,
+    h3_tun_remaining: u64 = 0,
 
     // 活跃队列去重标志位（O(1) 判定，消除集合分配与线性扫描）
     is_tx_pending: bool = false,
@@ -163,6 +180,12 @@ pub const Stream = struct {
 
         self.h3_uni_type = 0xFF;
         self.h3_drop_rx = false;
+        self.h3_tunnel = false;
+        self.h3_tun_ended = false;
+        self.h3_tun_state = .frame_type;
+        self.h3_tun_varint_len = 0;
+        self.h3_tun_frame_type = 0;
+        self.h3_tun_remaining = 0;
 
         self.is_tx_pending = false;
         self.is_h3_pending = false;

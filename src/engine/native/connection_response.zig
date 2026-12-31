@@ -9,6 +9,7 @@ const MAX_PENDING_RESPONSE_BYTES = conn_types.MAX_PENDING_RESPONSE_BYTES;
 const MAX_RETAINED_STREAMS = conn_types.MAX_RETAINED_STREAMS;
 const MAX_PENDING_TX = conn_types.MAX_PENDING_TX;
 const FrameWriter = conn_types.FrameWriter;
+const http3_server = @import("../../http3/server.zig");
 
 pub fn queueResponse(self: anytype, stream_id: i64, bytes: []const u8) !void {
     if (bytes.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
@@ -89,8 +90,64 @@ pub fn queueResponseStatic(self: anytype, stream_id: i64, bytes: []const u8) !vo
     self.pending_response_bytes += bytes.len;
 }
 
+/// 流式 HTTP/3 响应写回：首片创建条目，后续片追加到同一流待发缓冲；
+/// `fin=true` 表示该片之后结束流（允许 `data.len == 0` 仅补 FIN）。
+pub fn appendResponseChunk(self: anytype, stream_id: i64, data: []const u8, fin: bool) !void {
+    if (data.len > MAX_PENDING_RESPONSE_BYTES -| self.pending_response_bytes) return error.ResponseTooLarge;
+    const gop = try self.pending_responses.getOrPut(self.allocator, stream_id);
+    if (gop.found_existing) {
+        const pending = gop.value_ptr;
+        if (pending.fin) return error.ResponseAlreadyFinished;
+        if (!pending.owned or pending.body.len != 0) return error.ResponseAlreadyQueued;
+        if (data.len == 0) {
+            pending.fin = fin;
+            return;
+        }
+        const remaining = pending.bytes.len - pending.cursor;
+        const new_len = remaining + data.len;
+        const buf = self.allocator.alloc(u8, new_len) catch |err| return err;
+        if (remaining > 0) @memcpy(buf[0..remaining], pending.bytes[pending.cursor..]);
+        @memcpy(buf[remaining..][0..data.len], data);
+        self.allocator.free(pending.bytes);
+        // 已发送前缀在 flushResponses 中逐块扣减过 pending_response_bytes，此处只计新增字节。
+        self.pending_response_bytes += data.len;
+        pending.bytes = buf;
+        pending.cursor = 0;
+        pending.fin = fin;
+        return;
+    }
+    const owned = self.allocator.dupe(u8, data) catch |err| {
+        _ = self.pending_responses.remove(stream_id);
+        return err;
+    };
+    gop.value_ptr.* = .{ .bytes = owned, .cursor = 0, .owned = true, .fin = fin };
+    self.pending_response_bytes += owned.len;
+}
+
+pub fn responsePriorityLess(self: anytype, a_id: i64, b_id: i64) bool {
+    const da = http3_server.PriorityField{ .element_id = 0, .urgency = 3, .incremental = false };
+    const db = http3_server.PriorityField{ .element_id = 0, .urgency = 3, .incremental = false };
+    const pa = self.stream_priorities.get(a_id) orelse da;
+    const pb = self.stream_priorities.get(b_id) orelse db;
+    if (pa.urgency != pb.urgency) return pa.urgency < pb.urgency;
+    if (pa.incremental != pb.incremental) return !pa.incremental;
+    return a_id < b_id;
+}
+
 pub fn flushResponses(self: anytype) void {
     if (self.gate.state != .established or self.pending_responses.count() == 0) return;
+    // RFC 9218：按 urgency 升序（0 最高）冲刷响应，同 urgency 非 incremental 优先。
+    if (self.stream_priorities.count() != 0 and self.pending_responses.len > 1) {
+        var si: usize = 1;
+        while (si < self.pending_responses.len) : (si += 1) {
+            const key = self.pending_responses.items[si];
+            var sj: usize = si;
+            while (sj > 0 and responsePriorityLess(self, key.key, self.pending_responses.items[sj - 1].key)) : (sj -= 1) {
+                self.pending_responses.items[sj] = self.pending_responses.items[sj - 1];
+            }
+            self.pending_responses.items[sj] = key;
+        }
+    }
     var r_idx: usize = 0;
     var w_idx: usize = 0;
     const total = self.pending_responses.len;
@@ -113,7 +170,7 @@ pub fn flushResponses(self: anytype) void {
             if (pending.cursor < pending.bytes.len) {
                 const remaining = pending.bytes.len - pending.cursor;
                 const chunk_len = @min(remaining, 1200);
-                const is_last = pending.cursor + chunk_len == pending.bytes.len and pending.body.len == 0;
+                const is_last = pending.cursor + chunk_len == pending.bytes.len and pending.body.len == 0 and pending.fin;
                 const send_res = if (pending.owned)
                     self.sendStreamData(stream_id, pending.bytes[pending.cursor .. pending.cursor + chunk_len], is_last)
                 else
@@ -126,12 +183,14 @@ pub fn flushResponses(self: anytype) void {
                     break;
                 };
                 pending.cursor += chunk_len;
+                self.pending_response_bytes -= chunk_len;
+                if (is_last) pending.fin_sent = true;
                 continue;
             }
             if (pending.body_cursor < pending.body.len) {
                 const remaining = pending.body.len - pending.body_cursor;
                 const chunk_len = @min(remaining, 1200);
-                const is_last = pending.body_cursor + chunk_len == pending.body.len;
+                const is_last = pending.body_cursor + chunk_len == pending.body.len and pending.fin;
                 self.sendStreamDataStatic(stream_id, pending.body[pending.body_cursor .. pending.body_cursor + chunk_len], is_last) catch |err| {
                     if (err != error.WouldBlock) {
                         std.log.warn("[NATIVE_CONN_TX] sendStreamData body failed: {}", .{err});
@@ -140,14 +199,24 @@ pub fn flushResponses(self: anytype) void {
                     break;
                 };
                 pending.body_cursor += chunk_len;
+                if (is_last) pending.fin_sent = true;
                 continue;
+            }
+            if (pending.fin and !pending.fin_sent) {
+                self.sendStreamData(stream_id, &.{}, true) catch |err| {
+                    if (err != error.WouldBlock) {
+                        std.log.warn("[NATIVE_CONN_TX] sendStreamData fin failed: {}", .{err});
+                    }
+                    send_blocked = true;
+                    break;
+                };
+                pending.fin_sent = true;
             }
             break;
         }
 
-        if (pending.cursor == pending.bytes.len and pending.body_cursor == pending.body.len) {
+        if (pending.cursor == pending.bytes.len and pending.body_cursor == pending.body.len and pending.fin and pending.fin_sent) {
             // 该响应已全部发完：就地释放资源，不复制到 w_idx（即从队列剔除）
-            self.pending_response_bytes -= pending.bytes.len;
             if (pending.owned) {
                 self.allocator.free(pending.bytes);
             }
@@ -229,7 +298,7 @@ pub fn closeWithKind(self: anytype, is_app: bool, error_code: u64, reason: []con
 
     self.close_payload_len = FrameWriter.writeConnectionClose(&self.close_payload, is_app, error_code, if (is_app) null else 0, reason) catch return;
     self.close_pending = true;
-    self.tryQueueClose();
+    tryQueueClose(self);
 }
 
 /// 立即释放已完成且 FIN 已收到的 Stream（回收集合满时的兜底）。
@@ -241,6 +310,8 @@ fn releaseFinReceivedStream(self: anytype, stream_id: i64, st: anytype) void {
     _ = self.stream_rx_delivered.remove(stream_id);
     _ = self.stream_tx_offsets.remove(stream_id);
     _ = self.stream_tx_finished.remove(stream_id);
+    _ = self.stream_tx_reset.remove(stream_id);
+    _ = self.stream_rx_stop_sending.remove(stream_id);
     _ = self.stream_tx_limits.remove(stream_id);
 }
 
@@ -270,6 +341,8 @@ pub fn sweepReclaimableStreams(self: anytype) void {
         _ = self.stream_rx_delivered.remove(stream_id);
         _ = self.stream_tx_offsets.remove(stream_id);
         _ = self.stream_tx_finished.remove(stream_id);
+        _ = self.stream_tx_reset.remove(stream_id);
+        _ = self.stream_rx_stop_sending.remove(stream_id);
         _ = self.stream_tx_limits.remove(stream_id);
         swept[swept_count] = stream_id;
         swept_count += 1;

@@ -12,6 +12,8 @@ pub const QuicConfig = struct {
 
     // 连接参数
     max_connections: usize = 65536,
+    /// 未完成地址验证（未收到可解密的 Handshake 包）的连接上限，超限时驱逐最旧的未验证连接。
+    max_unvalidated_connections: usize = 512,
     /// 本端在 transport parameters 中宣告的 max_idle_timeout（RFC 9000 §18.2），
     /// 经 engine.applyConfig 接线到 params.max_idle_timeout。实际断开时间取
     /// min(本端宣告, 对端宣告)，0 表示不宣告（不启用空闲超时）。
@@ -36,9 +38,19 @@ pub const QuicConfig = struct {
     /// 单次 driveConnectionTx 最大发送数据报数（P0-2: 原硬编码 128 提升为可配）
     max_tx_burst: usize = 256,
 
+    // 起搏（pacing）
+    /// native 引擎是否启用 send pacing。关闭后仅受 cwnd 门控，允许整批突发发送；
+    /// ngtcp2 引擎的 pacing 由库内部恒定开启，不受该字段影响。
+    enable_pacing: bool = true,
+    /// 单次 pacing 门控打开后允许连续发送的 tracked 应用数据报数（>=1）。
+    /// 1 保持逐包起搏；增大可放宽为小突发，降低小响应路径上的 pacing 唤醒开销。
+    pacing_burst_packets: u16 = 1,
+
     // ACK 参数
     ack_delay_exponent: u8 = 3,
     max_ack_delay_ms: u64 = 1,
+    /// 接收侧 ACK 抽取阈值：native 每收到 N 个 ack-eliciting 报文回一次 ACK
+    /// （乱序/PING/FIN 仍立即确认）；ngtcp2 映射为 ack_thresh。
     ack_frequency: u8 = 2,
 
     // 连接 ID
@@ -125,10 +137,12 @@ pub const QuicConfig = struct {
         }
         // RFC 9000 §18.2：max_ack_delay 不得超过 2^21-1 ms；ack_frequency 至少 1
         if (self.ack_frequency == 0) return error.InvalidConfig;
+        if (self.pacing_burst_packets == 0) return error.InvalidConfig;
         // MTU 边界（RFC 9000 §14.1 首包最小 1200；理论最大 65527）
         if (self.initial_ptu < 1200 or self.max_ptu < self.initial_ptu or self.max_ptu > 65527) {
             return error.InvalidConfig;
         }
+        if (self.max_unvalidated_connections == 0) return error.InvalidConfig;
         // RFC 9000 §5.1.1：本端发放的 CID 长度必须在 1..=20 之间；
         // 0 会让 ngtcp2 无法生成可用 CID，>20 违反协议上限。
         if (self.max_connection_id_length == 0 or self.max_connection_id_length > 20) {

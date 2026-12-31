@@ -68,9 +68,14 @@ run_stage() {
 step "1. 静态差异检查 (git diff --check)"
 run_stage "diff_check" git diff --check
 
-# 2. 全量单元测试与协议回归 (36 tests)
+# 2. 全量单元测试与协议回归
 step "2. 全量单元测试与协议回归"
 run_stage "unit_tests" zig build test --summary all
+
+# 2b. 确定性 fuzz 冒烟与语料回放（native 解析边界）
+step "2b. 确定性 fuzz 冒烟与语料回放"
+run_stage "fuzz_smoke" zig build test-fuzz-smoke --summary all
+run_stage "fuzz_corpus" zig build test-fuzz-corpus --summary all
 
 # 3. QPACK 静态表全覆盖测试专项
 step "3. QPACK 静态表 99 项全表测试"

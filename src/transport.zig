@@ -26,6 +26,13 @@ const SockRaw = extern struct {
 };
 const AF_INET_LOCAL: u16 = 2; // Linux AF_INET
 const AF_INET6_LOCAL: u16 = 10; // Linux AF_INET6
+const IPPROTO_UDP_OPT: i32 = 17;
+const UDP_GRO_OPT: i32 = 104;
+const UDP_SEGMENT_OPT: i32 = 103;
+
+const GsoState = struct {
+    var disabled: bool = false;
+};
 
 /// sendto/recvfrom 的 errno → 语义错误。
 ///
@@ -114,6 +121,15 @@ pub const UdpTransport = struct {
             std.mem.asBytes(&one),
             @sizeOf(c_int),
         );
+        // 内核 UDP GRO：接收合并的同一 flow 数据报由 worker ingestViews 按
+        // gso_size 拆分，减少 epoll 唤醒与 recvmmsg 次数；不支持时内核忽略。
+        _ = std.os.linux.setsockopt(
+            fd,
+            IPPROTO_UDP_OPT,
+            UDP_GRO_OPT,
+            std.mem.asBytes(&one),
+            @sizeOf(c_int),
+        );
 
         if (use_v6) {
             // IPV6_V6ONLY=0 → 双栈：v4 报文以 v4-mapped 形式在 sockaddr_in6 中呈现。
@@ -187,7 +203,7 @@ pub const UdpTransport = struct {
     /// 由内核回填的 sockaddr（SockRaw）构造 UdpDatagram 的地址部分。
     /// 双栈 socket 上 v4 报文以 v4-mapped (::ffff:a.b.c.d) 呈现，统一还原为 .ipv4；
     /// 地址按 UdpDatagram 约定给主机字节序（旧 v4 分支直接给了网络序，跨层不一致）。
-    fn fillPeer(ss: *const SockRaw, local_port: u16, data: []const u8) ?UdpDatagramView {
+    fn fillPeer(ss: *const SockRaw, local_port: u16, data: []const u8, gso_size: u16) ?UdpDatagramView {
         switch (ss.family()) {
             AF_INET_LOCAL => {
                 const sa: *const std.posix.sockaddr.in = @ptrCast(ss);
@@ -196,6 +212,7 @@ pub const UdpTransport = struct {
                     .remote_ip = std.mem.bigToNative(u32, sa.addr),
                     .remote_port = std.mem.bigToNative(u16, sa.port),
                     .local_port = local_port,
+                    .gso_size = gso_size,
                     .remote_family = .ipv4,
                 };
             },
@@ -215,6 +232,7 @@ pub const UdpTransport = struct {
                         .remote_ip = n,
                         .remote_port = port,
                         .local_port = local_port,
+                        .gso_size = gso_size,
                         .remote_family = .ipv4,
                     };
                 }
@@ -223,12 +241,97 @@ pub const UdpTransport = struct {
                     .remote_ip = 0,
                     .remote_port = port,
                     .local_port = local_port,
+                    .gso_size = gso_size,
                     .remote_family = .ipv6,
                     .remote_ip6 = bytes,
                 };
             },
             else => return null,
         }
+    }
+
+    fn fillSockaddr(dst: RemoteAddr, out: *SockRaw) ?std.posix.socklen_t {
+        switch (dst.family) {
+            .ipv4 => {
+                const s4: *std.posix.sockaddr.in = @ptrCast(out);
+                s4.* = .{
+                    .family = std.posix.AF.INET,
+                    .port = std.mem.nativeToBig(u16, dst.port),
+                    .addr = std.mem.nativeToBig(u32, dst.ip),
+                    .zero = [_]u8{0} ** 8,
+                };
+                return @sizeOf(std.posix.sockaddr.in);
+            },
+            .ipv6 => {
+                const s6: *std.posix.sockaddr.in6 = @ptrCast(out);
+                s6.* = .{
+                    .family = std.posix.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, dst.port),
+                    .flowinfo = 0,
+                    .addr = dst.ip6,
+                    .scope_id = 0,
+                };
+                return @sizeOf(std.posix.sockaddr.in6);
+            },
+        }
+    }
+
+    /// UDP GSO：把连续「同目标、等长」的 QUIC 数据报合并为一次
+    /// UDP_SEGMENT sendmmsg，由内核分段并计算 UDP 校验和。
+    fn trySendTransmitGso(fd: i32, dgrams: []const TransmitDatagram) ?usize {
+        if (GsoState.disabled or dgrams.len < 2) return null;
+        const seg_len = dgrams[0].len;
+        if (seg_len == 0 or seg_len > 65535 or seg_len > dgrams[0].data.len) return null;
+        const dst0 = dgrams[0].dst_addr;
+        var n: usize = 1;
+        while (n < dgrams.len and n < 64) : (n += 1) {
+            const d = dgrams[n];
+            if (d.len != seg_len or d.len > d.data.len or !dst0.eql(d.dst_addr)) break;
+        }
+        const max_segs = @as(usize, 65535) / seg_len;
+        if (max_segs < 2) return null;
+        if (n > max_segs) n = max_segs;
+
+        var sa: SockRaw = .{};
+        const namelen = fillSockaddr(dst0, &sa) orelse return null;
+        var iovs: [64]std.posix.iovec = undefined;
+        for (dgrams[0..n], 0..) |d, i| {
+            iovs[i] = .{ .base = @constCast(d.data.ptr), .len = d.len };
+        }
+        const GsoCmsg = extern struct {
+            hdr: std.os.linux.cmsghdr,
+            seg: u16,
+            pad: [6]u8 = [_]u8{0} ** 6,
+        };
+        var cmsg: GsoCmsg = .{
+            .hdr = .{
+                .len = @sizeOf(std.os.linux.cmsghdr) + @sizeOf(u16),
+                .level = IPPROTO_UDP_OPT,
+                .type = UDP_SEGMENT_OPT,
+            },
+            .seg = @intCast(seg_len),
+        };
+        var msg: Mmsghdr = .{
+            .hdr = .{
+                .name = @ptrCast(&sa),
+                .namelen = namelen,
+                .iov = @ptrCast(&iovs),
+                .iovlen = n,
+                .control = @ptrCast(&cmsg),
+                .controllen = @sizeOf(GsoCmsg),
+                .flags = 0,
+            },
+            .len = 0,
+        };
+        const rc = std.os.linux.sendmmsg(fd, @ptrCast(&msg), 1, std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.NOSIGNAL);
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS) {
+            if (err == .INVAL or err == .OPNOTSUPP or err == .NOPROTOOPT or err == .AFNOSUPPORT) GsoState.disabled = true;
+            return null;
+        }
+        if (msg.len == 0) return null;
+        const sent = @as(usize, msg.len) / seg_len;
+        return if (sent == 0) null else @min(sent, n);
     }
 
     /// 兼容 API：v4-only 发送；IPv6 provider 场景下依然会转成 RemoteAddr 分发。
@@ -314,16 +417,22 @@ pub const UdpTransport = struct {
             return sent;
         }
 
-        // 原生路径：使用 sendmmsg 系统调用批量发送 TransmitDatagram
+        // 原生路径：先尝试 UDP GSO（同目标等长批），否则回退 sendmmsg。
         const fd: i32 = @intCast(self.udp_handle);
-        const batch_size = @min(dgrams.len, 64);
+        var gso_sent: usize = 0;
+        if (trySendTransmitGso(fd, dgrams)) |n| {
+            gso_sent = n;
+        }
+        if (gso_sent >= dgrams.len or gso_sent >= 64) return gso_sent;
+        const remaining = dgrams[gso_sent..];
+        const batch_size = @min(remaining.len, 64);
 
         var mmsgs: [64]Mmsghdr = undefined;
         var iovecs: [64]std.posix.iovec_const = undefined;
         var sa_storage: [64]SockRaw = undefined;
 
         var valid: usize = 0;
-        for (dgrams[0..batch_size]) |d| {
+        for (remaining[0..batch_size]) |d| {
             const sa = &sa_storage[valid];
             switch (d.dst_addr.family) {
                 .ipv4 => {
@@ -377,10 +486,10 @@ pub const UdpTransport = struct {
 
         if (valid == 0) return 0;
 
-        const ret = std.os.linux.sendmmsg(fd, &mmsgs, @intCast(valid), 0);
+        const ret = std.os.linux.sendmmsg(fd, &mmsgs, @intCast(valid), std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.NOSIGNAL);
         const err = std.os.linux.errno(ret);
-        if (err != .SUCCESS) return 0;
-        return @intCast(ret);
+        if (err != .SUCCESS) return gso_sent;
+        return gso_sent + @as(usize, @intCast(ret));
     }
 
     /// UDP GSO 批量发送 — 使用 Linux sendmmsg 系统调用 (syscall 307)
@@ -516,18 +625,20 @@ pub const UdpTransport = struct {
         var iovecs: [64]std.posix.iovec = undefined;
         var sa_storage: [64]SockRaw = undefined;
         var addr_lens: [64]std.posix.socklen_t = undefined;
+        var control: [64][64]u8 align(8) = undefined;
 
         for (out_bufs[0..batch_size], 0..) |buf, i| {
             addr_lens[i] = @sizeOf(SockRaw);
             iovecs[i] = .{ .base = buf.ptr, .len = buf.len };
+            control[i] = [_]u8{0} ** 64;
             mmsgs[i] = .{
                 .hdr = .{
                     .name = @ptrCast(&sa_storage[i]),
                     .namelen = addr_lens[i],
                     .iov = @ptrCast(&iovecs[i]),
                     .iovlen = 1,
-                    .control = null,
-                    .controllen = 0,
+                    .control = @ptrCast(&control[i]),
+                    .controllen = control[i].len,
                     .flags = 0,
                 },
                 .len = 0,
@@ -546,7 +657,15 @@ pub const UdpTransport = struct {
         for (0..received) |i| {
             // 内核回填长度可能超过本缓冲区（截断），夹到可用长度再交付
             const clipped = @min(@as(usize, mmsgs[i].len), out_bufs[i].len);
-            out_dgrams[i] = fillPeer(&sa_storage[i], self.local_port, out_bufs[i][0..clipped]) orelse
+            var gso_size: u16 = 0;
+            if (mmsgs[i].hdr.controllen >= @sizeOf(std.os.linux.cmsghdr) + @sizeOf(u16)) {
+                const c: *const std.os.linux.cmsghdr = @ptrCast(@alignCast(&control[i][0]));
+                if (c.level == IPPROTO_UDP_OPT and c.type == UDP_GRO_OPT and c.len >= @sizeOf(std.os.linux.cmsghdr) + @sizeOf(u16)) {
+                    const seg: *const u16 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(c)) + @sizeOf(std.os.linux.cmsghdr)));
+                    gso_size = seg.*;
+                }
+            }
+            out_dgrams[i] = fillPeer(&sa_storage[i], self.local_port, out_bufs[i][0..clipped], gso_size) orelse
                 return i; // 未知地址族：只交付此前已解析的报文
         }
         return received;
@@ -668,7 +787,7 @@ test "transport: IPv4-mapped IPv6 peer preserves IPv4 address" {
         .addr = [_]u8{0} ** 10 ++ [_]u8{ 0xff, 0xff, 127, 0, 0, 1 },
         .scope_id = 0,
     };
-    const peer = UdpTransport.fillPeer(&raw, 443, "x").?.toRemoteAddr();
+    const peer = UdpTransport.fillPeer(&raw, 443, "x", 0).?.toRemoteAddr();
     try std.testing.expectEqual(AddrFamily.ipv4, peer.family);
     try std.testing.expectEqual(@as(u32, 0x7f000001), peer.ip);
     try std.testing.expectEqual(@as(u16, 12345), peer.port);

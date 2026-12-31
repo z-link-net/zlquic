@@ -15,6 +15,7 @@ const Config = @import("../../config.zig").QuicConfig;
 const engine_mod = @import("engine.zig");
 const ConnectionContext = engine_mod.ConnectionContext;
 const Ngtcp2Engine = engine_mod.Ngtcp2Engine;
+const h3_support = @import("h3_support.zig");
 
 /// PMTUD 探测载荷尺寸表（ngtcp2_settings.pmtud_probes）。必须是文件级常量：
 /// ngtcp2 只在 settings 里保存指针，生命周期短于 conn 的栈数组会悬垂。
@@ -121,6 +122,43 @@ fn extractClientTransportParams(ch_data: []const u8) ?[]const u8 {
     return null;
 }
 
+const MAX_CLIENT_HELLO_BYTES = 16 * 1024;
+const MAX_CLIENT_HANDSHAKE_BYTES = 16 * 1024;
+
+const CryptoAppend = enum { appended, duplicate };
+
+fn appendCryptoChunk(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    max_bytes: usize,
+    offset: u64,
+    data: []const u8,
+) (error{ InvalidCryptoOffset, CryptoBufferTooLarge } || std.mem.Allocator.Error)!CryptoAppend {
+    const cur_len = buf.items.len;
+    if (cur_len > max_bytes) return error.CryptoBufferTooLarge;
+    const off = std.math.cast(usize, offset) orelse return error.InvalidCryptoOffset;
+    if (off > cur_len) return error.InvalidCryptoOffset;
+    var start: usize = 0;
+    if (off < cur_len) {
+        const overlap = cur_len - off;
+        if (overlap >= data.len) return .duplicate;
+        start = overlap;
+    }
+    const add = data[start..];
+    if (add.len > max_bytes - cur_len) return error.CryptoBufferTooLarge;
+    try buf.appendSlice(allocator, add);
+    return .appended;
+}
+
+fn mapCryptoAppendError(err: anyerror) c_int {
+    return switch (err) {
+        error.InvalidCryptoOffset => c.NGTCP2_ERR_PROTO,
+        error.CryptoBufferTooLarge => c.NGTCP2_ERR_CRYPTO,
+        error.OutOfMemory => c.NGTCP2_ERR_NOMEM,
+        else => c.NGTCP2_ERR_CRYPTO,
+    };
+}
+
 /// recvCryptoDataCallback: 处理 TLS 握手加密数据
 ///
 /// QUIC TLS 1.3 握手流程（RFC 9001 §4.2 + RFC 8446）：
@@ -149,14 +187,11 @@ pub fn recvCryptoDataCallback(
     if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_INITIAL) {
         // 缓冲 ClientHello（按 offset 拼接）
         if (ctx.ch_received) return 0;
-        const cur_len = ctx.ch_buf.items.len;
-        if (offset > cur_len) return c.NGTCP2_ERR_PROTO;
-        // 追加新数据
-        ctx.ch_buf.appendSlice(engine.allocator, data[0..datalen]) catch return c.NGTCP2_ERR_NOMEM;
-        // 数据间可能存在空洞（offset > cur_len 的情况），此处假设连续
+        _ = appendCryptoChunk(&ctx.ch_buf, engine.allocator, MAX_CLIENT_HELLO_BYTES, offset, data[0..datalen]) catch |err| return mapCryptoAppendError(err);
         const ch_data = ctx.ch_buf.items;
         if (ch_data.len < 4) return 0;
         const ch_len = (@as(usize, ch_data[1]) << 16) | (@as(usize, ch_data[2]) << 8) | ch_data[3];
+        if (ch_len > MAX_CLIENT_HELLO_BYTES - 4) return c.NGTCP2_ERR_CRYPTO;
         if (ch_data.len < 4 + ch_len) return 0; // 等待完整 ClientHello
 
         ctx.ch_received = true;
@@ -232,6 +267,18 @@ pub fn recvCryptoDataCallback(
         const rv2 = c.ngtcp2_conn_install_tx_handshake_key(conn.?, &tx_aead, &flight.hs_tx_iv, flight.hs_tx_iv.len, &tx_hp);
         if (rv2 != 0) return rv2;
         ctx.handshake_keys_installed = true;
+
+        // 0-RTT：TLS 提供者接受早期数据时安装 0-RTT 接收密钥，ngtcp2 才能解密
+        // 后续 0-RTT 长头报文并回调 recv_stream_data（RFC 9001 §4.6）。
+        if (flight.early_data_accepted) {
+            const early_algo = flight.cipher_suite.aeadAlgorithm();
+            const early_aead = crypto.createAeadCtxAlgo(engine.crypto_provider, flight.early_rx_key[0..flight.cipher_suite.keyLen()], false, early_algo) orelse return c.NGTCP2_ERR_CRYPTO;
+            const early_hp = crypto.createHpCtx(engine.crypto_provider, flight.early_rx_hp[0..flight.cipher_suite.hpKeyLen()]) orelse return c.NGTCP2_ERR_CRYPTO;
+            c.ngtcp2_conn_set_0rtt_crypto_ctx(conn.?, &engine_mod.global_initial_crypto_ctx);
+            const early_rv = c.ngtcp2_conn_install_0rtt_key(conn.?, &early_aead, &flight.early_rx_iv, flight.early_rx_iv.len, &early_hp);
+            if (early_rv != 0) return early_rv;
+            ctx.early_data_accepted = true;
+        }
         flight.secureClear(); // 密钥已安装到 ngtcp2，清零本地副本防止泄露
 
         // 提交 EE + Cert + CV + Finished 到 HANDSHAKE 级 CRYPTO 流
@@ -252,11 +299,13 @@ pub fn recvCryptoDataCallback(
     }
 
     if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE) {
+        if (ctx.handshake_complete) return 0;
         // 缓冲客户端 Finished（应包含完整 0x14 消息）
-        ctx.client_finished_buf.appendSlice(engine.allocator, data[0..datalen]) catch return c.NGTCP2_ERR_NOMEM;
+        _ = appendCryptoChunk(&ctx.client_finished_buf, engine.allocator, MAX_CLIENT_HANDSHAKE_BYTES, offset, data[0..datalen]) catch |err| return mapCryptoAppendError(err);
         const fin = ctx.client_finished_buf.items;
         if (fin.len < 4) return 0;
         const fin_len = (@as(usize, fin[1]) << 16) | (@as(usize, fin[2]) << 8) | fin[3];
+        if (fin_len > MAX_CLIENT_HANDSHAKE_BYTES - 4) return c.NGTCP2_ERR_CRYPTO;
         if (fin.len < 4 + fin_len) return 0; // 等待完整 Finished
 
         const state = ctx.handshake_state orelse return c.NGTCP2_ERR_CRYPTO;
@@ -279,6 +328,15 @@ pub fn recvCryptoDataCallback(
         const rv2 = c.ngtcp2_conn_install_tx_key(conn.?, &secrets.app_tx_secret, ap_sec_len, &tx_aead, &secrets.app_tx_iv, secrets.app_tx_iv.len, &tx_hp);
         if (rv2 != 0) return rv2;
 
+        if (secrets.new_session_ticket.len > 0) {
+            const trv = c.ngtcp2_conn_submit_crypto_data(
+                conn.?,
+                c.NGTCP2_ENCRYPTION_LEVEL_1RTT,
+                secrets.new_session_ticket.ptr,
+                secrets.new_session_ticket.len,
+            );
+            if (trv != 0) return trv;
+        }
         secrets.secureClear(); // 密钥已安装到 ngtcp2，清零本地副本防止泄露
 
         ctx.handshake_complete = true;
@@ -311,6 +369,41 @@ pub fn streamOpenCallback(conn: ?*c.ngtcp2_conn, stream_id: i64, user_data: ?*an
     return 0;
 }
 
+pub fn streamResetCallback(
+    conn: ?*c.ngtcp2_conn,
+    stream_id: i64,
+    final_size: u64,
+    app_error_code: u64,
+    user_data: ?*anyopaque,
+    stream_user_data: ?*anyopaque,
+) callconv(.c) c_int {
+    _ = conn;
+    _ = final_size;
+    _ = app_error_code;
+    if (user_data == null) return 0;
+    const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
+    if (ctx.peer_ctrl_stream_id != null and ctx.peer_ctrl_stream_id.? == stream_id) {
+        ctx.h3_control_error = true;
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    if (ctx.quic_conn) |qc| {
+        const s: ?*Stream = if (stream_user_data) |sud|
+            @ptrCast(@alignCast(sud))
+        else
+            qc.getStream(stream_id);
+        if (s) |st| {
+            st.reset_received = true;
+            st.state = .reset;
+            if (st.h3_tunnel) {
+                st.h3_tunnel = false;
+                st.h3_tun_ended = true;
+                h3_support.notifyTunnelReset(ctx, stream_id);
+            }
+        }
+    }
+    return 0;
+}
+
 pub fn streamCloseCallback(
     conn: ?*c.ngtcp2_conn,
     flags: u32,
@@ -323,6 +416,20 @@ pub fn streamCloseCallback(
     _ = app_error_code;
     if (user_data == null) return 0;
     const ctx: *ConnectionContext = @ptrCast(@alignCast(user_data));
+    _ = ctx.stream_priorities.remove(stream_id);
+    while (true) {
+        var stale_push_id: ?u64 = null;
+        var push_it = ctx.push_stream_ids.iterator();
+        while (push_it.next()) |entry| {
+            if (entry.value_ptr.* == stream_id) {
+                stale_push_id = entry.key_ptr.*;
+                break;
+            }
+        }
+        const pid = stale_push_id orelse break;
+        _ = ctx.push_stream_ids.remove(pid);
+        _ = ctx.push_priorities.remove(pid);
+    }
     if (ctx.quic_conn) |qc| {
         const s: ?*Stream = if (stream_user_data) |sud|
             @ptrCast(@alignCast(sud))
@@ -405,33 +512,31 @@ pub fn recvStreamDataCallback(
                         return 0;
                     }
                     stream.h3_uni_type = slice[0];
-                    // 每端只允许一条控制流；SETTINGS 已到手则后续同类流不再解析（RFC 9114 §7.2.4.1）
-                    if (slice[0] != 0x00 or ctx.peer_h3_settings.parsed) stream.h3_drop_rx = true;
+                    if (slice[0] == 0x00) {
+                        if (ctx.peer_ctrl_stream_id == null) {
+                            ctx.peer_ctrl_stream_id = stream_id;
+                        } else if (ctx.peer_ctrl_stream_id.? != stream_id) {
+                            stream.h3_drop_rx = true;
+                            ctx.h3_control_error = true;
+                        }
+                    } else {
+                        stream.h3_drop_rx = true;
+                    }
                 }
                 if (stream.h3_drop_rx) {
                     creditRxFlowControl(conn, datalen, stream_id);
+                    if (ctx.h3_control_error) return c.NGTCP2_ERR_CALLBACK_FAILURE;
                     return 0;
                 }
                 stream.ingestRxDataAtOffset(offset, slice, fin) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
                 creditRxFlowControl(conn, datalen, stream_id);
-                switch (http3_server.parsePeerControlStream(stream.getRxData(), &ctx.peer_h3_settings)) {
-                    .parsed => {
-                        stream.h3_drop_rx = true;
-                        stream.discardRx();
-                        std.log.debug("[H3_PEER_SETTINGS] qpack_cap={} max_field_section={} max_header_list={}", .{
-                            ctx.peer_h3_settings.qpack_max_table_capacity,
-                            ctx.peer_h3_settings.max_field_section_size,
-                            ctx.peer_h3_settings.max_header_list_size,
-                        });
-                    },
-                    .incomplete => {},
-                    .malformed, .missing_settings, .settings_error, .excessive_load => {
-                        // 对端控制流违例。本端响应路径不依赖对端 SETTINGS，故降级为
-                        // 丢弃 + 记日志，而不是断链（避免畸形帧成为远程 DoS 触发点）。
-                        ctx.engine.peer_log.h3_peer_ctrl_malformed.log(.warn, "[H3_PEER_CTRL_MALFORMED] stream_id={} rx_len={}", .{ stream_id, stream.getRxData().len });
-                        stream.h3_drop_rx = true;
-                        stream.discardRx();
-                    },
+                if (stream.h3_uni_type == 0x00) {
+                    h3_support.consumeControlStream(ctx, stream_id, stream);
+                    if (ctx.h3_control_error) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+                    if (fin) {
+                        ctx.h3_control_error = true;
+                        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+                    }
                 }
                 return 0;
             }
@@ -439,6 +544,13 @@ pub fn recvStreamDataCallback(
             creditRxFlowControl(conn, datalen, stream_id);
         } else if (fin) {
             stream.ingestRxDataAtOffset(offset, &[_]u8{}, true) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            // RFC 9114 §7.2.7：纯 FIN（无载荷）关闭控制流同样是 H3_CLOSED_CRITICAL_STREAM。
+            if ((stream_id & 0x02) != 0 and
+                (stream.h3_uni_type == 0x00 or (ctx.peer_ctrl_stream_id != null and ctx.peer_ctrl_stream_id.? == stream_id)))
+            {
+                ctx.h3_control_error = true;
+                return c.NGTCP2_ERR_CALLBACK_FAILURE;
+            }
         }
         // L-4: 标记特定流有待解析的 H3 请求数据，避免 processConnectionHttp3Streams 全量遍历
         // 仅对客户端发起的双向流 (stream_id & 0x03 == 0) 标记，过滤控制流/QPACK 流
@@ -821,4 +933,27 @@ pub fn recvClientInitialCallback(
     );
     std.log.debug("[RECV_INITIAL] install_initial_key rv={}", .{rv});
     return rv;
+}
+
+test "ngtcp2 callbacks: crypto chunk append handles overlap, gaps and caps" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer buf.deinit(a);
+
+    try testing.expectEqual(CryptoAppend.appended, try appendCryptoChunk(&buf, a, 8, 0, "abc"));
+    try testing.expectEqual(CryptoAppend.appended, try appendCryptoChunk(&buf, a, 8, 1, "bcXY"));
+    try testing.expectEqualStrings("abcXY", buf.items);
+    try testing.expectEqual(CryptoAppend.duplicate, try appendCryptoChunk(&buf, a, 8, 0, "ab"));
+    try testing.expectError(error.InvalidCryptoOffset, appendCryptoChunk(&buf, a, 8, 6, "z"));
+    try testing.expectEqual(CryptoAppend.appended, try appendCryptoChunk(&buf, a, 8, 5, "123"));
+    try testing.expectError(error.CryptoBufferTooLarge, appendCryptoChunk(&buf, a, 8, 8, "4"));
+    try testing.expectEqualStrings("abcXY123", buf.items);
+}
+
+/// C 侧 zlquic_ngtcp2_log_printf 展开 varargs 后回调进来的整行日志。
+/// 保留在本文件以确保 hybrid/both 构建的非测试产物仍导出该 C 符号。
+pub export fn zlquic_ngtcp2_log_sink(line: [*c]const u8) callconv(.c) void {
+    if (line == null) return;
+    std.log.debug("[NGTCP2] {s}", .{std.mem.span(line)});
 }

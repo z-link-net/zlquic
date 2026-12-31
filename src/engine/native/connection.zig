@@ -31,6 +31,12 @@ const swallowed = @import("../../swallowed.zig");
 const short_packet = @import("short_packet.zig");
 
 const conn_types = @import("connection_types.zig");
+const connection_flow = @import("connection_flow.zig");
+const connection_migration = @import("connection_migration.zig");
+const connection_mtu = @import("connection_mtu.zig");
+const connection_response = @import("connection_response.zig");
+const connection_stream = @import("connection_stream.zig");
+const connection_tx = @import("connection_tx.zig");
 pub const ConnectionId = conn_types.ConnectionId;
 pub const RemoteAddr = conn_types.RemoteAddr;
 pub const Header = conn_types.Header;
@@ -127,6 +133,13 @@ pub const NativeConnection = struct {
     initial_space: PnSpace = .{},
     handshake_space: PnSpace = .{},
     app_space: PnSpace = .{},
+    /// 0-RTT 接收密钥（服务端接受 early data 时安装；与 1-RTT 共用应用 PN 空间）。
+    zero_rtt_rx: LevelCrypto = .{},
+    /// 0-RTT 发送密钥（客户端持有可用票据并协商 early_data 时安装）。
+    zero_rtt_tx: LevelCrypto = .{},
+    /// 已发送的 0-RTT 应用包号上限（[0, count)），用于拒绝后标记丢失并重传。
+    early_pn_count: u64 = 0,
+    early_data_accepted: bool = false,
     app_key_update: ?key_update.KeyUpdate = null,
     old_key_deadline: ?u64 = null,
 
@@ -163,6 +176,10 @@ pub const NativeConnection = struct {
     data_sent: u64 = 0,
     stream_tx_offsets: std.AutoHashMapUnmanaged(i64, u64) = .{},
     stream_tx_finished: std.AutoHashMapUnmanaged(i64, void) = .{},
+    /// 已本地复位（发送过 RESET_STREAM）的流：存错误码，保证幂等并阻止后续写。
+    stream_tx_reset: std.AutoHashMapUnmanaged(i64, u64) = .{},
+    /// 已本地请求停止对端发送（发送过 STOP_SENDING）的流：存错误码。
+    stream_rx_stop_sending: std.AutoHashMapUnmanaged(i64, u64) = .{},
     stream_tx_limits: std.AutoHashMapUnmanaged(i64, u64) = .{},
     pending_responses: PendingResponses = .{},
     pending_response_bytes: usize = 0,
@@ -187,7 +204,9 @@ pub const NativeConnection = struct {
     tls_state: ?*anyopaque = null,
     tls_flight: ?tp.ServerFlight = null,
     initial_crypto_rx: CryptoMessage = .{},
-    handshake_crypto_rx: CryptoMessage = .{},
+    handshake_crypto_rx: CryptoStreamBuffer = .{},
+    /// 客户端 1-RTT CRYPTO 流缓冲（后握手 NewSessionTicket 等）。
+    app_crypto_rx: CryptoStreamBuffer = .{},
     early_packets: [2]struct { len: u16, data: [1500]u8 } = undefined,
     early_packet_count: u8 = 0,
 
@@ -200,6 +219,21 @@ pub const NativeConnection = struct {
     peer_qpack_decoder_id: ?i64 = null,
     peer_uni_types: std.AutoHashMapUnmanaged(i64, u64) = .{},
     peer_control_skip: u64 = 0,
+    /// HTTP/3 控制流后续帧收集状态（MAX_PUSH_ID / PRIORITY_UPDATE）。
+    peer_control_frame_type: u64 = 0,
+    peer_control_payload_len: u64 = 0,
+    peer_control_payload_got: usize = 0,
+    peer_control_payload_buf: [256]u8 = undefined,
+    /// 对端 MAX_PUSH_ID 与本地下一个 push ID / 推送流 ID（server uni: 3=control）。
+    peer_max_push_id: ?u64 = null,
+    next_push_id: u64 = 0,
+    next_server_uni_id: i64 = 7,
+    /// RFC 9218 请求优先级更新（stream_id → urgency/incremental）。
+    stream_priorities: std.AutoHashMapUnmanaged(i64, http3_server.PriorityField) = .{},
+    /// RFC 9218 推送优先级：push_id → PriorityField（PRIORITY_UPDATE_PUSH）。
+    push_priorities: std.AutoHashMapUnmanaged(u64, http3_server.PriorityField) = .{},
+    /// push_id → 服务器单向推送流 ID，用于把推送优先级映射到发送调度键。
+    push_stream_ids: std.AutoHashMapUnmanaged(u64, i64) = .{},
 
     // 入站解保护与解密专用暂存区，消灭上层栈拷贝与巨型栈帧
     rx_scratch: [1500]u8 = undefined,
@@ -332,10 +366,12 @@ pub const NativeConnection = struct {
         const space: retransmit.Space = switch (level) {
             .initial => .initial,
             .handshake => .handshake,
+            .application => .application,
         };
         const pn_space = switch (level) {
             .initial => &self.initial_space,
             .handshake => &self.handshake_space,
+            .application => &self.app_space,
         };
         if (pn_space.crypto_keys.tx_aead == null) return error.KeyNotAvailable;
         var offset: usize = 0;
@@ -347,6 +383,28 @@ pub const NativeConnection = struct {
         pn_space.crypto_tx_offset += data.len;
         if (self.gate.state == .initial) self.gate.state = .handshaking;
         self.flushCrypto();
+    }
+
+    /// 处理应用数据包载荷（1-RTT 或 0-RTT 解密后的明文帧序列）。
+    pub fn processAppPayload(self: *NativeConnection, payload: []const u8, early: bool, is_reordering: bool) !void {
+        return @import("short_packet.zig").processAppPayload(self, payload, early, is_reordering);
+    }
+
+    /// 握手完成后排入 1-RTT CRYPTO 消息（如 NewSessionTicket）。
+    pub fn queuePostHandshakeCrypto(self: *NativeConnection, data: []const u8) !void {
+        if (data.len == 0) return;
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const end = @min(offset + 1000, data.len);
+            _ = try self.retransmit_ledger.add(.{ .crypto = {} }, .application, self.app_space.crypto_tx_offset + offset, data[offset..end]);
+            offset = end;
+        }
+        self.app_space.crypto_tx_offset += data.len;
+    }
+
+    /// 0-RTT 报文解析与帧分发（服务端接受 early data 时使用）。实现见 connection_handshake.zig。
+    pub fn handleZeroRttPacket(self: *NativeConnection, raw_pkt: []const u8, lh: Header.LongHeader) !usize {
+        return @import("connection_handshake.zig").handleZeroRttPacket(self, raw_pkt, lh);
     }
 
     /// 在 ServerHello 之后安装客户端握手级加解密密钥。
@@ -401,6 +459,8 @@ pub const NativeConnection = struct {
         self.initial_space.deinit(self.crypto_prov);
         self.handshake_space.deinit(self.crypto_prov);
         self.app_space.deinit(self.crypto_prov);
+        self.zero_rtt_rx.deinit(self.crypto_prov);
+        self.zero_rtt_tx.deinit(self.crypto_prov);
         if (self.app_key_update) |*ku| ku.deinit();
 
         if (self.tls_flight) |*flight| {
@@ -410,14 +470,20 @@ pub const NativeConnection = struct {
         }
         self.initial_crypto_rx.deinit(self.allocator);
         self.handshake_crypto_rx.deinit(self.allocator);
+        self.app_crypto_rx.deinit(self.allocator);
         self.client_handshake_rx.deinit(self.allocator);
         self.stream_rx_delivered.deinit(self.allocator);
         self.peer_cids.deinit(self.allocator);
 
         self.peer_uni_types.deinit(self.allocator);
+        self.stream_priorities.deinit(self.allocator);
+        self.push_priorities.deinit(self.allocator);
+        self.push_stream_ids.deinit(self.allocator);
         self.streams.deinit(self.allocator);
         self.stream_tx_offsets.deinit(self.allocator);
         self.stream_tx_finished.deinit(self.allocator);
+        self.stream_tx_reset.deinit(self.allocator);
+        self.stream_rx_stop_sending.deinit(self.allocator);
         self.stream_tx_limits.deinit(self.allocator);
         self.pending_stream_credit.deinit(self.allocator);
         self.pending_message_resets.deinit(self.allocator);
@@ -434,8 +500,6 @@ pub const NativeConnection = struct {
         self.allocator.destroy(self);
     }
 
-    pub const acquireStream = @import("connection_stream.zig").acquireStream;
-
     pub const releaseStream = @import("connection_stream.zig").releaseStream;
 
     /// 零拷贝校验入站 UDP 数据报对端地址与当前连接是否完全一致
@@ -450,9 +514,7 @@ pub const NativeConnection = struct {
     }
 
     pub const peekPendingTx = @import("connection_tx.zig").peekPendingTx;
-    pub const canOfferPending = @import("connection_tx.zig").canOfferPending;
     pub const takeApplicationLimitedSignal = @import("connection_tx.zig").takeApplicationLimitedSignal;
-    pub const consumePendingTxPacket = @import("connection_tx.zig").consumePendingTxPacket;
     pub const postTxFlush = @import("connection_tx.zig").postTxFlush;
     pub const consumePendingTxAt = @import("connection_tx.zig").consumePendingTxAt;
     pub const consumePendingTx = @import("connection_tx.zig").consumePendingTx;
@@ -460,12 +522,10 @@ pub const NativeConnection = struct {
     pub const reservePendingTxSlot = @import("connection_tx.zig").reservePendingTxSlot;
     pub const rollbackPendingTxSlot = @import("connection_tx.zig").rollbackPendingTxSlot;
     pub const appKeysReady = @import("connection_tx.zig").appKeysReady;
-    pub const countQueued = @import("connection_tx.zig").countQueued;
-    pub const reserveSpace = @import("connection_tx.zig").reserveSpace;
+    pub const installEarlyKeys = @import("connection_tx.zig").installEarlyKeys;
+    pub const earlyDataReady = @import("connection_tx.zig").earlyDataReady;
     pub const reserveSpaceFor = @import("connection_tx.zig").reserveSpaceFor;
-    pub const trackerHasCapacity = @import("connection_tx.zig").trackerHasCapacity;
     pub const trackerHasCapacityFor = @import("connection_tx.zig").trackerHasCapacityFor;
-    pub const pushPendingTx = @import("connection_tx.zig").pushPendingTx;
 
     pub fn bufferEarlyPacket(self: *NativeConnection, pkt: []const u8) !void {
         if (self.early_packet_count >= 2) return error.BufferFull;
@@ -486,6 +546,12 @@ pub const NativeConnection = struct {
                 std.log.warn("flushEarlyPackets short packet failed: {}", .{err});
             };
         }
+    }
+
+    pub fn discardEarlyDataKeys(self: *NativeConnection) void {
+        self.early_data_accepted = false;
+        self.zero_rtt_rx.deinit(self.crypto_prov);
+        self.zero_rtt_tx.deinit(self.crypto_prov);
     }
 
     /// 本端 ACK 的 ack_delay 编码值（RFC 9000 §19.3.1）：自 largest_rx_pn（P0-opt）
@@ -511,6 +577,35 @@ pub const NativeConnection = struct {
     pub fn protectApp(self: *NativeConnection, pn: u64, payload: []const u8, out: []u8) !usize {
         if (self.app_key_update) |*ku| return ku.protect(self.dcid, pn, 2, payload, out);
         return crypto.protectShortPacket(self.crypto_prov, &self.app_space.crypto_keys, self.dcid, pn, 2, payload, out);
+    }
+
+    /// 0-RTT 阶段客户端用 early 密钥发长头包；握手建立后走 1-RTT 短头。
+    pub fn protectEarlyOrApp(self: *NativeConnection, pn: u64, payload: []const u8, out: []u8) !usize {
+        if (self.gate.state == .handshaking and self.earlyDataReady()) {
+            self.early_pn_count = @max(self.early_pn_count, pn + 1);
+            return crypto.protectLongPacket(
+                self.crypto_prov,
+                &self.zero_rtt_tx,
+                .zero_rtt,
+                packet.QUIC_VERSION_V1,
+                self.dcid,
+                self.scid,
+                &.{},
+                pn,
+                2,
+                payload,
+                out,
+            );
+        }
+        return self.protectApp(pn, payload, out);
+    }
+
+    /// 服务端未接受 early data：把已发出的 0-RTT 应用包标记丢失，1-RTT 阶段自动重传。
+    pub fn onEarlyDataRejected(self: *NativeConnection) void {
+        var pn: u64 = 0;
+        while (pn < self.early_pn_count) : (pn += 1) {
+            self.retransmit_ledger.lost(.application, pn);
+        }
     }
 
     pub fn queueHandshakeAck(self: *NativeConnection) !void {
@@ -627,7 +722,7 @@ pub const NativeConnection = struct {
                 self.pto_deadline = self.last_activity_ts +| self.rtt.computePto(self.pto_count, self.ptoIncludesMaxAckDelay());
             }
         }
-        if (space == &self.app_space) self.mtuProbeAckHook(intervals.slice());
+        if (space == &self.app_space) connection_mtu.mtuProbeAckHook(self, intervals.slice());
     }
 
     pub fn onNewConnectionId(self: *NativeConnection, new_cid: Frame.NewConnectionIdFrame) !void {
@@ -713,18 +808,12 @@ pub const NativeConnection = struct {
     }
 
     pub const streamSentLimitBidi = @import("connection_flow.zig").streamSentLimitBidi;
-    pub const streamSentLimitUni = @import("connection_flow.zig").streamSentLimitUni;
     pub const validatePeerSendStream = @import("connection_flow.zig").validatePeerSendStream;
     pub const validatePeerStreamCredit = @import("connection_flow.zig").validatePeerStreamCredit;
     pub const validateReclaimedStream = @import("connection_flow.zig").validateReclaimedStream;
     pub const onResetStream = @import("connection_flow.zig").onResetStream;
-    pub const queueMessageResets = @import("connection_flow.zig").queueMessageResets;
-    pub const queueConnectionCredit = @import("connection_flow.zig").queueConnectionCredit;
-    pub const queueStreamLimits = @import("connection_flow.zig").queueStreamLimits;
-    pub const queueStreamCredits = @import("connection_flow.zig").queueStreamCredits;
     pub const processPeerUniStream = @import("connection_flow.zig").processPeerUniStream;
     pub const consumeStreamData = @import("connection_flow.zig").consumeStreamData;
-    pub const finishClientStream = @import("connection_flow.zig").finishClientStream;
 
     pub fn onPeerClose(self: *NativeConnection) void {
         self.gate.state = .draining;
@@ -751,15 +840,10 @@ pub const NativeConnection = struct {
         }
     }
 
-    pub const queueResponse = @import("connection_response.zig").queueResponse;
     pub const queueResponseOwned = @import("connection_response.zig").queueResponseOwned;
-    pub const queueResponseStatic = @import("connection_response.zig").queueResponseStatic;
-    pub const queueResponseBorrowed = @import("connection_response.zig").queueResponseBorrowed;
     pub const flushResponses = @import("connection_response.zig").flushResponses;
-    pub const tryQueueClose = @import("connection_response.zig").tryQueueClose;
     pub const close = @import("connection_response.zig").close;
     pub const closeWithKind = @import("connection_response.zig").closeWithKind;
-    pub const sweepReclaimableStreams = @import("connection_response.zig").sweepReclaimableStreams;
 
     /// 接收并处理入站 UDP 报文（支持 RFC 9000 §12.2 Coalesced 合并包循环解包，零拷贝入站）
     /// 数据报入口：按包头类型分派并冲刷重传/响应。实现见 connection_ingress.zig。
@@ -794,7 +878,7 @@ pub const NativeConnection = struct {
         if (self.h3_control_pending) {
             var control = std.ArrayListUnmanaged(u8){ .items = &.{}, .capacity = 0 };
             defer control.deinit(self.allocator);
-            http3_server.encodeControlStreamInit(&control, self.allocator) catch {
+            http3_server.encodeControlStreamInitForServer(&control, self.allocator) catch {
                 self.close(0x01, "HTTP/3 control stream failure");
                 return;
             };
@@ -808,22 +892,22 @@ pub const NativeConnection = struct {
             if (self.stream_tx_offsets.contains(3)) self.h3_control_pending = false;
         }
         if (self.pending_message_resets.count() > 0) {
-            self.queueMessageResets() catch {
+            connection_flow.queueMessageResets(self) catch {
                 self.close(0x01, "request reset failure");
                 return;
             };
         }
-        self.queueConnectionCredit() catch {
+        connection_flow.queueConnectionCredit(self) catch {
             self.close(0x01, "flow control update failure");
             return;
         };
         if (self.pending_stream_credit.count() > 0) {
-            self.queueStreamCredits() catch {
+            connection_flow.queueStreamCredits(self) catch {
                 self.close(0x01, "flow control update failure");
                 return;
             };
         }
-        self.queueStreamLimits() catch {
+        connection_flow.queueStreamLimits(self) catch {
             self.close(0x01, "stream limit update failure");
             return;
         };
@@ -938,13 +1022,15 @@ pub const NativeConnection = struct {
     }
 
     pub fn sendStreamDataWithStatic(self: *NativeConnection, stream_id: i64, data: []const u8, fin: bool, is_static: bool) !void {
-        if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
+        const early_ok = self.gate.state == .handshaking and self.earlyDataReady();
+        if ((self.gate.state != .established or !self.appKeysReady()) and !early_ok) return error.KeyNotAvailable;
         if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
         if (self.stream_tx_finished.count() > 0 and self.stream_tx_finished.contains(stream_id)) return error.StreamAlreadyFinished;
+        if (self.stream_tx_reset.count() > 0 and self.stream_tx_reset.contains(stream_id)) return error.StreamAlreadyFinished;
         const chunk_size: usize = @max(1200, @as(usize, self.effectiveMaxDatagramSize()) -| 64);
         const needed = if (data.len == 0) @as(usize, @intFromBool(fin)) else 1 + (data.len - 1) / chunk_size;
         if (needed == 0) return;
-        if (needed > (MAX_PENDING_TX - 1) -| self.gate.tx_count or !self.trackerHasCapacity(.app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
+        if (needed > (MAX_PENDING_TX - 1) -| self.gate.tx_count or !connection_tx.trackerHasCapacity(self, .app, needed) or !self.retransmit_ledger.canAddAndReserve(needed, data.len) or (self.retransmit_ledger.copies.len > 3 and needed > self.retransmit_ledger.free_copies -| 3)) return error.WouldBlock;
         if (data.len > self.max_data_remote -| self.data_sent) return error.StreamLimitReached;
         const stream_type = stream_mod.StreamType.fromId(stream_id);
         if (self.is_server) {
@@ -1017,12 +1103,75 @@ pub const NativeConnection = struct {
             else => return err,
         };
         if (self.streams.get(stream_id) == null) {
-            const new_stream = try self.acquireStream(stream_id);
+            const new_stream = try connection_stream.acquireStream(self, stream_id);
             errdefer self.releaseStream(new_stream);
             try self.streams.put(self.allocator, stream_id, new_stream);
         }
         offset_entry.value_ptr.* = stream_offset + data.len;
         self.data_sent += data.len;
+    }
+
+    /// 本地复位一条本端发起的流：发送 RESET_STREAM（final_size=已发送偏移）。
+    /// 幂等：同一流重复调用不重复入队；复位后禁止继续 sendStreamData。
+    pub fn resetLocalStream(self: *NativeConnection, stream_id: i64, error_code: u64) !void {
+        if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
+        if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
+        const stream_type = stream_mod.StreamType.fromId(stream_id);
+        const local_ok = if (self.is_server)
+            (stream_type == .server_bidi or stream_type == .server_uni)
+        else
+            (stream_type == .client_bidi or stream_type == .client_uni);
+        if (!local_ok) return error.InvalidStreamState;
+        if (self.stream_tx_reset.count() > 0 and self.stream_tx_reset.contains(stream_id)) return;
+        if (self.stream_tx_reset.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+        if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return error.WouldBlock;
+        try self.stream_tx_reset.put(self.allocator, stream_id, error_code);
+        errdefer _ = self.stream_tx_reset.remove(stream_id);
+        const final_size = self.stream_tx_offsets.get(stream_id) orelse 0;
+        const id = self.retransmit_ledger.add(.{
+            .reset_stream = .{ .id = @intCast(stream_id), .code = error_code, .final_size = final_size },
+        }, .application, 0, &.{}) catch |err| switch (err) {
+            error.RangeLimit, error.PayloadLimit => return error.WouldBlock,
+            else => return err,
+        };
+        errdefer self.retransmit_ledger.removeUnsent(id) catch {
+            swallowed.note(.retransmit_cancel);
+        };
+        self.queueStreamRange(id, false) catch |err| switch (err) {
+            error.WouldBlock => return error.WouldBlock,
+            else => return err,
+        };
+    }
+
+    /// 请求对端停止在指定流上发送：发送 STOP_SENDING 帧（幂等）。
+    pub fn sendStopSending(self: *NativeConnection, stream_id: i64, error_code: u64) !void {
+        if (self.gate.state != .established or !self.appKeysReady()) return error.KeyNotAvailable;
+        if (stream_id < 0 or stream_id > (1 << 62) - 1) return error.InvalidStreamId;
+        const stream_type = stream_mod.StreamType.fromId(stream_id);
+        const recv_ok = switch (stream_type) {
+            .client_bidi, .server_bidi => true,
+            .client_uni => self.is_server,
+            .server_uni => !self.is_server,
+        };
+        if (!recv_ok) return error.InvalidStreamState;
+        if (self.stream_rx_stop_sending.count() > 0 and self.stream_rx_stop_sending.contains(stream_id)) return;
+        if (self.stream_rx_stop_sending.count() >= MAX_RETAINED_STREAMS) return error.StreamStateCapacity;
+        if (!self.retransmit_ledger.canAddAndReserve(1, 0)) return error.WouldBlock;
+        try self.stream_rx_stop_sending.put(self.allocator, stream_id, error_code);
+        errdefer _ = self.stream_rx_stop_sending.remove(stream_id);
+        const id = self.retransmit_ledger.add(.{
+            .stop_sending = .{ .id = @intCast(stream_id), .code = error_code },
+        }, .application, 0, &.{}) catch |err| switch (err) {
+            error.RangeLimit, error.PayloadLimit => return error.WouldBlock,
+            else => return err,
+        };
+        errdefer self.retransmit_ledger.removeUnsent(id) catch {
+            swallowed.note(.retransmit_cancel);
+        };
+        self.queueStreamRange(id, false) catch |err| switch (err) {
+            error.WouldBlock => return error.WouldBlock,
+            else => return err,
+        };
     }
 
     pub fn handleShortPacket(self: *NativeConnection, raw_pkt: []const u8) !usize {
@@ -1045,32 +1194,17 @@ pub const NativeConnection = struct {
     }
 
     // ── 连接迁移候选校验见 connection_migration.zig（主候选 + 并发候选）──
-    pub const datagramAddr = @import("connection_migration.zig").datagramAddr;
-    pub const isCandidateDatagram = @import("connection_migration.zig").isCandidateDatagram;
-    pub const startMigrationFromDatagram = @import("connection_migration.zig").startMigrationFromDatagram;
     pub const startMigrationTo = @import("connection_migration.zig").startMigrationTo;
     pub const applyPreferredAddress = @import("connection_migration.zig").applyPreferredAddress;
 
     pub const noteCandidateBytesReceived = @import("connection_migration.zig").noteCandidateBytesReceived;
     pub const noteCandidateBytesReceivedFor = @import("connection_migration.zig").noteCandidateBytesReceivedFor;
-    pub const noteCandidateBytesSent = @import("connection_migration.zig").noteCandidateBytesSent;
-    pub const expireCandidateIfTimedOut = @import("connection_migration.zig").expireCandidateIfTimedOut;
-    pub const ingestValidationDatagram = @import("connection_migration.zig").ingestValidationDatagram;
-    pub const ingestValidationDatagramFrom = @import("connection_migration.zig").ingestValidationDatagramFrom;
-    pub const candidateAllows = @import("connection_migration.zig").candidateAllows;
     pub const candidateAllowsFor = @import("connection_migration.zig").candidateAllowsFor;
-    pub const promoteCandidate = @import("connection_migration.zig").promoteCandidate;
 
     // ── 路径 MTU / PMTUD 见 connection_mtu.zig（per-path MTU）──
     pub const mtuCeiling = @import("connection_mtu.zig").mtuCeiling;
     pub const effectiveMaxDatagramSize = @import("connection_mtu.zig").effectiveMaxDatagramSize;
-    pub const setPathMtu = @import("connection_mtu.zig").setPathMtu;
     pub const beginMtuProbe = @import("connection_mtu.zig").beginMtuProbe;
-    pub const onMtuProbeAcked = @import("connection_mtu.zig").onMtuProbeAcked;
-    pub const onMtuProbeLost = @import("connection_mtu.zig").onMtuProbeLost;
-    pub const noteMtuProbePn = @import("connection_mtu.zig").noteMtuProbePn;
-    pub const mtuProbeAckHook = @import("connection_mtu.zig").mtuProbeAckHook;
-    pub const queueMtuProbe = @import("connection_mtu.zig").queueMtuProbe;
 };
 
 test {

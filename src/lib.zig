@@ -25,12 +25,12 @@ pub const engine = struct {
 
 pub const quic = struct {
     pub const connection = @import("quic/connection.zig");
-    pub const stream = @import("quic/stream.zig");
 };
 
 pub const http3 = struct {
     pub const server = @import("http3/server.zig");
     pub const client = @import("http3/client.zig");
+    pub const upstream_client = @import("http3/upstream_client.zig");
     pub const qpack = @import("http3/qpack.zig");
     pub const qpack_dyn = @import("http3/qpack_dyn.zig");
     pub const huffman = @import("http3/huffman.zig");

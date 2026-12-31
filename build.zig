@@ -82,6 +82,56 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&style_check.step);
     test_step.dependOn(&run_main_tests.step);
 
+    // 确定性 fuzz / 语料回放（与 zlink tests/fuzz.zig 同模式）。
+    const fuzz_smoke_root = b.createModule(.{
+        .root_source_file = b.path("tests/fuzz.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    fuzz_smoke_root.addImport("zlquic", lib_mod);
+
+    const fuzz_smoke_tests = b.addTest(.{ .root_module = fuzz_smoke_root });
+    const run_fuzz_smoke_tests = b.addRunArtifact(fuzz_smoke_tests);
+    const fuzz_smoke_step = b.step("test-fuzz-smoke", "Run short deterministic fuzz smoke tests");
+    fuzz_smoke_step.dependOn(&run_fuzz_smoke_tests.step);
+
+    const fuzz_corpus_tests = b.addTest(.{
+        .root_module = fuzz_smoke_root,
+        .filters = &.{"fuzz structured"},
+    });
+    const run_fuzz_corpus = b.addRunArtifact(fuzz_corpus_tests);
+    const fuzz_corpus_step = b.step("test-fuzz-corpus", "Replay deterministic structured-fuzz corpus regression");
+    fuzz_corpus_step.dependOn(&run_fuzz_corpus.step);
+
+    // ASAN/UBSAN 自 fuzz 二进制（仅 native 引擎；独立 step，不阻塞默认构建）。
+    if (std.mem.eql(u8, engine_type, "native")) {
+        const zlquic_asan_mod = b.createModule(.{
+            .root_source_file = root_src,
+            .target = target,
+            .optimize = .Debug,
+            .omit_frame_pointer = false,
+            .link_libc = true,
+            .sanitize_c = .full,
+        });
+        zlquic_asan_mod.addOptions("build_options", options);
+        const fuzz_asan_root = b.createModule(.{
+            .root_source_file = b.path("tests/fuzz.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+            .sanitize_c = .full,
+        });
+        fuzz_asan_root.addImport("zlquic", zlquic_asan_mod);
+        const fuzz_asan_exe = b.addExecutable(.{
+            .name = "zlquic-fuzz-asan",
+            .root_module = fuzz_asan_root,
+        });
+        const install_fuzz_asan = b.addInstallArtifact(fuzz_asan_exe, .{});
+        const fuzz_asan_step = b.step("fuzz-asan", "Build the ASAN/UBSAN self-fuzz binary (native engine)");
+        fuzz_asan_step.dependOn(&install_fuzz_asan.step);
+    }
+
     // 原生 QUIC 性能压测与基准测试工具
     const bench_mod = b.createModule(.{
         .root_source_file = b.path("tools/native_quic_bench.zig"),

@@ -23,6 +23,7 @@ QUIC / HTTP/3 协议库，基于 Zig 0.16 开发；默认使用自研原生引�
 | 12 | [Source Code Map](12-Source-Code-Map.md) | 源码地图、文件规模、维护任务清单 | 维护者 |
 | 13 | [Security & Boundaries](13-Security-and-Boundaries.md) | 加密边界、fail-closed 策略、熵降级、Stateless Reset | 安全审计 |
 | 14 | [Protocol Compliance](14-Protocol-Compliance.md) | RFC 覆盖矩阵、已落地/未实现项、对端行为矩阵 | 互操作评估 |
+| 15 | [Roadmap](15-Roadmap.md) | TARGET 路线图：DATAGRAM → 0-RTT → QUIC v2，验收门槛 | 规划、选型 |
 
 ## 🚀 快速开始
 
@@ -82,12 +83,12 @@ zig build test
 
 ## 项目状态（CURRENT，2026-12-11 源码核查）
 
-- 规模：`src/` 下 55 个 .zig 文件、27,669 行；顶层测试 287 个命名 + 5 个匿名 = 292；本 Wiki 17 页。
+- 规模：`src/` 下 55 个 .zig 文件、27,669 行；顶层测试 287 个命名 + 5 个匿名 = 292；本 Wiki 18 页。
 - 引擎：默认 `-Dengine=native`（纯 Zig、零 C 依赖，不链接 ngtcp2）；仅 `-Dengine=hybrid` 才链接 libngtcp2；`-Dnative-tracked-packets` 可选 64..256，默认 64。
 - 2026-12 能力：
   - 大文件流式响应与客户端流回收（stream 池 `acquire`/`release`，`pending_stream_reclaim`）。
   - 连接迁移路径校验：`connection_migration.zig` 使用 PATH_CHALLENGE / PATH_RESPONSE，支持主候选与并发候选。
   - PMTU 探测由 `config.enable_pmtud` 控制（`connection_mtu.zig`）。
-- 协议边界（native）：只支持 QUIC v1；不支持 QUIC v2 / draft、DATAGRAM（RFC 9221，且不宣告 `max_datagram_frame_size`）、0-RTT。
+- 协议边界（native）：只支持 QUIC v1；不支持 QUIC v2 / draft、DATAGRAM（RFC 9221，且不宣告 `max_datagram_frame_size`）；0-RTT 服务端/客户端路径已实现（`[tls].enable_0rtt` 默认开启，单次票据防重放，见 zlwebserver `15-limitations-roadmap.md`）。
 
 > 注：`src/lib.zig` 末尾保留了一条「已删除死模块」的旧注释，其中称 `native_engine.zig` 不存在、实际只有 ngtcp2。该注释**已滞后**：native 引擎是默认实现（`engine/native/`），文档以此为准。

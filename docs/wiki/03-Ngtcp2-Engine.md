@@ -1,6 +1,6 @@
 # 03 · QUIC 引擎：trait 抽象与 ngtcp2 实现
 
-> ⚠️ **状态：hybrid 回退路径。** 默认引擎是自研 native（[src/engine/native/](../../src/engine/native/)，见 [00-Home](00-Home.md)）；本文描述 ngtcp2 引擎，仅在 `-Dengine=hybrid|both` 时编入。ngtcp2 进入冻结维护：只修兼容性缺陷，不再扩展功能。
+> ⚠️ **状态：hybrid 回退路径。** 默认引擎是自研 native（[src/engine/native/](../../src/engine/native/)，见 [00-Home](00-Home.md)）；本文描述 ngtcp2 引擎，仅在 `-Dengine=hybrid|both` 时编入。ngtcp2 以兼容性维护为主；H3 服务端 0-RTT、推送、优先级与 RFC 9220 隧道已与 native 对齐（[h3_support.zig](../../src/engine/ngtcp2/h3_support.zig)）。
 
 ## 1. 引擎抽象 `QuicEngine`
 
@@ -96,7 +96,7 @@ AES-256/ChaCha20 端到端生效依赖 zlcore TLS 层先协商并派生 32B key�
 
 ### 4.8 HTTP/3 流水线（引擎内嵌）
 
-`processConnectionHttp3Streams(ctx)`：从连接的 H3 活跃流双缓冲快照取流 ID → `parseRequest` → 新连接首轮确保控制流 / QPACK encoder / decoder 三条单向流打开（`ensureQpackSenderStreams`、`openUniStreamWithType`）→ 命中 dispatcher 生成响应或按模板回 200/404 → 写入流缓冲并提交 FIN。解析失败两类处置（`parseErrorIsIncomplete`）：数据未收全（分包/FIN 未到）等下一轮；结构违例或 FIN 后仍失败立即回 400（`h3_malformed_request`）。详见 [06-HTTP3.md](06-HTTP3.md)。
+`processConnectionHttp3Streams(ctx)`：从连接的 H3 活跃流双缓冲快照取流 ID → `parseRequest` → 新连接首轮确保控制流 / QPACK encoder / decoder 三条单向流打开（`ensureQpackSenderStreams`、`openUniStreamWithType`；服务端 SETTINGS 含 `ENABLE_CONNECT_PROTOCOL`）→ 命中 dispatcher 生成响应或按模板回 200/404 → 写入流缓冲并提交 FIN。`h3_support.zig` 对齐扩展能力：控制流增量消费 SETTINGS/`MAX_PUSH_ID`/`PRIORITY_UPDATE`，响应 `Link: rel=preload` 生成 `PUSH_PROMISE` + Push 流，TX 按 urgency/incremental 排序，`Response.tunnel` 流增量剥离 DATA 帧并经 `Http3Dispatcher.tunnel` 回调交付（含 reset/end 传播）；`recvCryptoDataCallback` 在 `early_data_accepted` 时安装 0-RTT 密钥并提交 `NewSessionTicket`。解析失败两类处置（`parseErrorIsIncomplete`）：数据未收全（分包/FIN 未到）等下一轮；结构违例或 FIN 后仍失败立即回 400（`h3_malformed_request`）。详见 [06-HTTP3.md](06-HTTP3.md)。
 
 ### 4.9 优雅停机（GOAWAY）
 

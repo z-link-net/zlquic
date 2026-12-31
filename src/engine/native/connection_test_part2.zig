@@ -11,6 +11,9 @@ const http3_server = @import("../../http3/server.zig");
 const transport_params = @import("transport_params.zig");
 const recovery = @import("recovery.zig");
 const congestion = @import("congestion.zig");
+const connection_flow = @import("connection_flow.zig");
+const connection_response = @import("connection_response.zig");
+const connection_stream = @import("connection_stream.zig");
 
 const NativeConnection = connection_mod.NativeConnection;
 const ConnectionId = connection_mod.ConnectionId;
@@ -78,17 +81,17 @@ test "connection: client bidi stream is reclaimed after FIN delivery" {
     try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
 
     const id = try conn.openBidiStream();
-    const st = try conn.acquireStream(id);
+    const st = try connection_stream.acquireStream(conn, id);
     try st.configureRxFlowControl(transport_params.native_initial_max_stream_data, transport_params.native_initial_max_stream_data);
     _ = try st.ingestRxDataAtOffset(0, "ok", true);
     try conn.streams.put(a, id, st);
     try conn.stream_rx_delivered.put(a, id, 2);
 
-    try conn.finishClientStream(id);
+    try connection_flow.finishClientStream(conn, id);
     try std.testing.expect(conn.streams.get(id) != null);
     try std.testing.expect(conn.stream_rx_delivered.get(id) == null);
 
-    conn.sweepReclaimableStreams();
+    connection_response.sweepReclaimableStreams(conn);
     try std.testing.expect(conn.streams.get(id) == null);
     try std.testing.expect(try conn.validateReclaimedStream(id, 0, 2, true));
 }
@@ -610,7 +613,7 @@ test "connection: full response queue releases transferred buffer" {
     const conn = try testStreamConnection(testing.allocator, provider.provider());
     defer conn.deinit();
     for (0..PendingResponses.CAPACITY) |i| {
-        try conn.queueResponseStatic(@intCast(i * 4), "x");
+        try connection_response.queueResponseStatic(conn, @intCast(i * 4), "x");
     }
     const owned = try testing.allocator.dupe(u8, "dynamic");
     try testing.expectError(error.StreamStateCapacity, conn.queueResponseOwned(1024, owned));
@@ -633,7 +636,7 @@ test "connection: HTTP3 response remains owned across queue refill" {
     const body = try testing.allocator.alloc(u8, 11 * 1200);
     defer testing.allocator.free(body);
     @memset(body, 'x');
-    try conn.queueResponse(0, body);
+    try connection_response.queueResponse(conn, 0, body);
     // queueResponse 仅入队；出站由包末/引擎驱动的统一 flush 点执行（回收与帧处理指针隔离）。
     conn.flushResponses();
     try testing.expectEqual(@as(usize, MAX_PENDING_TX - 1), conn.gate.tx_count);
@@ -659,7 +662,7 @@ test "connection: borrowed body streams headers then body without copying" {
     defer testing.allocator.free(body);
     @memset(body, 'b');
     const headers = try testing.allocator.dupe(u8, "hdr");
-    try conn.queueResponseBorrowed(0, headers, body);
+    try connection_response.queueResponseBorrowed(conn, 0, headers, body);
     const wire_prefix = conn.pending_response_bytes;
     conn.flushResponses();
 
@@ -861,4 +864,142 @@ test "connection: CRYPTO copy exhaustion closes instead of stalling" {
     conn.handleTimeout(200);
     try testing.expectEqual(ConnectionState.closing, conn.gate.state);
     try testing.expectEqual(@as(usize, 0), conn.retransmit_ledger.payload_bytes);
+}
+
+test "connection: client delivers 1-RTT CRYPTO to application callback" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const prov = provider.provider();
+    const conn = try NativeConnection.initClient(
+        testing.allocator,
+        ConnectionId.init("clientA"),
+        ConnectionId.init("origA"),
+        .{ .ip = 0x7f000001, .port = 443 },
+        prov,
+        null,
+        1,
+        .cubic,
+    );
+    defer conn.deinit();
+    try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
+    // 测试直接注入固定 rx 密钥，绕开派生密钥的 KeyUpdate 封装。
+    conn.app_key_update.?.deinit();
+    conn.app_key_update = null;
+
+    const key = [_]u8{0x11} ** 16;
+    const iv = [_]u8{0x22} ** 12;
+    const hp = [_]u8{0x33} ** 16;
+    conn.app_space.crypto_keys.rx_aead = try prov.aeadCreate(.aes_128_gcm, &key, &iv);
+    conn.app_space.crypto_keys.rx_hp = try prov.hpCreate(&hp);
+    @memcpy(&conn.app_space.crypto_keys.rx_iv, &iv);
+
+    const Grab = struct {
+        got: [64]u8 = undefined,
+        len: usize = 0,
+        level: connection_mod.CryptoLevel = .initial,
+        fn onCrypto(ctx: ?*anyopaque, _: *NativeConnection, level: connection_mod.CryptoLevel, data: []const u8) anyerror!void {
+            const g: *@This() = @ptrCast(@alignCast(ctx.?));
+            g.level = level;
+            @memcpy(g.got[0..data.len], data);
+            g.len = data.len;
+        }
+    };
+    var grab = Grab{};
+    conn.client_callbacks = .{ .ctx = &grab, .on_crypto_data = &Grab.onCrypto };
+
+    var payload: [64]u8 = undefined;
+    const plen = try FrameWriter.writeCrypto(&payload, 0, "TICKET123");
+    try conn.processAppPayload(payload[0..plen], false, false);
+
+    try testing.expectEqual(@as(usize, 9), conn.app_crypto_rx.contiguous);
+    try testing.expectEqual(connection_mod.CryptoLevel.application, grab.level);
+    try testing.expectEqualStrings("TICKET123", grab.got[0..grab.len]);
+
+    // 重复到达的旧 CRYPTO 不应再次投递。
+    grab.len = 0;
+    try conn.processAppPayload(payload[0..plen], false, false);
+    try testing.expectEqual(@as(usize, 0), grab.len);
+}
+
+test "connection: discardEarlyDataKeys clears installed 0-RTT keys" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.initClient(
+        testing.allocator,
+        ConnectionId.init("clientD"),
+        ConnectionId.init("origD"),
+        .{ .ip = 0x7f000001, .port = 443 },
+        provider.provider(),
+        null,
+        1,
+        .cubic,
+    );
+    defer conn.deinit();
+    try conn.installEarlyKeys([_]u8{0x11} ** 16, [_]u8{0x12} ** 12, [_]u8{0x13} ** 16);
+    conn.early_data_accepted = true;
+    try testing.expect(conn.earlyDataReady());
+    conn.discardEarlyDataKeys();
+    try testing.expect(!conn.earlyDataReady());
+    try testing.expect(!conn.early_data_accepted);
+    try testing.expect(conn.zero_rtt_tx.tx_aead == null);
+    try testing.expect(conn.zero_rtt_rx.rx_aead == null);
+}
+
+test "connection: client installs 0-RTT early keys and reports readiness" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.initClient(
+        testing.allocator,
+        ConnectionId.init("clientE"),
+        ConnectionId.init("origE"),
+        .{ .ip = 0x7f000001, .port = 443 },
+        provider.provider(),
+        null,
+        1,
+        .cubic,
+    );
+    defer conn.deinit();
+    try testing.expect(!conn.earlyDataReady());
+    try conn.installEarlyKeys([_]u8{0x21} ** 16, [_]u8{0x22} ** 12, [_]u8{0x23} ** 16);
+    try testing.expect(conn.earlyDataReady());
+
+    // 服务端角色不得安装客户端 0-RTT 发送密钥。
+    const server = try testStreamConnection(testing.allocator, provider.provider());
+    defer server.deinit();
+    try testing.expectError(error.StreamDirectionViolation, server.installEarlyKeys([_]u8{1} ** 16, [_]u8{2} ** 12, [_]u8{3} ** 16));
+}
+
+test "connection: client sends stream data as 0-RTT and replays in 1-RTT when rejected" {
+    const testing = std.testing;
+    var provider = cp.DefaultCryptoProvider.init(testing.allocator);
+    const conn = try NativeConnection.initClient(
+        testing.allocator,
+        ConnectionId.init("clientR"),
+        ConnectionId.init("origR"),
+        .{ .ip = 0x7f000001, .port = 443 },
+        provider.provider(),
+        null,
+        1,
+        .cubic,
+    );
+    defer conn.deinit();
+    try conn.installEarlyKeys([_]u8{0x31} ** 16, [_]u8{0x32} ** 12, [_]u8{0x33} ** 16);
+    try conn.submitCryptoData(.initial, "CH");
+    conn.consumePendingTxAt(2);
+
+    const sid = try conn.openBidiStream();
+    try testing.expectEqual(@as(i64, 0), sid);
+    try conn.sendStreamData(sid, "HELLO", true);
+    const early = conn.peekPendingTx() orelse return error.MissingEarlyPacket;
+    try testing.expectEqual(@as(u8, 0xd0), early.data[0] & 0xf0); // 0-RTT 长头
+    conn.consumePendingTxAt(3);
+
+    // 服务端拒绝：标记 0-RTT 丢失并在 1-RTT 重放同一流数据。
+    conn.onEarlyDataRejected();
+    try conn.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
+    try testing.expect(!conn.earlyDataReady());
+    try testing.expect(conn.zero_rtt_tx.tx_aead == null);
+    conn.flushRetransmissions();
+    const replay = conn.peekPendingTx() orelse return error.MissingReplayPacket;
+    try testing.expectEqual(@as(u8, 0), replay.data[0] & 0x80); // 1-RTT 短头
 }

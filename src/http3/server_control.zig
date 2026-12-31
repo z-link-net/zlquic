@@ -132,9 +132,37 @@ pub const ControlParseResult = enum {
     excessive_load,
 };
 
+/// 校验并应用单帧 SETTINGS payload（RFC 9114 §7.2.4）：保留标识符禁用、
+/// 标识符唯一性与未知扩展忽略规则，任一步失败都不发布部分设置。
+pub fn applySettingsPayload(payload: []const u8, settings: *PeerSettings) ControlParseResult {
+    var candidate = settings.*;
+    var off: usize = 0;
+    var identifiers: [256]u64 = undefined;
+    var count: usize = 0;
+    while (off < payload.len) {
+        if (count == identifiers.len) return .excessive_load;
+        const id_res = decodeVarInt(payload[off..]) catch return .malformed;
+        const after_id = off + id_res.len;
+        if (after_id >= payload.len) return .malformed;
+        const val_res = decodeVarInt(payload[after_id..]) catch return .malformed;
+        if (id_res.val >= 0x02 and id_res.val <= 0x05) return .settings_error;
+        identifiers[count] = id_res.val;
+        count += 1;
+        candidate.apply(.{ .id = id_res.val, .value = val_res.val });
+        off = after_id + val_res.len;
+    }
+    std.mem.sort(u64, identifiers[0..count], {}, std.sort.asc(u64));
+    for (identifiers[@min(count, 1)..count], 1..) |id, i| {
+        if (id == identifiers[i - 1]) return .settings_error;
+    }
+    candidate.parsed = true;
+    settings.* = candidate;
+    return .parsed;
+}
+
 /// 增量解析对端控制流（uni stream type 0x00）字节流并抽取 SETTINGS。
 /// `data` 为已重组的连续字节（含首字节流类型）。解析成功后控制流其余帧
-/// （GOAWAY/MAX_PUSH_ID/PRIORITY_UPDATE）合法但本端不消费，调用方可停止缓存。
+/// （GOAWAY/MAX_PUSH_ID/PRIORITY_UPDATE）由引擎的增量控制流解析器消费。
 pub fn parsePeerControlStream(data: []const u8, settings: *PeerSettings) ControlParseResult {
     if (settings.parsed) return .parsed;
     if (data.len == 0) return .incomplete;
@@ -150,33 +178,7 @@ pub fn parsePeerControlStream(data: []const u8, settings: *PeerSettings) Control
         };
         pos += fr.read_len;
         if (fr.frame_type != FrameType.SETTINGS) return .missing_settings;
-
-        // 在发布任何对端设置前校验整个载荷。
-        var candidate = settings.*;
-        var off: usize = 0;
-        var identifiers: [256]u64 = undefined;
-        var count: usize = 0;
-        while (off < fr.payload.len) {
-            if (count == identifiers.len) return .excessive_load;
-            const id_res = decodeVarInt(fr.payload[off..]) catch return .malformed;
-            const after_id = off + id_res.len;
-            if (after_id >= fr.payload.len) return .malformed;
-            const val_res = decodeVarInt(fr.payload[after_id..]) catch return .malformed;
-            // 禁止保留的 HTTP/2 设置；每个标识符必须唯一，
-            // 包括未知扩展。
-            if (id_res.val >= 0x02 and id_res.val <= 0x05) return .settings_error;
-            identifiers[count] = id_res.val;
-            count += 1;
-            candidate.apply(.{ .id = id_res.val, .value = val_res.val });
-            off = after_id + val_res.len;
-        }
-        std.mem.sort(u64, identifiers[0..count], {}, std.sort.asc(u64));
-        for (identifiers[@min(count, 1)..count], 1..) |id, i| {
-            if (id == identifiers[i - 1]) return .settings_error;
-        }
-        settings.* = candidate;
-        settings.parsed = true;
-        return .parsed;
+        return applySettingsPayload(fr.payload, settings);
     }
     return .incomplete;
 }
@@ -203,16 +205,41 @@ pub fn encodeControlStreamInitWithDyn(
     qpack_max_table_capacity: u64,
     qpack_blocked_streams: u64,
 ) !void {
+    try encodeControlStreamInitInternal(out, allocator, qpack_max_table_capacity, qpack_blocked_streams, false);
+}
+
+/// 服务端控制流初始化：额外通告 RFC 9220 扩展 CONNECT（:protocol）能力。
+pub fn encodeControlStreamInitForServer(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+) !void {
+    try encodeControlStreamInitInternal(out, allocator, SETTINGS_QPACK_MAX_TABLE_CAPACITY, SETTINGS_QPACK_BLOCKED_STREAMS, true);
+}
+
+fn encodeControlStreamInitInternal(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    qpack_max_table_capacity: u64,
+    qpack_blocked_streams: u64,
+    enable_connect_protocol: bool,
+) !void {
     // 1. 写入 Stream Type = 0x00 (Control Stream)
     try encodeVarInt(StreamType.CONTROL, out, allocator);
 
     // 2. 写入 SETTINGS 帧
-    const default_settings = [_]Setting{
-        .{ .id = SettingId.MAX_FIELD_SECTION_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE },
-        .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = qpack_max_table_capacity },
-        .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = qpack_blocked_streams },
-    };
-    try encodeSettingsFrame(&default_settings, out, allocator);
+    var settings_buf: [4]Setting = undefined;
+    var count: usize = 0;
+    settings_buf[count] = .{ .id = SettingId.MAX_FIELD_SECTION_SIZE, .value = SETTINGS_MAX_HEADER_LIST_SIZE };
+    count += 1;
+    settings_buf[count] = .{ .id = SettingId.QPACK_MAX_TABLE_CAPACITY, .value = qpack_max_table_capacity };
+    count += 1;
+    settings_buf[count] = .{ .id = SettingId.QPACK_BLOCKED_STREAMS, .value = qpack_blocked_streams };
+    count += 1;
+    if (enable_connect_protocol) {
+        settings_buf[count] = .{ .id = SettingId.ENABLE_CONNECT_PROTOCOL, .value = 1 };
+        count += 1;
+    }
+    try encodeSettingsFrame(settings_buf[0..count], out, allocator);
 }
 
 /// 编码 HTTP/3 GOAWAY 帧（RFC 9114 §7.2.6：type=0x07，负载为单个 varint 标识符）。

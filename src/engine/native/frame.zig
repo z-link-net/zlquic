@@ -331,6 +331,15 @@ pub const FrameWriter = struct {
         return pos;
     }
 
+    pub fn writeStopSending(out: []u8, stream_id: u64, code: u64) !usize {
+        if (out.len == 0) return error.BufferTooShort;
+        out[0] = @intFromEnum(FrameType.stop_sending);
+        var pos: usize = 1;
+        pos += try VarInt.encode(stream_id, out[pos..]);
+        pos += try VarInt.encode(code, out[pos..]);
+        return pos;
+    }
+
     pub fn writeMaxStreamData(out: []u8, stream_id: i64, limit: u64) !usize {
         if (stream_id < 0 or @as(u64, @intCast(stream_id)) > VarInt.MAX) return error.InvalidStreamId;
         if (out.len < 1) return error.BufferTooShort;

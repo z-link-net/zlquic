@@ -57,6 +57,7 @@ pub fn installAppKeys(
     self.app_key_update = try key_update.KeyUpdate.init(self.crypto_prov, &app_sec);
     self.gate.state = .established;
     self.flushEarlyPackets();
+    self.discardEarlyDataKeys();
     if (self.pending_preferred_address) |pa| {
         self.pending_preferred_address = null;
         _ = self.applyPreferredAddress(pa, self.last_activity_ts);

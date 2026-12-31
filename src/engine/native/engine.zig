@@ -16,6 +16,9 @@ const trans_p = @import("../../transport_provider.zig");
 const config_mod = @import("../../config.zig");
 const QuicConfig = config_mod.QuicConfig;
 const http3_server = @import("../../http3/server.zig");
+const connection_migration = @import("connection_migration.zig");
+const connection_response = @import("connection_response.zig");
+const connection_tx = @import("connection_tx.zig");
 
 pub const packet = @import("packet.zig");
 pub const frame = @import("frame.zig");
@@ -131,6 +134,7 @@ pub const NativeQuicEngine = struct {
     rx_unknown_dcid: u64 = 0,
     /// 上一次报出 unknown DCID 的时刻（ns，取自 ingest 入参，不额外读时钟）。
     rx_unknown_dcid_at: u64 = 0,
+    unvalidated_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, cfg: QuicConfig) !*NativeQuicEngine {
         return initWithProviders(allocator, cfg, null, null);
@@ -209,6 +213,7 @@ pub const NativeQuicEngine = struct {
                 .nextDeadline = v2NextDeadline,
                 .onTimeout = v2OnTimeout,
                 .streamWrite = v2StreamWrite,
+                .http3Respond = v2Http3Respond,
                 .beginDrain = v2BeginDrain,
             },
         };
@@ -268,9 +273,14 @@ pub const NativeQuicEngine = struct {
                 if (lh.packet_type == .initial and dgram.data.len < 1200) continue;
 
                 var conn_opt = self.connections.get(lh.dcid);
+                var initial_ingested = false;
                 if (conn_opt == null and lh.packet_type == .initial) {
                     if (self.draining or self.active_conns.items.len >= self.config.max_connections) continue;
-                    // 首包 Client Initial：创建新 NativeConnection
+                    const unvalidated_limit = @min(self.config.max_connections, self.config.max_unvalidated_connections);
+                    if (self.unvalidated_count >= unvalidated_limit) {
+                        if (!self.evictOldestUnvalidatedConnection()) continue;
+                    }
+                    // 首包 Client Initial：先本地创建并完成认证解包，成功后才发布到连接表。
                     const server_scid = self.generateServerScid(lh.dcid) orelse continue;
                     const new_conn = try NativeConnection.init(
                         self.allocator,
@@ -283,7 +293,19 @@ pub const NativeQuicEngine = struct {
                         now_ts,
                         self.config.congestion_control,
                     );
+                    var published = false;
+                    defer if (!published) new_conn.deinit();
                     new_conn.config = self.config;
+                    // RFC 9002 §6.2.1：用配置的 initial_rtt 播种 RTT 估计器，
+                    // 避免 native 引擎在首样本前沿用 100ms 默认值导致 PTO/pacing 过大。
+                    const init_rtt_ns: u64 = @as(u64, @min(self.config.initial_rtt_ms, 60_000)) * std.time.ns_per_ms;
+                    if (!new_conn.rtt.first_sample) {
+                        new_conn.rtt.smoothed_rtt = init_rtt_ns;
+                        new_conn.rtt.rttvar = init_rtt_ns / 2;
+                    } else if (new_conn.rtt.min_rtt == std.math.maxInt(u64)) {
+                        new_conn.rtt.smoothed_rtt = init_rtt_ns;
+                        new_conn.rtt.rttvar = init_rtt_ns / 2;
+                    }
                     new_conn.h3_tpl = &self.h3_tpl;
                     new_conn.raw_stream_sink = self.raw_stream_sink;
                     // 从已通告的传输参数播种 RFC 9000 §4.6 运行时流额度，
@@ -292,24 +314,33 @@ pub const NativeQuicEngine = struct {
                     new_conn.max_streams_sent_bidi = h3_limits.bidi;
                     new_conn.max_streams_sent_uni = h3_limits.uni;
 
-                    // 在发布所有权前预留全部注册表容量。
-                    errdefer new_conn.deinit();
+                    new_conn.ingestDatagram(dgram.data, now_ts) catch |err| {
+                        std.log.warn("initial ingestDatagram failed: {}", .{err});
+                        continue;
+                    };
                     try self.connections.ensureUnusedCapacity(2);
                     try self.active_conns.ensureUnusedCapacity(self.allocator, 1);
                     self.connections.putAssumeCapacity(server_scid, new_conn);
                     self.connections.putAssumeCapacity(lh.dcid, new_conn);
                     self.active_conns.appendAssumeCapacity(new_conn);
                     self.earliest_expiry = @min(self.earliest_expiry, self.connectionDeadline(new_conn));
+                    published = true;
+                    initial_ingested = true;
+                    if (!new_conn.gate.address_validated) self.unvalidated_count += 1;
 
                     conn_opt = new_conn;
                 }
 
                 if (conn_opt) |conn| {
-                    if (!conn.matchesDatagram(dgram)) continue;
-                    conn.ingestDatagram(dgram.data, now_ts) catch |err| {
-                        std.log.warn("ingestDatagram failed: {}", .{err});
-                        closeForIngestError(conn, err);
-                    };
+                    if (!initial_ingested) {
+                        if (!conn.matchesDatagram(dgram)) continue;
+                        const was_unvalidated = !conn.gate.address_validated;
+                        conn.ingestDatagram(dgram.data, now_ts) catch |err| {
+                            std.log.warn("ingestDatagram failed: {}", .{err});
+                            closeForIngestError(conn, err);
+                        };
+                        if (was_unvalidated and conn.gate.address_validated) self.unvalidated_count -|= 1;
+                    }
                     if (conn.recoveryDeadline()) |dl| {
                         self.earliest_expiry = @min(self.earliest_expiry, dl);
                     } else if (self.earliest_expiry > now_ts + 5 * std.time.ns_per_s) {
@@ -336,12 +367,12 @@ pub const NativeQuicEngine = struct {
                         // RFC 9000 §9：CID 命中但地址变化。候选路径只处理
                         // PATH_CHALLENGE/PATH_RESPONSE；未知地址先发起校验，
                         // 校验成功前不处理应用数据。
-                        if (conn.isCandidateDatagram(dgram)) {
-                            conn.ingestValidationDatagramFrom(NativeConnection.datagramAddr(dgram), dgram.data, now_ts) catch |err| {
+                        if (connection_migration.isCandidateDatagram(conn, dgram)) {
+                            connection_migration.ingestValidationDatagramFrom(conn, connection_migration.datagramAddr(dgram), dgram.data, now_ts) catch |err| {
                                 std.log.warn("ingestValidationDatagram failed: {}", .{err});
                             };
                             if (conn.gate.tx_count > 0) self.markTxPending(conn);
-                        } else if (conn.startMigrationFromDatagram(dgram, now_ts)) {
+                        } else if (connection_migration.startMigrationFromDatagram(conn, dgram, now_ts)) {
                             if (conn.gate.tx_count > 0) self.markTxPending(conn);
                         }
                         continue;
@@ -448,7 +479,7 @@ pub const NativeQuicEngine = struct {
                     _ = g_tx_cwnd_gated.fetchAdd(1, .monotonic);
                     continue;
                 }
-                if (offered_inflight > 0 and now_ts < conn.gate.next_pacing_ts) {
+                if (conn.config.enable_pacing and offered_inflight > 0 and now_ts < conn.gate.next_pacing_ts) {
                     _ = g_tx_pacing_gated.fetchAdd(1, .monotonic);
                     if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                     // 起搏唤醒合并：被门控连接不留在热轮询队列，避免此后每次 ingest
@@ -469,8 +500,11 @@ pub const NativeQuicEngine = struct {
             // 重启（bytes_in_flight==0，application-limited）的首突发一律豁免——与 cwnd
             // 同口径，避免冷启动与长尾被人为拖慢。起搏时钟落后于当前时刻时重新对齐，
             // 消除停滞后的历史欠账（否则会一次性放行整个窗口）。
-            const pacing_interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
+            const pacing_interval = if (conn.config.enable_pacing) conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt) else 0;
             const pacing_active = conn.gate.state == .established and offered_inflight > 0 and pacing_interval > 0;
+            const pacing_burst: u16 = @max(conn.config.pacing_burst_packets, 1);
+            var pacing_burst_remaining: u16 = pacing_burst - 1;
+            var paced_any = false;
             var offered_pacing_ts = @max(conn.gate.next_pacing_ts, now_ts);
             var initial_pf: ?connection.recovery.SentNumberHistory.Preflight = null;
             var handshake_pf: ?connection.recovery.SentNumberHistory.Preflight = null;
@@ -492,12 +526,19 @@ pub const NativeQuicEngine = struct {
                     // 起搏门控：稳态下未到 next_pacing_ts 则本连接本轮停发，剩余
                     // app 报文留在 pending_tx，并把唤醒点并入 earliest_expiry 使调度
                     // 器（worker 的 nextDeadline/onTimeout）按起搏间隔准点复投。
-                    if (pacing_active and now_ts < offered_pacing_ts) {
+                    if (pacing_active and now_ts < offered_pacing_ts and pacing_burst_remaining == 0) {
                         _ = g_tx_pacing_gated.fetchAdd(1, .monotonic);
                         if (conn.gate.next_pacing_ts > now_ts) self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                         break;
                     }
-                    if (pacing_active) offered_pacing_ts +|= pacing_interval;
+                    if (pacing_active) {
+                        if (!paced_any) {
+                            paced_any = true;
+                        } else {
+                            pacing_burst_remaining -|= 1;
+                        }
+                        offered_pacing_ts +|= pacing_interval;
+                    }
                     offered_inflight += pkt.len;
                 }
                 const pf = switch (pkt.space) {
@@ -536,7 +577,7 @@ pub const NativeQuicEngine = struct {
                     if (!conn.gate.address_validated and conn.gate.bytes_sent +| offered_bytes +| next_pkt.len > conn.gate.bytes_received *| 3) break;
                     if (next_pkt.space == .app and next_pkt.tracked and conn.gate.state == .established) {
                         if (offered_inflight +| next_pkt.len > conn.congestion_ctrl.congestion_window) break;
-                        if (pacing_active and now_ts < offered_pacing_ts) break;
+                        if (pacing_active and now_ts < offered_pacing_ts and pacing_burst_remaining == 0) break;
                     }
                     const next_pf = switch (next_pkt.space) {
                         .initial => blk: {
@@ -554,7 +595,11 @@ pub const NativeQuicEngine = struct {
                     slot.len += next_pkt.len;
                     offered_bytes +|= next_pkt.len;
                     if (next_pkt.space == .app and next_pkt.tracked and conn.gate.state == .established) {
-                        if (pacing_active) offered_pacing_ts +|= pacing_interval;
+                        if (pacing_active) {
+                            paced_any = true;
+                            pacing_burst_remaining -|= 1;
+                            offered_pacing_ts +|= pacing_interval;
+                        }
                         offered_inflight += next_pkt.len;
                     }
                     if (next_pkt.space == .initial) has_initial = true;
@@ -591,14 +636,14 @@ pub const NativeQuicEngine = struct {
         for (self.tx_offered[0..accepted], self.tx_offered_pkts[0..accepted]) |conn, pkts_in_dgram| {
             for (0..pkts_in_dgram) |_| {
                 const pkt = conn.peekPendingTx().?;
-                if (pkt.space == .app and pkt.tracked and conn.gate.state == .established and conn.app_sent.bytes_in_flight > 0) {
+                if (conn.config.enable_pacing and pkt.space == .app and pkt.tracked and conn.gate.state == .established and conn.app_sent.bytes_in_flight > 0) {
                     const interval = conn.congestion_ctrl.computePacingInterval(conn.rtt.smoothed_rtt);
                     if (interval > 0) {
                         conn.gate.next_pacing_ts = @max(conn.gate.next_pacing_ts, self.cached_ts) +| interval;
                         self.earliest_expiry = @min(self.earliest_expiry, conn.gate.next_pacing_ts);
                     }
                 }
-                conn.consumePendingTxPacket(self.cached_ts);
+                connection_tx.consumePendingTxPacket(conn, self.cached_ts);
                 total_pkts_sent += 1;
             }
             if (conn != last_conn) {
@@ -638,6 +683,16 @@ pub const NativeQuicEngine = struct {
             self.markTxPending(conn);
         }
         return data.len;
+    }
+
+    fn v2Http3Respond(ctx: *anyopaque, conn_id: trait.ConnectionId, stream_id: i64, data: []const u8, fin: bool) anyerror!void {
+        const self: *NativeQuicEngine = @ptrCast(@alignCast(ctx));
+        const conn = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
+        if (conn.gate.state != .established) return error.ConnectionNotEstablished;
+        // 复用既有 pending_responses 队列：分片发送、流控/拥塞门控与流回收集成一处置。
+        try connection_response.appendResponseChunk(conn, stream_id, data, fin);
+        conn.flushResponses();
+        if (conn.gate.tx_count > 0) self.markTxPending(conn);
     }
 
     fn v2BeginDrain(ctx: *anyopaque) void {
@@ -887,7 +942,19 @@ pub const NativeQuicEngine = struct {
                 break;
             }
         }
+        if (!conn.gate.address_validated) self.unvalidated_count -|= 1;
         conn.deinit();
+    }
+
+    fn evictOldestUnvalidatedConnection(self: *NativeQuicEngine) bool {
+        var victim: ?*NativeConnection = null;
+        for (self.active_conns.items) |conn| {
+            if (conn.gate.address_validated) continue;
+            if (victim == null or conn.created_at_ts < victim.?.created_at_ts) victim = conn;
+        }
+        const conn = victim orelse return false;
+        self.removeConnection(conn);
+        return true;
     }
 
     pub fn cleanupExpiredConnections(self: *NativeQuicEngine, now_ns: i128) usize {

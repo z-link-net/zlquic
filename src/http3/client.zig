@@ -18,6 +18,8 @@ pub const ClientRequest = struct {
     path: []const u8 = "/",
     scheme: []const u8 = "https",
     authority: []const u8 = "",
+    /// RFC 9220 扩展 CONNECT 的 `:protocol` 值；空串表示普通请求。
+    protocol: []const u8 = "",
     headers: []const Header = &.{},
     body: []const u8 = &.{},
 };
@@ -60,6 +62,9 @@ pub const HttpClient3 = struct {
         defer headers_list.deinit(self.allocator);
 
         try headers_list.append(self.allocator, .{ .name = ":method", .value = req.method });
+        if (req.protocol.len > 0) {
+            try headers_list.append(self.allocator, .{ .name = ":protocol", .value = req.protocol });
+        }
         try headers_list.append(self.allocator, .{ .name = ":path", .value = req.path });
         try headers_list.append(self.allocator, .{ .name = ":scheme", .value = req.scheme });
         if (req.authority.len > 0) {
@@ -190,6 +195,31 @@ test "client: HttpClient3 request encode and response decode roundtrip" {
     var resp = try client.decodeResponse(resp_buf.items);
     defer resp.deinit(allocator);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
+}
+
+test "client: HttpClient3 encodes RFC 9220 extended CONNECT with :protocol" {
+    const allocator = std.testing.allocator;
+    var client = HttpClient3.init(allocator);
+    var req_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    defer req_buf.deinit(allocator);
+    const extra = [_]Header{
+        .{ .name = "sec-websocket-version", .value = "13" },
+        .{ .name = "sec-websocket-protocol", .value = "chat" },
+    };
+    try client.encodeRequest(.{
+        .method = "CONNECT",
+        .protocol = "websocket",
+        .path = "/chat?room=1",
+        .scheme = "https",
+        .authority = "echo.test",
+        .headers = &extra,
+    }, &req_buf);
+    var req = try server.parseRequest(req_buf.items, allocator);
+    defer req.deinit(allocator);
+    try std.testing.expectEqualStrings("CONNECT", req.method);
+    try std.testing.expectEqualStrings("websocket", req.protocol);
+    try std.testing.expectEqualStrings("/chat?room=1", req.path);
+    try std.testing.expectEqualStrings("echo.test", req.authority);
 }
 
 test "client: HttpClient3 control stream and QPACK stream init" {

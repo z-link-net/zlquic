@@ -13,6 +13,7 @@
 | `-Dengine` | `native`（默认）/ `hybrid` / `both` | native：根模块 `lib_native.zig`，零 C 依赖，不链接也不头探 ngtcp2；hybrid：`link_libc` + `linkSystemLibrary("ngtcp2")` + 编译 `src/engine/ngtcp2/log_helper.c`，根模块 `lib.zig`；both：两引擎均编入且链接 ngtcp2；其他值 `@panic` fail-closed |
 | `-Dngtcp2-includedir` | 绝对路径 | 显式指定 ngtcp2 头文件目录（跨前缀/容器场景的唯一可靠入口），非绝对路径会被警告并忽略 |
 | `-Dtest-filter` | 字符串 | 透传给 `addTest.filters`，用于 QPACK/Huffman 专项门禁 |
+| fuzz steps | `test-fuzz-smoke` / `test-fuzz-corpus` / `fuzz-asan` | 确定性解析边界冒烟、固定 seed 语料回归、native 引擎 ASAN/UBSAN 自 fuzz 二进制（`tests/fuzz.zig`） |
 | `-Doptimize` | Zig 标准 | `ReleaseFast` 由门禁第 8 阶段专门验证 |
 
 `engine_type` 通过 `b.addOptions()` 注入为 `build_options` 模块供运行期分支。
@@ -66,7 +67,8 @@
 
 ## 6. 测试分层
 
-- **单元/协议回归**：共 100 个 `test`（99 具名 + 1 匿名冒烟块），`zig build test`；
+- **单元/协议回归**：`zig build test`；
+- **fuzz / 语料**：`zig build test-fuzz-smoke`、`zig build test-fuzz-corpus`（CI 门禁 2b 阶段）、`zig build fuzz-asan`（本地/可选 job，`-Dengine=native`）；
 - **专项门禁**：`-Dtest-filter="QPACK"`（99 项全表 roundtrip + 前缀边界）、`-Dtest-filter="Huffman"`（RFC 7541 向量 + 填充合法性）——CI 第 3、4 阶段单列，失败信号更清晰；
 - **已知向量**：crypto_provider 含 RFC 9001 Appendix A KAT、NIST SP 800-38D、与 `std.crypto` 差分；
 - **边界审计**（非测试但同等重要）：加密/依赖边界、配置接线、格式、ReleaseFast、可移植性——见 §2 九阶段。
