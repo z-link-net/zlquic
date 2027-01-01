@@ -14,7 +14,7 @@ trait 同时定义引擎与 provider 共用的基础类型：
 - `AddrFamily` / `RemoteAddr`：IPv4 的 `ip` 为**主机字节序** u32（历史约定），IPv6 的 `ip6` 为**网络字节序** 16 字节；`family` 默认 `.ipv4` 保证老字面量兼容。辅助方法 `ipv4Host()`、`ipv4NetOrder()`（与 zlcore PeerAddr/firewall 的网络序口径对齐，内部 `@byteSwap`）、按 family 分支的 `eql`；
 - `Stats`：bytes/packets 收发、retransmissions、min_rtt/smoothed_rtt。
 
-> 当前限制：数据面地址族以 IPv4 为主路径，IPv6 字段与双栈 socket 已就绪，但 engine 的 sockaddr 填充等路径仍在按阶段扩宽（见 README「当前限制」）。
+> 当前状态（2026-12-31）：IPv4/IPv6 双栈地址字段已贯穿；native 与 hybrid/ngtcp2 的请求可携带 IPv6 对端地址（`peer_ip6`/`peer_is_v6`），hybrid 回调已补齐 IPv6 地址传递与 0-RTT 密钥清理（commit `d75b0e3`）。仍保留 README 的地址族/配置覆盖限制说明。
 
 ## 2. ngtcp2 C 绑定与日志桥接
 

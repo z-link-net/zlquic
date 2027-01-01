@@ -8,7 +8,7 @@
 - 默认 `-Dengine=native`：纯 Zig、零 C 依赖；`-Dengine=hybrid` 为 ngtcp2 回退路径（仅显式选择时链接）。
 - 协议版本仅 **QUIC v1**；不宣告 `max_datagram_frame_size`，未实现 RFC 9221 DATAGRAM。
 - HTTP/3 仅 **QPACK 静态表**（动态表数据结构存在但主路径宣告 capacity=0）；不实现 HTTP/3 Push 消费。
-- 0-RTT 已有服务端/上游客户端早期数据代码点（`http3/upstream_client.zig`、native/hybrid 握手回调），但互操作与降级仍需按项验证。
+- 0-RTT：服务端（native + hybrid/ngtcp2）与 native 内置客户端/`h3://` 上游客户端早期数据代码路径已贯通；权威双机互操作与降级验证仍待补（2026-12-21 源码核查）。
 - `zlwebserver`/`zlcore` 通过 zlcore 间接消费 zlquic；hybrid/ngtcp2 仅作为回退路径保留。
 
 ## 2. 优先级路线
