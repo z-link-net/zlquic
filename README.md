@@ -2,7 +2,7 @@
 
 QUIC / HTTP/3 协议库，Zig 实现。默认使用 native 引擎（`src/engine/native/`）；ngtcp2 引擎只在 `-Dengine=hybrid` 或 `both` 时编入。native 源码不包含 C 文件，也不链接 ngtcp2 / OpenSSL；所有构建仍链接平台 libc。
 
-> 文档入口：[docs/wiki/00-Home.md](docs/wiki/00-Home.md)（15 篇正文，另有索引与页脚）。
+> 文档入口：[docs/wiki/00-Home.md](docs/wiki/00-Home.md)（15 篇正文，另有索引与页脚） · 架构图：[docs/archify/zlquic-architecture.html](docs/archify/zlquic-architecture.html)。
 
 ## 状态
 

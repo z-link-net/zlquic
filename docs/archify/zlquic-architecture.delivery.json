@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "fd47e0f6-d3d3-49c6-890a-72b9ec43d942",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/root/work1/z-link-net/zlquic/docs/archify/zlquic-architecture.json",
+  "output": "/root/work1/z-link-net/zlquic/docs/archify/zlquic-architecture.html",
+  "specification": {
+    "sha256": "70219dea0eeccb2f6ac2bf159578fe6e024cc8fb9085fc9bebbfce8bb8c5d8e2",
+    "bytes": 6291
+  },
+  "artifact": {
+    "sha256": "de2a1a302159060046c935d451f8ea2979e03cbd615b48baff6f0e202fcaa42f",
+    "bytes": 1229107
+  }
+}
