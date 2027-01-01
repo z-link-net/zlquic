@@ -40,6 +40,8 @@ CI 门禁第 5 阶段（`audit_boundary`）静态扫描源码：
 | 熵源不可用（Stateless Reset） | 跳过发无状态复位，打 `[QUIC_SRES_SKIP]` 限流日志 |
 | QPACK 动态表索引（未启用时） | `decodeHeadersWithDyn(..., null)` 对 `10xxxxxx` / `0100xxxx` 报 `InvalidQpackInstruction` |
 | 建连安全门 | <1200B 或非 Initial 的未知 CID 报文直接丢弃，不分配连接 |
+| 未验证地址连接上限 | `max_unvalidated_connections`（默认 512，受 `max_connections` 约束）；超限驱逐最旧的未验证连接（2026-12-21） |
+| 弱签名证书 | X.509 校验拒绝 SHA-1/SHA-224 等弱签名算法证书；`x509_constraints.zig` 校验路径长度、KeyUsage、ExtendedKeyUsage 等约束（2026-12-21） |
 | `aeadCreate` 密钥长度不匹配 | 返回 null（fail-closed，防止 AES-256 用 16B key） |
 
 ## 3. 熵降级处理

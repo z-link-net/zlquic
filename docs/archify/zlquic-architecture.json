@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "zlquic 协议库架构",
+    "locale": "zh-CN",
+    "output": "docs/archify/zlquic-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/z-link-net/zlquic",
+      "provider": "github",
+      "revision": "3d12699f008ec055816b7793e57c046c8f3c0fab"
+    },
+    "views": [
+      {
+        "id": "layers",
+        "label": "模块分层",
+        "focus": [
+          "http3",
+          "quic",
+          "engine",
+          "native",
+          "crypto",
+          "transport",
+          "tls"
+        ],
+        "note": "HTTP/3、QUIC 语义层与 Provider 接口。"
+      },
+      {
+        "id": "data",
+        "label": "数据流",
+        "focus": [
+          "app",
+          "http3",
+          "quic",
+          "native",
+          "transport",
+          "udp",
+          "net"
+        ],
+        "note": "收包、处理与发包路径。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "app",
+      "type": "external",
+      "label": "调用方",
+      "sublabel": "zlcore · zlwebserver · zldns"
+    },
+    {
+      "id": "http3",
+      "type": "frontend",
+      "label": "HTTP/3 层",
+      "sublabel": "server · client · QPACK",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 25
+        }
+      ]
+    },
+    {
+      "id": "quic",
+      "type": "backend",
+      "label": "QUIC 连接 / 流",
+      "sublabel": "connection · stream",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 25
+        }
+      ]
+    },
+    {
+      "id": "engine",
+      "type": "backend",
+      "label": "QuicEngine trait",
+      "sublabel": "VTable 抽象",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 25
+        },
+        {
+          "path": "src/engine/trait.zig",
+          "line": 7
+        }
+      ]
+    },
+    {
+      "id": "native",
+      "type": "backend",
+      "label": "native 引擎",
+      "sublabel": "纯 Zig · 默认",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "hybrid",
+      "type": "backend",
+      "label": "ngtcp2 引擎",
+      "sublabel": "hybrid 可选",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "crypto",
+      "type": "security",
+      "label": "CryptoProvider",
+      "sublabel": "AEAD · HKDF · HP",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 50
+        }
+      ]
+    },
+    {
+      "id": "transport",
+      "type": "backend",
+      "label": "TransportProvider",
+      "sublabel": "UDP open / send / recv",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 50
+        }
+      ]
+    },
+    {
+      "id": "tls",
+      "type": "security",
+      "label": "TlsHandshakeProvider",
+      "sublabel": "ClientHello / Finished",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 50
+        }
+      ]
+    },
+    {
+      "id": "udp",
+      "type": "backend",
+      "label": "UDP Transport",
+      "sublabel": "内置 POSIX 实现",
+      "sources": [
+        {
+          "path": "docs/wiki/01-Architecture.md",
+          "line": 25
+        }
+      ]
+    },
+    {
+      "id": "net",
+      "type": "external",
+      "label": "网络",
+      "sublabel": "UDP 报文"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "zlquic 库",
+      "wraps": [
+        "http3",
+        "quic",
+        "engine",
+        "native",
+        "hybrid",
+        "crypto",
+        "transport",
+        "tls",
+        "udp"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "外部",
+      "wraps": [
+        "app",
+        "net"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "app-http3",
+      "from": "app",
+      "to": "http3",
+      "label": "H3 API",
+      "variant": "emphasis"
+    },
+    {
+      "id": "http3-quic",
+      "from": "http3",
+      "to": "quic",
+      "label": "STREAM / 控制帧",
+      "variant": "emphasis"
+    },
+    {
+      "id": "quic-engine",
+      "from": "quic",
+      "to": "engine",
+      "label": "引擎调用",
+      "variant": "default"
+    },
+    {
+      "id": "engine-native",
+      "from": "engine",
+      "to": "native",
+      "label": "默认",
+      "variant": "default"
+    },
+    {
+      "id": "engine-hybrid",
+      "from": "engine",
+      "to": "hybrid",
+      "label": "可选",
+      "variant": "default"
+    },
+    {
+      "id": "native-crypto",
+      "from": "native",
+      "to": "crypto",
+      "label": "AEAD / HKDF / HP",
+      "variant": "default"
+    },
+    {
+      "id": "native-transport",
+      "from": "native",
+      "to": "transport",
+      "label": "UDP 收发",
+      "variant": "default"
+    },
+    {
+      "id": "native-tls",
+      "from": "native",
+      "to": "tls",
+      "label": "握手 / 密钥派生",
+      "variant": "default"
+    },
+    {
+      "id": "transport-udp",
+      "from": "transport",
+      "to": "udp",
+      "label": "默认传输",
+      "variant": "default"
+    },
+    {
+      "id": "udp-net",
+      "from": "udp",
+      "to": "net",
+      "label": "UDP 报文",
+      "variant": "default"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "纯协议逻辑",
+      "items": [
+        "默认 native 引擎承载 QUIC 状态机",
+        "ngtcp2 仅 hybrid 回退路径",
+        "zlquic 不实现加密原语、TLS 握手或网络后端"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Provider 注入",
+      "items": [
+        "CryptoProvider / TransportProvider / TlsHandshakeProvider",
+        "由 zlcore 注入生产实现",
+        "DefaultCryptoProvider 仅用于测试与独立运行"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "依赖方向",
+      "items": [
+        "zlcore 引用 zlquic 并注入 Provider",
+        "build.zig.zon 默认无依赖",
+        "CI 静态审计禁止 @import(\"zlcore\") 与 openssl 头"
+      ]
+    }
+  ]
+}

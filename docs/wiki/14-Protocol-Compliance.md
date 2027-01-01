@@ -110,4 +110,14 @@
 | 发来 Stateless Reset | 计 `stateless_reset_recv` +1，限流 warn `[QUIC_RECV_STATELESS_RESET]`（本连接被对端复位） |
 | 发 DATAGRAM 帧（RFC 9221） | 本端未宣告 `max_datagram_frame_size`，正常对端不会发；能力未实现，见 §4 |
 
+### 2026-12 新增能力（源码核查）
+
+| 能力 | 状态 | 说明 |
+|------|------|------|
+| IPv6 对端地址 | 已实现 | native/hybrid 服务端请求携带 `peer_ip6`/`peer_is_v6`；双栈 socket 与连接处理贯通（`d75b0e3`） |
+| 弱签名证书拒绝 / X.509 约束 | 已实现 | `x509_constraints.zig` 校验路径长度、KeyUsage/EKU 等；拒绝 SHA-1/SHA-224 弱签名（`fb10200`） |
+| 未验证连接上限 | 已实现 | `max_unvalidated_connections` 默认 512，超限驱逐最旧未验证连接（`fb10200`） |
+| native send pacing | 已实现 | `enable_pacing=true` / `pacing_burst_packets=1`；关闭时只受 cwnd 门控（`1fe8e2a`） |
+| H3 隧道 / 扩展 | 已实现 | native `h3_tunnel.zig`；hybrid `ngtcp2/h3_support.zig` 对齐推送/优先级/隧道 |
+
 下一步阅读：[00-Home.md](00-Home.md)。

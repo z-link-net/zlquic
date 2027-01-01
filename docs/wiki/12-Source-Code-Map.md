@@ -1,6 +1,6 @@
 # 12 · 源码地图与维护指南
 
-状态：CURRENT（2026-12-11 源码核查）
+状态：CURRENT（2026-12-31 源码核查）
 
 维护者视角：每个文件"管什么、有多大、动它要连带改什么"。行数取自 `wc -l`（不含空行噪声的真实文件长度），用于判断改动半径。
 
@@ -8,13 +8,18 @@
 
 ## 1. 文件职责与规模（src/）
 
+> 2026-12-31 全量重测：`src/` **59 个 .zig 文件 / 32,877 行**（顶层静态测试 314 命名 + 5 匿名）。
+> 2026-12-21 相关提交新增/拆分：`engine/native/connection_{handshake,flow,ingress,response,tx,keys,types}.zig`、
+> `engine/native/h3_tunnel.zig`、`engine/ngtcp2/h3_support.zig`、`src/x509_constraints.zig`（X.509 约束校验）；
+> 新增 `docs/wiki/15-Roadmap.md`。下表分文件行数为 2026-12-11 快照，以总量与文件清单为准。
+
 ### 1.1 基础设施与接口
 
 | 文件 | 行数 | 职责 | 改它时的连带点 |
 |------|------|------|----------------|
 | [lib_native.zig](../../src/lib_native.zig) | 82 | **默认根模块**（native）；`test{ refAllDecls }` 逐文件强制入编 | 新增/删除模块要同步导出与 test 引用 |
 | [lib.zig](../../src/lib.zig) | 74 | hybrid/both 根模块 | 与 `lib_native.zig` 导出面保持一致 |
-| [config.zig](../../src/config.zig) | 214 | `QuicConfig`（24 字段）+ `validate()` + 8 测试 | 见 §3"加配置旋钮" |
+| [config.zig](../../src/config.zig) | 229 | `QuicConfig`（28 字段）+ `validate()` + 8 测试 | 见 §3"加配置旋钮" |
 | [crypto_provider.zig](../../src/crypto_provider.zig) | 958 | CryptoProvider VTable(10) + `deriveInitialSecrets` + `DefaultCryptoProvider` + KAT | 加密边界，禁引入 OpenSSL |
 | [transport_provider.zig](../../src/transport_provider.zig) | 211 | TransportProvider VTable(5+5) + `UdpDatagram`/`BatchMsg`/`RemoteAddr` | 可选方法为 null 时的降级路径 |
 | [tls_provider.zig](../../src/tls_provider.zig) | 212 | TlsHandshakeProvider VTable(4) + CipherSuite/ServerFlight/AppSecrets | `secureClear` 清零纪律 |
@@ -115,7 +120,7 @@ ngtcp2 路径处于冻结维护，仅在必须修复兼容性缺陷时升级：
 
 ## 4. 测试分层
 
-- **单元/协议回归**：顶层测试共 **287 个命名 + 5 个匿名 = 292**（2026-12-11 源码核查），`zig build test`；
+- **单元/协议回归**：顶层静态测试共 **314 个命名 + 5 个匿名 = 319**（2026-12-31 源码核查），`zig build test`；
 - **专项门禁**：`-Dtest-filter="QPACK"`（99 项全表 roundtrip + 前缀边界）、`-Dtest-filter="Huffman"`（RFC 7541 向量 + 填充合法性）——CI 第 3、4 阶段单列，失败信号更清晰；
 - **native 协议测试**：`engine/native/` 内约 135 个引擎测试，覆盖乱序/重排、丢包/PTO、密钥更新与模糊输入；
 - **已知向量**：crypto_provider 含 RFC 9001 Appendix A KAT、NIST SP 800-38D、与 `std.crypto` 差分；

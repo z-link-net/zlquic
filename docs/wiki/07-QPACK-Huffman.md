@@ -12,8 +12,8 @@
 
 | 命中情况 | 线格式 | 前缀溢出处理 |
 |----------|--------|--------------|
-| 精确命中静态表 | Indexed Field Line - Static `11xxxxxx`（6-bit index） | `idx < 63` 直接写 `0xc0|idx`；`idx == 63` 是续接标记，写 `0xff + varint(idx-63)` |
-| 仅名称命中 | Literal with Name Reference - Static `01NTxxxx`（4-bit index，N=1 表示值 Huffman 择优） | `idx < 15` 写 `0x50|idx`；15 为续接标记，写 `0x5f + varint(idx-15)` |
+| 精确命中静态表 | Indexed Field Line - Static `11xxxxxx`（6-bit index） | `idx < 63` 直接写 `0xc0\|idx`；`idx == 63` 是续接标记，写 `0xff + varint(idx-63)` |
+| 仅名称命中 | Literal with Name Reference - Static `01NTxxxx`（4-bit index，N=1 表示值 Huffman 择优） | `idx < 15` 写 `0x50\|idx`；15 为续接标记，写 `0x5f + varint(idx-15)` |
 | 全字面量 | Literal without Name Reference `001Nxxxx` → `0x20` | 名称与值各自 `encodeString`（逐字段择优 Huffman） |
 
 6-bit/4-bit 前缀的"满值即续接"是**对合**关系（编码端与解码端在同一个边界值上互为标记），边界 62/63/64 有专门的 wire-bytes 测试锁定。
