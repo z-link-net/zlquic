@@ -70,7 +70,7 @@ zig build test
 
 1. **加密边界不越界** — zlquic 不实现任何加密原语，全部通过 `CryptoProvider` 接口由 zlcore 注入
 2. **传输边界不越界** — zlquic 不直接依赖任何网络后端，通过 `TransportProvider` 接口由 zlcore 注入
-3. **引擎抽象** — 通过 VTable 模式支持多引擎（native / ngtcp2），上层代码无感知；native 为默认主路径
+3. **引擎抽象** — 通过 VTable 模式支持多引擎（native / ngtcp2），上层代码无需区分引擎；native 为默认主路径
 4. **默认零 C 依赖** — native 引擎为纯 Zig；仅 hybrid 回退链接 ngtcp2 C 库，不依赖 OpenSSL
 5. **P2 收敛** — zlcore 作为唯一外部契约面，app 应用通过 zlcore 间接使用 zlquic
 

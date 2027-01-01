@@ -70,7 +70,7 @@ zlquic 定义三个 provider 接口，生产集成由 zlcore 注入实现；库�
 
 | 模块 | 状态 | 说明 |
 |------|------|------|
-| `config.zig` | 可用 | `QuicConfig` 25 个字段，含 `validate()`；两个引擎读取的字段不完全相同，见「当前限制」 |
+| `config.zig` | 可用 | `QuicConfig` 28 个字段，含 `validate()`；两个引擎读取的字段不完全相同，见「当前限制」 |
 | `errors.zig` | 可用 | `QuicError` 37 个错误码：传输 16、CRYPTO 1、HTTP/3 17、QPACK 3 |
 | `crypto_provider.zig` | 可用 | `CryptoProvider` VTable 与 `DefaultCryptoProvider` |
 | `transport_provider.zig` | 可用 | `TransportProvider` VTable（open/close/send/recv/release） |
@@ -101,7 +101,7 @@ zlquic 定义三个 provider 接口，生产集成由 zlcore 注入实现；库�
 | 地址族 | 单 socket AF_INET6 + `IPV6_V6ONLY=0` 双栈；内核无 IPv6 时回退 AF_INET；native/hybrid 服务端请求可携带 IPv6 对端地址（`peer_ip6`/`peer_is_v6`）与 X.509 路径/用途约束校验 |
 | 证书策略 | 拒绝弱签名算法证书（SHA-1/SHA-224 等）；未验证地址连接上限 `max_unvalidated_connections`（默认 512，超限驱逐最旧未验证连接） |
 | QPACK 动态表 | `qpack_dyn.zig` 已有实现，但主路径 `dyn_table=null`；收到 0x80~0xbf 动态索引时失败关闭 |
-| 配置覆盖 | 25 个字段不是两个引擎都读取。`initial_rtt_ms`、`ack_frequency` 已同时接线 native 引擎（播种 RTT 估计器与 ACK 抽取阈值）；`enable_pacing`/`pacing_burst_packets` 仅 native 读取（ngtcp2 内部恒定 pacing）；仅 hybrid/ngtcp2 读取的字段：`max_tx_burst`、`keep_alive_interval_ms`、`initial_ptu`、`enable_stateless_reset`。native 的初始流控传输参数使用固定 16 MiB 常量，不读取 `QuicConfig.initial_max_data` / `initial_max_stream_data_*` |
+| 配置覆盖 | 28 个字段并非全部被两个引擎读取。`initial_rtt_ms`、`ack_frequency` 已同时接线 native 引擎（播种 RTT 估计器与 ACK 抽取阈值）；`enable_pacing`/`pacing_burst_packets` 仅 native 读取（ngtcp2 内部恒定 pacing）；仅 hybrid/ngtcp2 读取的字段：`max_tx_burst`、`keep_alive_interval_ms`、`initial_ptu`、`enable_stateless_reset`。native 的初始流控传输参数使用固定 16 MiB 常量，不读取 `QuicConfig.initial_max_data` / `initial_max_stream_data_*` |
 | 连接统计 | ngtcp2 实现 V1 `getConnectionStats`；native 只暴露 V2，未实现该统计方法。ngtcp2 的 `retransmissions` 是 `bytes_in_flight / 1200` 的近似上界，不是精确重传计数 |
 | 传输路径 | 内置 POSIX UDP 直接调用 Linux `socket` / `sendmmsg` / `recvmmsg`，且根模块无条件导入 `transport.zig`；非 Linux 目标需要先对该文件做条件编译或替换实现 |
 
